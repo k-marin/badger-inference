@@ -261,7 +261,9 @@ class Layer(nn.Module):
             inputs.append(h)
             indices.append(ix)
             scores.append(tw)
-        op, local = self.mlp.switch_mlp.prepare(mx.concatenate(indices, axis=1))
+        op, local = self.mlp.switch_mlp, mx.concatenate(indices, axis=1)
+        if hasattr(op, "prepare"):
+            op, local = op.prepare(local)
         outputs = []
         for j, (r, h, tw) in enumerate(zip(residuals, inputs, scores)):
             y = op(h, local[:, j * tile : (j + 1) * tile])

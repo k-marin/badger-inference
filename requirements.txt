@@ -9,3 +9,5 @@ tokenizers
 jsonschema>=4.20
 referencing
 jinja2
+# DeepSeek V4 and GLM 5.3 require the corresponding language modules.
+mlx-vlm>=0.8.1

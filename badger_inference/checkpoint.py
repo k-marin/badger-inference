@@ -7,10 +7,10 @@ import re
 import struct
 from pathlib import Path
 
-from .adapters import ADAPTERS
+from .adapters import ADAPTERS, vlm
 from .config import config
 
-EXPERT = re.compile(r"^model\.layers\.(\d+)\.(mlp|block_sparse_moe)\.switch_mlp\.")
+EXPERT = re.compile(r"^model\.layers\.(\d+)\.(mlp|block_sparse_moe|ffn)\.switch_mlp\.")
 KEYS = [
     f"{proj}_proj.{kind}"
     for proj in ("gate", "up", "down")
@@ -72,6 +72,13 @@ class Store:
                 self.index[k] = (f.fileno(), 8 + n + b, e - b, dt, shape)
         if mapping and self.index.keys() != mapping.keys():
             raise ValueError("Incomplete weight map")
+        self.indexed_bytes = sum(v[2] for v in self.index.values())
+        if self.family in ADAPTERS and ADAPTERS[self.family].vlm:
+            self.index = vlm.text_index(self.family, self.index)
+        if self.family == "qwen4_exp":
+            from .adapters.flash_next import text_index
+
+            self.index, self.ple_bytes = text_index(self.index)
         self.total = sum(v[2] for v in self.index.values())
         self.base = sum(v[2] for k, v in self.index.items() if not EXPERT.match(k))
         self.prefixes = sorted(
@@ -85,7 +92,18 @@ class Store:
 
     def quant(self, path):
         q = self.cfg["quantization"]
-        mode = q.get(path, q)
+        key = vlm.quant_name(self, path)
+        if self.family == "qwen4_exp" and not path.startswith("mtp."):
+            key = "language_model." + path
+        mode = q.get(key, q)
+        if (
+            self.family == "deepseek_v4"
+            and mode.get("mode") == "mxfp8"
+            and ".switch_mlp." not in path
+            and mode.get("bits") == 8
+            and mode.get("group_size") == 32
+        ):
+            return dict(mode="mxfp8", bits=8, group_size=32)
         if not isinstance(mode, dict) or mode.get("mode", q.get("mode", "affine")) != "affine":
             raise ValueError(f"Unsupported quantization at {path}")
         result = {k: mode.get(k, q.get(k)) for k in ("bits", "group_size")}
@@ -115,6 +133,17 @@ class Store:
         )
         if not isinstance(expected, int) or expected < 1:
             raise ValueError("Missing positive expert count")
+        if self.adapter.vlm:
+            if self.family == "glm5_next" and "text_config" not in self.cfg:
+                raise ValueError("Expected GLM text_config")
+            if not text.get("swiglu_limit"):
+                raise ValueError("Missing swiglu_limit")
+            layers = text["num_hidden_layers"]
+            types = text.get("mlp_layer_types") or ["sparse"] * layers
+            if len(types) != layers or [int(p.split(".")[2]) for p in self.prefixes] != [
+                i for i, t in enumerate(types) if t == "sparse"
+            ]:
+                raise ValueError("Expert layers disagree with the text configuration")
         for p in self.prefixes:
             if p.split(".")[3] != self.adapter.component:
                 raise ValueError(f"Unexpected expert module at {p}")
@@ -139,13 +168,22 @@ class Store:
                 dimensions.append((width, w[4][1]))
             if dimensions[0] != dimensions[1] or dimensions[2] != dimensions[0][::-1]:
                 raise ValueError(f"Inconsistent GLU at {p}")
+            if self.adapter.vlm and dimensions[0] != (
+                text["hidden_size"],
+                text["moe_intermediate_size"],
+            ):
+                raise ValueError(f"Expert dimensions disagree with text config at {p}")
             self.layouts[p] = (
                 expected,
                 *dimensions[0],
                 sum(v[2] for v in rows) // expected,
             )
-        if len(set(self.layouts.values())) != 1:
+        if len({v[:3] for v in self.layouts.values()}) != 1:
             raise ValueError("Mixed expert dimensions require another adapter")
+        if self.family == "qwen4_exp":
+            from .adapters.flash_next import validate
+
+            validate(self)
         return self
 
     def tensor(self, k, i=None):

@@ -10,9 +10,15 @@ class Adapter:
     batch: int = 2048
     tools: bool = False
     tested: bool = False
+    vlm: bool = False
 
 
 ADAPTERS = {
+    "qwen4_exp": Adapter("badger_inference.adapters.flash_next", batch=512, tested=True),
+    "glm5_next": Adapter("mlx_vlm.models.glm5_next.language", vlm=True, batch=512, tested=True),
+    "deepseek_v4": Adapter(
+        "mlx_vlm.models.deepseek_v4.language", component="ffn", vlm=True, batch=512, tested=True
+    ),
     "muse_spark": Adapter(
         "badger_inference.adapters.tower", batch=20480, tools=True, tested=True
     ),

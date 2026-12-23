@@ -51,3 +51,43 @@ class TestQwen(unittest.TestCase):
         messages = chat.apply_chat_template.call_args.args[0]
         self.assertEqual(messages[-2]["tool_calls"][0]["function"]["arguments"]["line"], 12)
         self.assertEqual(messages[-1]["name"], "view")
+
+    def test_retry_keeps_tool_allowlist(self):
+        chat = Mock()
+        chat.apply_chat_template.return_value = [1]
+        body = dict(
+            messages=[dict(role="user", content="read")],
+            tools=[dict(type="function", function=self.tools["view"])],
+        )
+        _, _, available = qwen.prepare(chat, body, retry=True)
+        self.assertEqual(set(available), {"view"})
+        self.assertIn("view", chat.apply_chat_template.call_args.args[0][-1]["content"])
+        self.assertEqual(body["messages"][0]["content"], "read")
+        with self.assertRaises(qwen.InvalidCall):
+            qwen.parse(self.xml.replace("view", "other"), available)
+
+    def test_compact_agent_preserves_tools_and_user_text(self):
+        chat = Mock()
+        chat.apply_chat_template.return_value = [1]
+        body = dict(
+            messages=[dict(role="user", content="Create a project")],
+            tools=[dict(type="function", function=self.tools["view"])],
+        )
+        normal = qwen.prepare(chat, body)
+        original = chat.apply_chat_template.call_args.args[0]
+        self.assertEqual(qwen.prepare(chat, body, compact=True), normal)
+        changed = chat.apply_chat_template.call_args.args[0]
+        self.assertNotEqual(original[0], changed[0])
+        self.assertEqual(original[1:], changed[3:])
+        self.assertEqual([m["role"] for m in changed], ["system", "system", "system", "user"])
+        body["messages"].insert(0, {"role": "system", "content": "Workspace rules"})
+        qwen.prepare(chat, body, compact=True)
+        revised = chat.apply_chat_template.call_args.args[0]
+        self.assertEqual(changed[0], revised[0])
+        self.assertTrue(revised[1]["content"].startswith("Workspace rules"))
+        self.assertEqual(body["messages"][0]["content"], "Workspace rules")
+        body["tool_choice"] = "none"
+        qwen.prepare(chat, body)
+        standard = chat.apply_chat_template.call_args
+        qwen.prepare(chat, body, compact=True)
+        self.assertEqual(chat.apply_chat_template.call_args, standard)

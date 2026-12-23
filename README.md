@@ -1,6 +1,6 @@
 # Badger Inference
 
-Run large mixture-of-experts language models on Apple Silicon with a configurable RAM cache and SSD-backed expert weights. Badger reads your existing local MLX checkpoints in place. It runs as a separate, single-model server with a local chat API.
+Run large mixture-of-experts language models on Apple Silicon with all weights in memory or with SSD-backed experts. Badger reads your existing local MLX checkpoints in place. It runs as a separate, single-model server with a local chat API.
 
 **Built with Muse Spark Open.** The Muse adapter derives from the staccs lecore text tower. See [license](licenses/Muse.md) and [usage policy](licenses/Muse-Usage.md).
 
@@ -12,7 +12,7 @@ On the Mac where this was built, the models and the Python environment bundled w
 cd ~/dev/badger-inference
 ./badger init
 ./badger profiles
-./badger inspect qwen-coder
+./badger plan qwen-coder
 ./badger serve qwen-coder --vscode
 ```
 
@@ -26,17 +26,42 @@ Stop the foreground server with Control-C. For Muse, first check the older stand
 
 Select **muse-spark (Badger)**. Use Ask for chat or Agent for a tool-assisted task. Keep manual permissions enabled. The original **Muse Spark SSD (Local)** points to the earlier server on port 18081 and is independent of Badger.
 
+## Choosing a loading mode
+
+`auto` is the default. It chooses resident when the full weights and estimated runtime fit the target and available memory. Otherwise it chooses hybrid if the base model and working space fit. A failed safety check stops startup. Run one server at a time on this Mac.
+
+```sh
+./badger list --by-size
+./badger plan qwen-coder --ram-gb 100
+./badger plan muse-spark --ram-gb 100
+```
+
+Choose one launch command. The VS Code picker uses each model's alias in either mode.
+
+```sh
+./badger serve qwen-coder --mode auto --ram-gb 100 --vscode
+# Or, after stopping Qwen
+./badger serve muse-spark --mode hybrid --ram-gb 100 --vscode
+```
+
+Use `--mode resident` to require a full load. Check the running mode with `./badger status qwen-coder`. Running `plan` while a server holds memory estimates a second load. See [mode settings and estimates](docs/configuration.md#loading-modes).
+
 ## Which name do I type?
 
 Run `./badger list --configured` and copy the **ALIAS** column. For instance, the checkpoint `Qwen3-Coder-Next-8bit` has alias `qwen-coder`. Use `./badger status qwen-coder` in Terminal and select **qwen-coder (Badger)** in VS Code. If the server is already running, do not launch a second copy. Refresh the provider with `./badger vscode qwen-coder` if needed.
 
 `./badger list` also shows unconfigured downloads. **can add** means the layout passed inspection and still needs an alias. **inspect only** means there is no registered adapter. **incomplete** shows a specific validation error. The size column uses indexed weight bytes for supported models and safetensors file sizes otherwise. BITS shows configured precisions including mixed-bit projections.
 
+## DeepSeek and GLM
+
+See [DeepSeek V4 and GLM 5.3 setup](docs/deepseek-glm.md) for the three tested text checkpoints and VS Code Ask. For another compatible download run `./badger auto-add /path/to/checkpoint --dry-run` first. Remove `--dry-run` to save the suggested alias and free port. Check the new profile with `./badger verify ALIAS` and `./badger plan ALIAS`.
+
 ## What works
 
-| Profile | Checkpoint | Indexed weights | Base weights | RAM target | Port | Client |
+| Profile | Checkpoint | Indexed weights | Base weights | Example RAM target | Port | Client |
 |---|---|---:|---:|---:|---:|---|
-| `qwen-coder` | NexVeridian Qwen3-Coder-Next-8bit | 84.66 GB | 2.51 GB | 48 GB | 18102 | Ask and Qwen3-Coder function calls |
+| [`flash-next`](native/flash-next/README.md) | Jundot Qwen3.8-Flash-Next-oQ4e-mtp | 107.67 GB | 38.82 GB including 32 GB mapped PLE | 100 GB | 18107 | Ask with Swift Metal and MTP |
+| `qwen-coder` | NexVeridian Qwen3-Coder-Next-8bit | 84.66 GB | 2.51 GB | 100 GB | 18102 | Ask and Qwen3-Coder function calls |
 | `muse-spark` | staccs Muse Spark Open 816B A42B lecore | 260.26 GB | 10.62 GB | 100 GB | 18101 | Ask and function calls |
 
 These exact checkpoints passed live inference tests. Qwen3 MoE, Mixtral and GLM4 MoE have experimental MLX-LM adapter entries and still require checkpoint-level validation. A shared family name alone cannot establish compatibility.
@@ -52,7 +77,7 @@ Run these in another Terminal from the project directory while serving.
 python3 examples/client.py muse-spark --stream
 ```
 
-The RAM target is in decimal GB and persists across restarts. The cache fills on demand and contracts under memory pressure. Expect the first large Agent request to take minutes. Each process handles one request at a time. Running multiple servers can exhaust unified memory. Budget each process separately.
+Targets saved with `set-ram` are decimal GB and persist across restarts. In hybrid mode the cache fills on demand and contracts under memory pressure. Expect the first large Agent request to take minutes. Each process handles one request at a time. Running multiple servers can exhaust unified memory. Budget each process separately.
 
 | Goal | Guide |
 |---|---|

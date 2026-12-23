@@ -49,8 +49,24 @@ def report(alias):
                     "PID",
                     proc.pid,
                     "resident GB",
-                    round(proc.memory_info().rss / GB, 1),
+                    round(
+                        psutil.Process(info.get("worker_pid") or proc.pid).memory_info().rss
+                        / GB,
+                        1,
+                    ),
                 )
+                print("Mode", info.get("mode", "hybrid"))
+                if info.get("worker_pid"):
+                    print("Engine Swift", "Flash Next" if info.get("mode") == "flash-next" else "fused",
+                          "| worker PID", info["worker_pid"])
+                if info.get("mode") in ("resident", "flash-next"):
+                    print(
+                        "Loaded weights GB",
+                        round(info["weights"] / GB, 2),
+                        "| startup target GB",
+                        info["target"],
+                    )
+                    return
                 print(
                     "Layer",
                     info["layer"],
@@ -71,7 +87,35 @@ def report(alias):
     print("Stopped")
 
 
+class ResidentBudget:
+    mode = "resident"
+
+    def __init__(self, alias, gb, weights, live):
+        self.alias, self.gb, self.weights, self.live = alias, gb, weights, live
+        self.pages = []
+        self.phase = "idle"
+        self.previous = None
+
+    def tick(self, active=None, force=False):
+        if self.live and self.previous != self.phase:
+            save(
+                status_file(self.alias),
+                dict(
+                    mode=self.mode,
+                    worker_pid=getattr(self, "worker_pid", None),
+                    started=PROC.create_time(),
+                    pid=os.getpid(),
+                    target=self.gb,
+                    weights=self.weights,
+                    phase=self.phase,
+                ),
+            )
+            self.previous = self.phase
+
+
 class Budget:
+    mode = "hybrid"
+
     def __init__(self, alias, gb, row_size, experts, base, live=True):
         self.alias = alias
         self.row_size = row_size
@@ -110,8 +154,8 @@ class Budget:
         level = pressure()
         swap = psutil.swap_memory().used
         count = max(len(self.pages), 1)
-        full = self.row_size * count
-        used = sum(len(p.cache) for p in self.pages) * self.row_size
+        full = sum(p.row_size for p in self.pages) or self.row_size
+        used = sum(len(p.cache) * p.row_size for p in self.pages)
         # Count the base weights and growing attention cache even if compressed.
         base = max(self.active, self.base, PROC.memory_info().rss - used)
         ceiling = max(0, int((self.gb * GB - base - 1.25 * G) // full))
@@ -144,12 +188,13 @@ class Budget:
                 page.cache.popitem(last=False)
         if self.pages and self.live:
             info = dict(
+                mode=self.mode,
                 started=self.started,
                 layers=count,
                 pid=os.getpid(),
                 target=self.gb,
                 cap=cap,
-                cached=sum(len(p.cache) for p in self.pages) * self.row_size,
+                cached=sum(len(p.cache) * p.row_size for p in self.pages),
                 state=self.state,
                 phase=self.phase,
                 layer=self.layer if self.phase.startswith("prompt") else 0,

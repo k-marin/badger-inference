@@ -12,7 +12,8 @@ import numpy as np
 import psutil
 from mlx_lm.models.switch_layers import SwitchGLU
 
-from .budget import Budget
+from .adapters import vlm
+from .budget import Budget, ResidentBudget
 from .checkpoint import EXPERT, KEYS
 
 G = 2**30
@@ -35,9 +36,19 @@ def array(a):
     return x.view(mx.bfloat16) if a.dtype == np.uint16 else x
 
 
-def switch(store, prefix):
-    _, dim, inner, _ = store.layouts[prefix]
-    m = SwitchGLU(dim, inner, 1)
+def switch(store, prefix, resident=False):
+    count, dim, inner, _ = store.layouts[prefix]
+    if store.adapter.vlm:
+        module = importlib.import_module(store.adapter.module)
+        cfg = store.cfg.get("text_config", store.cfg)
+        m = module.SwitchGLU(
+            dim,
+            inner,
+            count if resident else 1,
+            activation=module.LimitedSwiGLU(cfg["swiglu_limit"]),
+        )
+    else:
+        m = SwitchGLU(dim, inner, count if resident else 1)
 
     def pred(path, module):
         return (
@@ -57,6 +68,7 @@ class Page:
         self.layer = i
         self.prefix = store.prefixes[i]
         self.count = store.layouts[self.prefix][0]
+        self.row_size = store.layouts[self.prefix][3]
         self.keys = KEYS
         self.cap = cap
         self.freq = np.zeros(self.count, dtype=np.float64)
@@ -115,7 +127,20 @@ class Page:
 
 
 def verify(store):
-    page = Page(store, 0, 8)
+    seen = set()
+    for i, prefix in enumerate(store.prefixes):
+        signature = tuple(
+            tuple(sorted(store.quant(prefix + k + "_proj").items()))
+            for k in ("gate", "up", "down")
+        )
+        if signature not in seen:
+            seen.add(signature)
+            log("Checking", prefix)
+            verify_bank(store, i)
+
+
+def verify_bank(store, i):
+    page = Page(store, i, 8)
     count, dim, _, row = store.layouts[page.prefix]
     if psutil.virtual_memory().available < 12 * G + 2 * count * row:
         raise MemoryError("Not enough headroom to check a full expert bank")
@@ -129,9 +154,9 @@ def verify(store):
         mx.uint32,
     )
     x = mx.random.normal((1, 2, dim)).astype(mx.bfloat16)
-    full = switch(store, page.prefix)
+    full = switch(store, page.prefix, resident=True)
     full.load_weights(
-        [(k, array(store.tensor(page.prefix + k))) for k in page.keys], strict=False
+        [(k, array(store.tensor(page.prefix + k))) for k in page.keys], strict=True
     )
     ref = full(x, idx)
     mx.eval(ref)
@@ -142,35 +167,50 @@ def verify(store):
             raise ValueError("Expert mismatch")
 
 
-def load(store, alias, gb, live):
+def load(store, alias, plan, live):
+    gb = plan.gb
     cfg = store.cfg
     module = importlib.import_module(store.adapter.module)
-    if min(gb * 1e9, psutil.virtual_memory().available) < store.base + max(
-        12 * G, store.total / 25
+    if psutil.virtual_memory().available < (
+        plan.resident if plan.mode == "resident" else plan.hybrid
     ):
-        raise MemoryError(
-            "Insufficient available RAM or profile budget for base weights and staging"
-        )
+        raise MemoryError("Available RAM dropped since planning. Retry after freeing memory.")
+    if plan.mode == "resident" and mx.metal.is_available():
+        # Process-local only. Keep weights available to Metal within its recommended limit.
+        limit = min(plan.resident, mx.device_info()["max_recommended_working_set_size"])
+        mx.set_wired_limit(limit)
+        log(f"MLX wired limit {limit / 1e9:.2f} GB")
     mx.set_cache_limit(512 * 1024**2)
-    m = module.Model(module.ModelArgs.from_dict(cfg))
+    m = (
+        vlm.build(module, store)
+        if store.adapter.vlm
+        else module.Model(module.ModelArgs.from_dict(cfg))
+    )
     # Remove lazy expert initializers before quantization or evaluation.
     slots = []
     for i, p in enumerate(store.prefixes):
         _, _, num, component, _, _ = p.split(".")
         parent = getattr(m.model.layers[int(num)], component)
         if store.family != "muse_spark" and not isinstance(
-            getattr(parent, "switch_mlp", None), SwitchGLU
+            getattr(parent, "switch_mlp", None),
+            module.SwitchGLU if store.adapter.vlm else SwitchGLU,
         ):
             raise ValueError("Native layer needs a compatible SwitchGLU")
         parent.switch_mlp = None
         slots.append(parent)
     for layer in m.model.layers:
-        for name in ("mlp", "block_sparse_moe"):
+        for name in ("mlp", "block_sparse_moe", "ffn"):
             if getattr(getattr(layer, name, None), "switch_mlp", None) is not None:
                 raise ValueError("Missing expert bank in checkpoint")
 
     def pred(path, layer):
-        return store.quant(path) if path + ".scales" in store.index else False
+        paths = vlm.sources(store, path)
+        if not any(k + ".scales" in store.index for k in paths):
+            return False
+        q = store.quant(paths[0])
+        if any(k + ".scales" not in store.index or store.quant(k) != q for k in paths):
+            raise ValueError(f"Incompatible fused quantization at {path}")
+        return q
 
     if store.family == "muse_spark" and len(slots) != len(m.model.layers):
         raise ValueError("Missing Muse expert bank")
@@ -180,9 +220,23 @@ def load(store, alias, gb, live):
         if not EXPERT.match(k):
             check()
             weights.append((k, array(store.tensor(k))))
+    if store.family == "glm5_next":
+        weights = vlm.fuse(m, weights)
     m.load_weights(weights, strict=True)
     m.eval()
     mx.eval(m.parameters())
+    if plan.mode == "resident":
+        for parent, prefix in zip(slots, store.prefixes):
+            check()
+            op = switch(store, prefix, resident=True)
+            op.load_weights([(k, array(store.tensor(prefix + k))) for k in KEYS], strict=True)
+            mx.eval(op.parameters())
+            parent.switch_mlp = op
+        m.eval()
+        store.budget = ResidentBudget(alias, gb, store.total, live)
+        store.budget.tick()
+        log("Loaded all", len(slots), "expert banks in resident mode")
+        return m
     count, _, _, row = next(iter(store.layouts.values()))
     store.budget = Budget(alias, gb, row, count, store.base, live)
     for i, parent in enumerate(slots):

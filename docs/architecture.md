@@ -1,6 +1,6 @@
 # How Badger runs a model larger than RAM
 
-Badger uses MLX for numerical operations and Metal for acceleration. The operating system and other programs share the same physical memory with the GPU. The original checkpoint stays on the SSD. The loader reads selected expert rows into a bounded cache. Nothing is requantized or pruned.
+Badger uses MLX for numerical operations and Metal for acceleration. The operating system and other programs share the same physical memory with the GPU. The original checkpoint stays on the SSD. [The planner](../badger_inference/planning.py) selects one mode before loading. Resident mode restores complete quantized SwitchGLU banks and uses original expert IDs on the GPU. Hybrid mode reads selected expert rows into a bounded cache as shown below. Nothing is requantized or pruned.
 
 ```text
 VS Code or local HTTP client
@@ -41,11 +41,13 @@ VS Code or local HTTP client
 ## Read path
 
 1. Read config.json and the weight map. For an unindexed model, recognize standard model.safetensors and numbered shards. Parse each header and validate tensor bounds and sizes. Ignore unindexed sidecar weights when a map is present.
-2. Identify expert banks under `model.layers.N.mlp.switch_mlp` or `block_sparse_moe.switch_mlp`. Each bank has gate, up and down projections. Each projection contains a uint32 packed weight, scales and affine biases with expert ID on axis zero. Derive dimensions and byte counts from the files. Validate the packed width against group size and bits.
+2. Identify expert banks under `model.layers.N.mlp.switch_mlp`, `ffn.switch_mlp` or `block_sparse_moe.switch_mlp`. Each bank has gate, up and down projections. Each projection contains a uint32 packed weight, scales and affine biases with expert ID on axis zero. Derive dimensions and byte counts from the files. Validate the packed width against group size and bits.
 3. Build the text tower with lazy MLX parameters. Detach the native expert blocks before evaluation. Quantize the base layer structure according to checkpoint metadata, then load all non-expert tensors strictly. A missing tensor fails the load.
-4. Let the architecture's router select the experts. Deduplicate their IDs, serve cache hits, and read only the missing rows using up to six workers. The offset is the data start plus expert ID times the projection's row size. Pack the result, remap IDs into the compact range, then call MLX SwitchGLU with the original bit width for each projection.
-5. During prefill, retain commonly selected experts using decayed counts. During decoding, favor recent selections. Grouped Muse prefill shares one expert read across multiple attention tiles. The native adapters use the original MLX-LM forward path with smaller batches.
+4. In hybrid mode let the architecture's router select the experts. Deduplicate their IDs, serve cache hits, and read only the missing rows using up to six workers. The offset is the data start plus expert ID times the projection's row size. Pack the result, remap IDs into the compact range, then call MLX SwitchGLU with the original bit width for each projection.
+5. In hybrid mode during prefill, retain commonly selected experts using decayed counts. During decoding, favor recent selections. Grouped Muse prefill shares one expert read across multiple attention tiles. The native adapters use the original MLX-LM forward path with smaller batches.
 6. Reuse the last identical token prefix when every cache supports trimming. Recompute at least the last prompt token for the logits. Recurrent state such as Qwen3-Next's array cache is reset between requests when it cannot be trimmed. The disk expert cache and the attention cache have different jobs. Neither persists prompt content to disk.
+
+[The MLX-VLM bridge](../badger_inference/adapters/vlm.py) normalizes the DeepSeek and GLM text tensors. The budget sums actual row bytes across all banks so mixed precision layers contribute their own cost. See [setup and checks](deepseek-glm.md).
 
 ## Adding another architecture
 
@@ -63,3 +65,11 @@ If a checkpoint needs fused gate/up splitting, another packing scheme, additiona
 - Verify a short answer, a longer request, cache reuse, changing the RAM target and disconnect behavior.
 - Exercise streaming, non-streaming, bad authentication, correct model ID, tool validation if applicable, and VS Code registration in an isolated user directory.
 - Publish the exact checkpoint, runtime, context limits and validation scope. A passing first-bank test cannot establish model quality.
+
+For the full model porting workflow, resident Swift path, speculative decoding and benchmark methods, see the [Badger architecture and model porting guide](../architecture.md).
+
+## Native Flash Next
+
+The [Flash Next adapter](../native/flash-next/README.md) keeps its experts resident. Its disk-backed component is the 32 GB n-gram embedding table. The text worker maps the checkpoint shards and gathers only the packed rows selected by the recent token history. The model's own MTP head supplies draft tokens. Each block is verified against the target model over the full vocabulary. A rejection restores the attention cache, recurrent states, convolution history and n-gram window at the same accepted prefix.
+
+For another model, check the tensor shapes, group sizes and expert count before reusing Metal kernels. A new shared-expert precision or a partial final tile can require separate code. Test target-only decoding and rejected blocks, then vary draft depth and Metal command-buffer limits with the same prompts. Record first-token latency, verification time per round and actual visible throughput separately. See the [measurements](../native/flash-next/RESULTS.md).

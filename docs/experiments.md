@@ -69,3 +69,9 @@ PYTHONPATH="$R/framework-mlx-base/lib/python3.11/site-packages" \
 ```
 
 For the complete service, start one profile, run examples/client.py twice with identical prompts, then change one suffix. Log prompt length, reused prefix, reads, hits, elapsed time and peak memory. Compare cold and warm runs separately. The scripts use local data and do not submit measurements externally.
+
+## Automatic loading on the 128 GiB Mac
+
+With the other server stopped and 100 GB configured, auto selected resident for Qwen3-Coder-Next and loaded all 48 banks. A streamed arithmetic request returned 42 in 6.6 seconds. Subsequent requests produced a lookup_status call for ticket 37 in 0.5 seconds and the final reply violet in 0.2 seconds after a simulated tool result. All three logged zero expert reads during generation. The endpoint was already registered in VS Code. These tests used the local HTTP clients and excluded server startup.
+
+At 24 GB, auto chose hybrid for Qwen and returned 42 in 5.4 seconds. At 30 GB, Muse chose hybrid and returned 42 in 11.8 seconds. These are single short prompts with different templates and cache states. They do not predict the latency of a long VS Code Agent conversation.

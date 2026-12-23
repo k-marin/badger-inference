@@ -7,6 +7,7 @@ from pathlib import Path
 
 from .checkpoint import Store
 from .config import (
+    MODES,
     PROFILES,
     path_of,
     profiles,
@@ -27,11 +28,21 @@ def parser():
     sub.add_parser("init", help="initialize local profiles from examples")
     ls = sub.add_parser("list", help="discover checkpoint directories")
     ls.add_argument("--root", type=Path, help="scan only this model library")
+    ls.add_argument(
+        "--by-size", action="store_true", help="one table, largest checkpoints first"
+    )
     ls.add_argument("--configured", action="store_true", help="only show profiles with aliases")
     sub.add_parser("profiles", help="list configured endpoints")
     sub.add_parser("inspect", help="read model headers without loading MLX").add_argument(
         "model"
     )
+    auto = sub.add_parser(
+        "auto-add", help="match a supported checkpoint and create a local profile"
+    )
+    auto.add_argument("path")
+    auto.add_argument("--alias", type=validate_id)
+    auto.add_argument("--ram-gb", type=int, default=100)
+    auto.add_argument("--dry-run", action="store_true")
     add = sub.add_parser("add", help="register a supported checkpoint locally")
     add.add_argument("model", type=validate_id)
     add.add_argument("path")
@@ -40,12 +51,41 @@ def parser():
     add.add_argument("--input", type=int, default=32768)
     add.add_argument("--output", type=int, default=4096)
     add.add_argument("--batch", type=int)
-    for cmd in ["verify", "serve", "run", "status", "set-ram", "vscode"]:
+    add.add_argument("--mode", choices=MODES, default="auto")
+    for cmd in ["plan", "verify", "serve", "run", "status", "set-ram", "vscode"]:
         q = sub.add_parser(cmd)
         q.add_argument("model", metavar="ALIAS", help="use the ALIAS column in ./badger list")
-        if cmd in ("serve", "run"):
+        if cmd in ("serve", "run", "plan"):
+            q.add_argument("--mode", choices=MODES, help="override profile mode (default auto)")
             q.add_argument("--ram-gb", type=int)
+        if cmd in ("serve", "run"):
+            q.add_argument("--mtp-depth", type=int, choices=range(7),
+                           help="Flash Next draft tokens per round (0 for greedy)")
         if cmd == "serve":
+            q.add_argument(
+                "--swift",
+                action="store_true",
+                help="require resident Qwen Coder 4-bit or 8-bit fused Swift decode",
+            )
+            q.add_argument(
+                "--lookup",
+                type=int,
+                default=0,
+                metavar="N",
+                help="verify up to N prompt tokens in Swift for code edits (0 disables, max 256)",
+            )
+            q.add_argument(
+                "--compact-agent",
+                action="store_true",
+                help="prefer concise, complete implementations in Qwen tool-enabled chats",
+            )
+            q.add_argument(
+                "--pattern",
+                type=int,
+                default=0,
+                metavar="N",
+                help="verify patterns in newly generated numerical sequences (0 disables, max 256)",
+            )
             q.add_argument("--vscode", action="store_true", help="register after loading")
         if cmd == "set-ram":
             q.add_argument("gb", type=int)
@@ -62,13 +102,20 @@ def inspect(root):
     s = Store(root)
     try:
         print(root, s.family, sep="\n")
-        print(f"{len(s.files)} shards, {s.total / 1e9:.3f} GB indexed")
+        print(f"{len(s.files)} shards, {s.indexed_bytes / 1e9:.3f} GB indexed")
+        if s.indexed_bytes != s.total:
+            print(
+                f"{s.total / 1e9:.3f} GB selected text tensors"
+            )
         if s.prefixes:
             print(
                 f"{s.base / 1e9:.3f} GB base, {(s.total - s.base) / 1e9:.3f} GB stacked experts"
             )
         s.validate()
         n, dim, inner, row = next(iter(s.layouts.values()))
+        sizes = ", ".join(
+            f"{r / 2**20:.3f}" for r in sorted({v[3] for v in s.layouts.values()})
+        )
         bits = sorted(
             {
                 s.quant(p + k + "_proj")["bits"]
@@ -77,7 +124,7 @@ def inspect(root):
             }
         )
         print(
-            f"{len(s.layouts)} banks, {n} experts/bank, {dim} → {inner} → {dim}, {row / 2**20:.3f} MiB/row, bits {bits}"
+            f"{len(s.layouts)} banks, {n} experts/bank, {dim} → {inner} → {dim}, {sizes} MiB/row, bits {bits}"
         )
         if not s.adapter.tested:
             print("Experimental adapter. No local end-to-end validation.")
@@ -88,17 +135,19 @@ def inspect(root):
 
 def context(s, p):
     window = s.cfg.get("text_config", s.cfg).get("max_position_embeddings")
+    if s.family == "qwen4_exp" and (p["input"] + p["output"] > 32768 or p["output"] > 8192):
+        raise ValueError("Flash Next supports up to 32768 total and 8192 output tokens")
     if window and p["input"] + p["output"] > window:
         raise ValueError(f"Input + output exceeds model window {window}")
     if p["batch"] > s.adapter.batch:
-        raise ValueError("Choose --batch 2048 or smaller for native MLX-LM adapters")
+        raise ValueError(f"Choose --batch {s.adapter.batch} or smaller for {s.family}")
 
 
 def main():
     args = parser().parse_args()
     cmd = args.command
     if cmd == "list":
-        return show(args.root, args.configured)
+        return show(args.root, args.configured, args.by_size)
     if cmd == "inspect":
         return inspect(resolve(args.model))
     data = profiles()
@@ -111,6 +160,25 @@ def main():
         for alias, p in data.items():
             print(alias, p["port"], p["ram_gb"], "GB", path_of(p))
         return
+    if cmd == "auto-add":
+        from .onboard import suggest
+
+        s = Store(resolve(args.path))
+        try:
+            alias, p = suggest(s.validate(), data, args.alias, args.ram_gb)
+            context(s, p)
+            print(
+                f"{s.family} -> {alias} | port {p['port']} | {p['ram_gb']} GB target | input {p['input']} | output {p['output']}"
+            )
+            if args.dry_run:
+                print("Preview only. No profile saved.")
+            else:
+                data[alias] = p
+                save(PROFILES, data)
+                print(f"Saved. Check with ./badger verify {alias} and ./badger plan {alias}")
+        finally:
+            s.close()
+        return
     alias = args.model
     if cmd == "add":
         if alias in data or args.port in [v["port"] for v in data.values()]:
@@ -120,6 +188,7 @@ def main():
         p = dict(
             path=str(root),
             ram_gb=args.ram_gb,
+            mode=args.mode,
             port=args.port,
             input=args.input,
             output=args.output,
@@ -157,19 +226,64 @@ def main():
 
             verify(s)
         else:
-            from .server import start
+            from .planning import choose
 
             ram = args.ram_gb if args.ram_gb is not None else p["ram_gb"]
             validate_profiles({alias: dict(p, ram_gb=ram)})
+            requested = args.mode or p.get("mode", "auto")
+            swift = getattr(args, "swift", False)
+            lookup = getattr(args, "lookup", 0)
+            if not 0 <= lookup <= 256 or (lookup and not swift):
+                raise ValueError("--lookup requires --swift and an integer from 0 to 256")
+            pattern = getattr(args, "pattern", 0)
+            if not 0 <= pattern <= 256 or (pattern and not swift):
+                raise ValueError("--pattern requires --swift and an integer from 0 to 256")
+            compact = getattr(args, "compact_agent", False)
+            if compact and s.family != "qwen3_next":
+                raise ValueError("--compact-agent requires Qwen3-Next")
+            depth = getattr(args, "mtp_depth", None)
+            if s.family == "qwen4_exp":
+                if lookup or pattern:
+                    raise ValueError("Flash Next uses --mtp-depth instead of lookup or pattern")
+                s.mtp_depth = 4 if depth is None else depth
+                swift = True
+            elif depth is not None:
+                raise ValueError("--mtp-depth requires Flash Next")
+            elif swift:
+                if s.family != "qwen3_next" or requested == "hybrid":
+                    raise ValueError("--swift requires resident Qwen3-Next 4-bit or 8-bit")
+                requested = "resident"
+            plan = choose(s, p, requested, ram)
+            print(
+                f"{alias} | weights {s.total / 1e9:.2f} GB | base {s.base / 1e9:.2f} GB | target {ram} GB | usable {plan.usable / 1e9:.2f} GB",
+                file=sys.stderr,
+            )
+            if s.family == "qwen4_exp":
+                print(f"Swift Flash Next | PLE mapped {s.ple_bytes / 1e9:.2f} GB | "
+                      f"estimated working set {plan.resident / 1e9:.2f} GB | "
+                      f"usable {plan.usable / 1e9:.2f} GB | MTP depth {s.mtp_depth}", file=sys.stderr)
+            else:
+                print(
+                    f"Estimated startup GB | resident {plan.resident / 1e9:.2f} | hybrid {plan.hybrid / 1e9:.2f} | {requested} -> {plan.mode} ({plan.reason})",
+                    file=sys.stderr,
+                )
+            if cmd == "plan":
+                return
+            from .server import start
+
             start(
                 alias,
                 p,
                 s,
-                ram,
+                plan,
                 getattr(args, "prompt", None),
                 getattr(args, "tokens", 0),
                 token(alias) if cmd == "serve" else None,
                 getattr(args, "vscode", False),
+                swift,
+                lookup,
+                compact,
+                pattern,
             )
     finally:
         s.close()

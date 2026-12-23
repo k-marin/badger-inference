@@ -101,7 +101,8 @@ class Core(unittest.TestCase):
         ):
             b = budget.Budget("demo", 40, 15 * 2**20, 256, 10 * budget.G, False)
             b.pages = [
-                SimpleNamespace(cache=OrderedDict.fromkeys(range(100))) for _ in range(62)
+                SimpleNamespace(row_size=b.row_size, cache=OrderedDict.fromkeys(range(100)))
+                for _ in range(62)
             ]
             b.tick(force=True)
             high = b.pages[0].cap

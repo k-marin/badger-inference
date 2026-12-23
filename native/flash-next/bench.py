@@ -1,0 +1,102 @@
+"""Benchmark the local Flash Next alias with three streaming coding prompts."""
+
+import os, http.client, json, time, sys, statistics, pathlib
+from pathlib import Path
+from tokenizers import Tokenizer
+
+if len(sys.argv) != 3 or int(sys.argv[2]) < 1:
+    raise SystemExit("Usage: bench.py OUTPUT_PREFIX POSITIVE_REPEAT_COUNT")
+name = sys.argv[1]
+model = "flash-next"
+base = Path(os.environ.get("BADGER_HOME", "~/.config/badger-inference")).expanduser()
+profile = json.loads((base / "models.json").read_text())[model]
+tok = Tokenizer.from_file(str(Path(profile["path"]).expanduser() / "tokenizer.json"))
+key = (base / (model + ".key")).read_text().strip()
+port = profile["port"]
+
+
+def run(prompt, n):
+    c = http.client.HTTPConnection("127.0.0.1", port, timeout=300)
+    data = dict(
+        model=model,
+        messages=[dict(role="user", content=prompt)],
+        stream=True,
+        temperature=0,
+        max_tokens=n,
+    )
+    headers = {"Content-Type": "application/json"}
+    if key:
+        headers["Authorization"] = "Bearer " + key
+    t = time.perf_counter()
+    c.request("POST", "/v1/chat/completions", json.dumps(data), headers)
+    r = c.getresponse()
+    if r.status != 200:
+        raise RuntimeError(r.status, r.read()[:300])
+    times = []
+    pieces = []
+    reason = None
+    think = 0
+    done = False
+    for line in r:
+        if not line.startswith(b"data:"):
+            continue
+        if line[5:].strip() == b"[DONE]":
+            done = True
+            break
+        p = json.loads(line[5:])
+        if "error" in p:
+            raise RuntimeError(p["error"])
+        for a in p.get("choices", []):
+            reason = a.get("finish_reason") or reason
+            d = a.get("delta", {})
+            txt = d.get("content")
+            think += len(d.get("reasoning_content") or "")
+            if txt:
+                times.append(time.perf_counter() - t)
+                pieces.append(txt)
+    elapsed = time.perf_counter() - t
+    c.close()
+    if not done or not pieces:
+        raise ValueError((done, think, reason))
+    count = lambda x: len(tok.encode(x, add_special_tokens=False).ids)
+    out = "".join(pieces)
+    total = count(out)
+    return dict(
+        visible=total,
+        ttft=times[0],
+        elapsed=elapsed,
+        tps=(total - count(pieces[0])) / (times[-1] - times[0])
+        if len(times) > 1
+        else 0,
+        reason=reason,
+        thinking_chars=think,
+        text=out,
+    )
+
+
+tasks = {
+    "todo": "create todo app html js. Return the complete standalone HTML in chat only. No tools or file edits.",
+    "swift": "Implement an LRU cache in Swift with a dictionary and doubly linked list. Include unit tests, complexity analysis and a usage example.",
+    "csv": "Write a Python parser for CSV with quoted fields, escaped quotes and multiline values. Include detailed comments and a test suite.",
+}
+print(
+    "warmup",
+    run("What is six times seven? Reply in digits only.", 32)["text"][:80],
+    flush=True,
+)
+rows = []
+for i in range(int(sys.argv[2])):
+    for k, v in tasks.items():
+        a = run(v, 384)
+        rows.append(dict(task=k, repeat=i + 1, **a))
+        print(
+            k,
+            a["visible"],
+            round(a["tps"], 2),
+            round(a["elapsed"], 3),
+            a["reason"],
+            a["thinking_chars"],
+            flush=True,
+        )
+        pathlib.Path(name + ".json").write_text(json.dumps(rows, indent=2))
+print("median", statistics.median(x["tps"] for x in rows))

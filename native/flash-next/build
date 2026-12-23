@@ -1,0 +1,23 @@
+#!/bin/zsh
+set -eu
+cd "${0:A:h}"
+export DEVELOPER_DIR="${DEVELOPER_DIR:-/Applications/Xcode.app/Contents/Developer}"
+out="$PWD/../.build-flash-next"
+mkdir -p "$out"
+project=$(mktemp -d "$out/project.XXXXXXXX")
+cp ../Package.swift ../Package.resolved ../build "$project/"
+mkdir -p "$project/Sources/BadgerSwift"
+cp main.swift Rows.swift "$project/Sources/BadgerSwift/"
+patch="$PWD/flash.patch"
+cd "$project"
+xcodebuild -resolvePackageDependencies -scheme BadgerSwift -derivedDataPath "$PWD/.build-xcode"
+repo="$PWD/.build-xcode/SourcePackages/checkouts/mlx-swift-lm"
+git -C "$repo" apply --check "$patch"
+chmod u+w "$repo"/Libraries/MLXLLM/Models/Qwen4Exp{,MTP}.swift \
+  "$repo"/Libraries/MLXLMCommon/{KVCache,Models/Qwen4Exp,Models/Qwen4ExpKernels}.swift
+git -C "$repo" apply "$patch"
+./build
+release="$PWD/.build-xcode/Build/Products/Release"
+cp -R "$release/mlx-swift_Cmlx.bundle" "$out/"
+cp "$release/BadgerSwift" "$out/BadgerSwift.next"
+mv "$out/BadgerSwift.next" "$out/BadgerSwift"

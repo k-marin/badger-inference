@@ -1,0 +1,6 @@
+{
+  "lru": "Implement an LRU cache in Swift with a dictionary and doubly linked list. Include unit tests, complexity analysis and a usage example.",
+  "csv": "Write a Python parser for CSV with quoted fields, escaped quotes and multiline values. Include detailed comments and a test suite.",
+  "queue": "Implement a concurrent bounded queue in Swift using actors. Include cancellation handling, documentation, examples and unit tests.",
+  "todo": "create todo app html js"
+}

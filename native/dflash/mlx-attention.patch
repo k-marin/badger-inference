@@ -1,0 +1,41 @@
+--- a/Source/Cmlx/mlx/mlx/backend/metal/scaled_dot_product_attention.cpp
++++ b/Source/Cmlx/mlx/mlx/backend/metal/scaled_dot_product_attention.cpp
+@@ -38,6 +38,16 @@
+ bool use_nax_split(const array& q) {
+   return metal::is_nax_available() && q.shape(-1) % 32 == 0 &&
+       (env::enable_tf32() || q.dtype() != float32);
++}
++
++// DFlash on Qwen3-Next, batch one. Reuse Steel split-K attention for
++// up to 128 grouped query rows, including short decode blocks that
++// would otherwise materialize the full attention matrix.
++bool badger_split(const array& q, const array& k, const array& v) {
++  return q.shape(0) == 1 && q.shape(1) == 16 && k.shape(1) == 2 &&
++      q.shape(2) >= 2 && q.shape(2) <= 16 && k.shape(2) >= 4096 &&
++      q.shape(-1) == 256 && v.shape(-1) == 256 &&
++      q.dtype() == float16 && metal::is_nax_available();
+ }
+ 
+ // Queries of up to 8 tokens whose heads sharing a KV head stack to more than
+@@ -59,7 +69,8 @@
+   const bool supported_head_dim = v.shape(-1) == D &&
+       (D == 64 || D == 72 || D == 80 || D == 96 || D == 128 || D == 192 ||
+        D == 256);
+-  return supported_head_dim && q.shape(2) <= 8 && rows > 32 && rows <= 128 &&
++  return supported_head_dim && ((q.shape(2) <= 8 && rows > 32 && rows <= 128) ||
++      badger_split(q, k, v)) &&
+       (use_nax_split(q) || k.shape(1) > 1) && k.shape(2) >= 128 &&
+       !has_arr_mask && !has_sinks && window_size <= 0 && !output_logsumexp;
+ }
+@@ -1757,6 +1768,11 @@
+   if (!nax && (q.dtype() == float16 || q.dtype() == bfloat16) && do_causal &&
+       query_head_dim == 256 && query_sequence_length >= 2048 &&
+       query_sequence_length == k.shape(2)) {
++    return false;
++  }
++
++  if (do_causal && badger_split(q, k, v) &&
++      use_split(q, k, v, has_arr_mask, has_sinks, window_size, output_logsumexp, s)) {
+     return false;
+   }
+ 

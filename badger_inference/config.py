@@ -31,10 +31,15 @@ def profiles():
     return validate_profiles(data)
 
 
+MODES = ("auto", "resident", "hybrid")
+
+
 def validate_profiles(data):
     ports = set()
     for alias, p in data.items():
         validate_id(alias)
+        if p.get("mode", "auto") not in MODES:
+            raise ValueError(f"Invalid mode in {alias}, expected one of {MODES}")
         for key, lo, hi in [
             ("port", 1024, 65535),
             ("ram_gb", 4, 4096),
@@ -59,8 +64,17 @@ def config(path):
 
 
 def discover(root=ROOT):
-    for f in sorted(root.glob("*/*/config.json")):
-        yield f.parent
+    seen = set()
+    for folder, dirs, files in os.walk(root, followlinks=True):
+        real = Path(folder).resolve()
+        if real in seen:
+            dirs.clear()
+            continue
+        seen.add(real)
+        dirs[:] = sorted(d for d in dirs if not d.startswith("."))
+        if "config.json" in files or any(f.endswith(".safetensors") for f in files):
+            dirs.clear()
+            yield Path(folder)
 
 
 def resolve(value):

@@ -1,0 +1,31 @@
+#!/bin/zsh
+# Use a separate package checkout so the stock worker remains untouched.
+set -eu
+cd "${0:A:h}"
+export DEVELOPER_DIR="${DEVELOPER_DIR:-/Applications/Xcode.app/Contents/Developer}"
+out="$PWD/../.build-dflash"
+mkdir -p "$out"
+project=$(mktemp -d "$out/project.XXXXXXXX")
+cp ../Package.swift ../Package.resolved ../build "$project/"
+cp -R ../Sources "$project/"
+cp Worker.swift Experts.swift Flash.swift "$project/Sources/BadgerSwift/"
+(
+  cd "$project"
+  xcodebuild -resolvePackageDependencies -scheme BadgerSwift -derivedDataPath "$PWD/.build-xcode"
+  checkout="$PWD/.build-xcode/SourcePackages/checkouts/mlx-swift-lm"
+  chmod u+w "$checkout/Libraries/MLXLLM/Models/Qwen3Next.swift"
+  git -C "$checkout" apply "$out/../dflash/mlx-trace.patch"
+  mlx="$PWD/.build-xcode/SourcePackages/checkouts/mlx-swift"
+  chmod u+w "$mlx/Source/Cmlx/mlx/mlx/backend/metal/scaled_dot_product_attention.cpp"
+  git -C "$mlx" apply "$out/../dflash/mlx-attention.patch"
+  ./build
+  release="$PWD/.build-xcode/Build/Products/Release"
+  cp -R "$release/mlx-swift_Cmlx.bundle" "$out/"
+  cp "$release/BadgerSwift" "$out/BadgerSwift.next"
+  mv "$out/BadgerSwift.next" "$out/BadgerSwift"
+)
+if [[ ! -f "$out/model.safetensors" ]]; then
+  curl -fL --retry 2 'https://huggingface.co/z-lab/Qwen3-Coder-Next-DFlash/resolve/6d741db11b89d7ea80a423b109f0424817ce8f1b/model.safetensors' -o "$out/model.safetensors.next"
+  echo "3daba9d790c38c2141376043dd8eff69b3699ea166a5c1003049aed2feb403ef  $out/model.safetensors.next" | shasum -a 256 -c -
+  mv "$out/model.safetensors.next" "$out/model.safetensors"
+fi

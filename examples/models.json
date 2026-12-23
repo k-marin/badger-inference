@@ -2,6 +2,7 @@
   "muse-spark": {
     "path": "~/.omlx/models/staccs/Muse-Spark-Open-816B-A42B-lecore-mlx",
     "port": 18101,
+    "mode": "auto",
     "ram_gb": 100,
     "input": 45056,
     "output": 4096,
@@ -10,7 +11,8 @@
   "qwen-coder": {
     "path": "~/.omlx/models/NexVeridian/Qwen3-Coder-Next-8bit",
     "port": 18102,
-    "ram_gb": 48,
+    "mode": "auto",
+    "ram_gb": 100,
     "input": 32768,
     "output": 4096,
     "batch": 2048

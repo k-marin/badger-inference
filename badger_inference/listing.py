@@ -49,11 +49,19 @@ def describe(path):
         files = list(path.glob("*.safetensors"))
         if files:
             size = f"{sum(f.stat().st_size for f in files) / 1e9:.1f}"
+        if cfg["model_type"] == "qwen4_exp" and (
+            cfg.get("text_config", {}).get("num_experts") != 512
+            or cfg.get("quantization", {}).get("bits") != 4
+            or cfg.get("text_config", {}).get("ngram_vocab_size_base") != 20000000
+            or not any(k.endswith(".ngram_embedding.shards.0")
+                       for k in cfg.get("quantization", {}))
+        ):
+            return size, quant, "inspect only", "requires full Flash Next oQ4e"
         if cfg["model_type"] not in ADAPTERS:
             return size, quant, "inspect only", ""
         store = Store(path)
         try:
-            size = f"{store.total / 1e9:.1f}"
+            size = f"{store.indexed_bytes / 1e9:.1f}"
             store.validate()
             return size, quant, "compatible" if store.adapter.tested else "experimental", ""
         finally:
@@ -68,7 +76,11 @@ def table(headers, rows):
         print("  ".join(value.ljust(width) for value, width in zip(row, widths)).rstrip())
 
 
-def show(root=None, configured=False):
+def size_key(size):
+    return -float(size) if size != "?" else float("inf")
+
+
+def show(root=None, configured=False, by_size=False):
     data = profiles()
     library = (root or ROOT).expanduser().resolve()
     configured_paths = set()
@@ -92,6 +104,29 @@ def show(root=None, configured=False):
                 hints.append(f"  {alias} is {state}. Select {alias} (Badger) in VS Code.")
                 hints.append(f"  ./badger status {alias}")
                 hints.append(f"  ./badger vscode {alias}  (register or refresh the picker)")
+    downloads = []
+    if not configured:
+        for path in discover(library):
+            if path.resolve() in configured_paths:
+                continue
+            size, quant, check, reason = describe(path)
+            label = "can add" if check == "compatible" else check
+            name = str(path.relative_to(library))
+            downloads.append((label, size, quant, name + (f" ({reason})" if reason else "")))
+        downloads.sort(key=lambda r: (size_key(r[1]), r[3]))
+    if by_size:
+        combined = [(s, a, c, b, n) for a, _, c, s, b, n in rows] + [
+            (s, "-", c, b, n) for c, s, b, n in downloads
+        ]
+        print(f"{len(combined)} models, largest first. A dash means no configured alias.")
+        table(
+            ("GB", "ALIAS", "SUPPORT", "BITS", "CHECKPOINT"),
+            sorted(combined, key=lambda r: size_key(r[0])),
+        )
+        for msg in errors:
+            print("  " + msg)
+        print("Inspect only = no Badger adapter. Use ./badger list for startup commands.")
+        return
     print("Configured models — use the ALIAS column in Badger commands")
     if rows:
         table(("ALIAS", "SERVER", "ADAPTER", "GB", "BITS", "CHECKPOINT"), rows)
@@ -103,23 +138,16 @@ def show(root=None, configured=False):
         print("  " + msg)
     if configured:
         return
-    downloads = []
-    for path in discover(library):
-        if path.resolve() in configured_paths:
-            continue
-        size, quant, check, reason = describe(path)
-        label = "can add" if check == "compatible" else check
-        downloads.append((label, size, quant, str(path.relative_to(library))))
-        if reason:
-            downloads[-1] = (*downloads[-1][:-1], downloads[-1][-1] + f" ({reason})")
     if downloads:
-        print("\nOther downloads — no alias yet")
-        table(("SUPPORT", "GB", "BITS", "PUBLISHER / CHECKPOINT"), sorted(downloads))
+        print("\nOther downloads — no alias yet, largest first")
+        table(("SUPPORT", "GB", "BITS", "PUBLISHER / CHECKPOINT"), downloads)
         print(
             "\nFor 'can add', choose a short alias with ./badger add ALIAS /full/path --port PORT"
         )
         print("Inspect only = no adapter. GB = weight size. BITS = configured bit widths.")
-    print("Use ./badger list --configured to hide unconfigured downloads.")
+    print(
+        "Use ./badger list --by-size for all models together or --configured for aliases only."
+    )
 
 
 def unknown(alias, data):

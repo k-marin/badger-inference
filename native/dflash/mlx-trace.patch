@@ -1,0 +1,154 @@
+diff --git a/Libraries/MLXLLM/Models/Qwen3Next.swift b/Libraries/MLXLLM/Models/Qwen3Next.swift
+index c033d777..69e95200 100644
+--- a/Libraries/MLXLLM/Models/Qwen3Next.swift
++++ b/Libraries/MLXLLM/Models/Qwen3Next.swift
+@@ -147,7 +147,33 @@ final class Qwen3NextMLP: Module, UnaryLayer {
+     }
+ }
+ 
++// Compile once per speculative width. Keep the exact FP16 projection and
++// normalization boundaries and FP32 recurrence of the standard path.
++private let badgerBlock: @Sendable ([MLXArray]) -> [MLXArray] = MLX.compile(shapeless: false) { x in
++    let n = x[0].dim(1)
++    let h = MLX.split(x[0].reshaped(1,n,16,768), indices: [128,256,512], axis: -1)
++    let ba = MLX.split(x[1].reshaped(1,n,16,4), indices: [2], axis: -1)
++    let beta = sigmoid(ba[0].reshaped(1,n,32)).asType(.float32)
++    let gamma = exp(-exp(x[4].asType(.float32)) * softplus(ba[1].reshaped(1,n,32) + x[5]))
++    let conv = concatenated([x[2], concatenated(h.prefix(3).map { $0.reshaped(1,n,-1) },axis:-1)],axis:1)
++    let y = silu(MLX.conv1d(conv,x[3],stride:1,padding:0,dilation:1,groups:8192))
++    let parts = MLX.split(y,indices:[2048,4096],axis:-1)
++    func normalized(_ a: MLXArray, _ scale: Float) -> MLXArray {
++        let z = MLXFast.rmsNorm(a.reshaped(1,n,16,128),weight:MLXArray.mlxNone,eps:1e-6/128)
++        return (MLXArray(scale).asType(.float16) * z).asType(.float32)
++    }
++    let inv = pow(Float(128), -0.5)
++    let q = normalized(parts[0], inv*inv), k = normalized(parts[1], inv)
++    let v = contiguous(parts[2].reshaped(1,n,32,128))
++    let (out,state) = MLXFast.gatedDeltaUpdate(queries:q,keys:k,values:v,gamma:gamma,beta:beta,initialState:x[6])
++    let norm = MLXFast.rmsNorm(out.asType(.float16),weight:x[7],eps:1e-6)
++    let z = h[3].reshaped(1,n,32,128)
++    let result = (silu(z.asType(.float32)) * norm.asType(.float32)).asType(.float16)
++    return [result.reshaped(1,n,4096),state,conv,q,k,v,gamma,beta]
++}
++
+ public final class Qwen3NextGatedDeltaNet: Module {
++    var trace: BadgerTrace?
+     let hiddenSize: Int
+     let numVHeads: Int
+     let numKHeads: Int
+@@ -278,6 +304,27 @@ public final class Qwen3NextGatedDeltaNet: Module {
+         let B = inputs.dim(0)
+         let S = inputs.dim(1)
+ 
++        if let trace, trace.record, B == 1, (2...16).contains(S),
++           inputs.dtype == .float16, mask == nil, lengths == nil, !training,
++           let recState, recState.dtype == .float32, numKHeads == 16, numVHeads == 32,
++           headKDim == 128, headVDim == 128, convKernelSize == 4, norm.eps == 1e-6 {
++            let block = badgerBlock([inProjQKVZ(inputs), inProjBA(inputs), convState,
++                                     conv1d.weight, aLog, dtBias, recState, norm.weight])
++            // Only the recurrence depends on where verification stopped.
++            // Reuse its evaluated inputs and take the causal convolution window.
++            trace.repair.append { count, cache in
++                func prefix(_ i: Int) -> MLXArray { block[i][0...,0..<count] }
++                let (_, state) = MLXFast.gatedDeltaUpdate(queries:prefix(3),keys:prefix(4),
++                    values:prefix(5),gamma:prefix(6),beta:prefix(7),initialState:recState)
++                cache[0] = contiguous(block[2][0...,count..<(count+3)])
++                cache[1] = state
++                cache.advance(count)
++            }
++            let result = outProj(block[0])
++            let window = contiguous(block[2][0...,S..<(S+3)])
++            return (result,window,block[1])
++        }
++
+         let (q, k, v, z, b, a) = fixQueryKeyValueOrdering(
+             mixedQKVZ: inProjQKVZ(inputs),
+             mixedBA: inProjBA(inputs)
+@@ -333,6 +380,21 @@ public final class Qwen3NextGatedDeltaNet: Module {
+             useKernel: !training
+         )
+ 
++        if let trace, trace.record {
++            let conv = concatenated([convState,mixedQKV], axis: 1)
++            let log = aLog, bias = dtBias
++            let qSaved = qOut, kSaved = kOut
++            trace.repair.append { count, cache in
++                let (_, state) = gatedDeltaUpdate(
++                    q: contiguous(qSaved[0...,0..<count]), k: contiguous(kSaved[0...,0..<count]),
++                    v: contiguous(vOut[0...,0..<count]), a: contiguous(a[0...,0..<count]),
++                    b: contiguous(b[0...,0..<count]), aLog: log, dtBias: bias,
++                    state: recState, mask: nil, useKernel: true)
++                cache[0] = contiguous(conv[0...,count..<(count+3)])
++                cache[1] = state
++                cache.advance(count)
++            }
++        }
+         let normalized = norm(out, gate: z)
+         return (outProj(normalized.reshaped(B, S, -1)), newConvState, newState)
+     }
+@@ -431,6 +493,7 @@ final class Qwen3NextSparseMoeBlock: Module {
+ }
+ 
+ final class Qwen3NextDecoderLayer: Module {
++    var customMoE: ((MLXArray)->MLXArray)?
+     let isLinear: Bool
+ 
+     @ModuleInfo(key: "self_attn") var selfAttn: Qwen3NextAttention?
+@@ -485,6 +548,7 @@ final class Qwen3NextDecoderLayer: Module {
+         }
+ 
+         let r = x + h
++        if let customMoE {return customMoE(r)}
+         let normed = postAttentionLayerNorm(r)
+         if let moe = mlp as? Qwen3NextSparseMoeBlock {
+             return r + moe(normed)
+@@ -527,7 +591,28 @@ final class Qwen3NextDecoderLayer: Module {
+     }
+ }
+ 
++public final class BadgerTrace {
++    public var features = [MLXArray]()
++    public var fused: [(MLXArray)->MLXArray] = []
++    public var record = false
++    var repair = [(Int,MambaCache)->Void]()
++    public init() {}
++    public func clear() { features.removeAll(); repair.removeAll() }
++    public func restore(_ count: Int, _ n: Int, _ old: [KVCache], _ trial: [KVCache]) -> [KVCache] {
++        var idx = 0
++        var result = trial
++        for i in old.indices {
++            if let c = old[i] as? MambaCache {
++                repair[idx](count,c)
++                idx += 1
++                result[i] = c
++            } else { precondition(trial[i].trim(n-count) == n-count) }
++        }
++        return result
++    }
++}
+ public class Qwen3NextModelInner: Module {
++    public var badgerTrace: BadgerTrace?
+     @ModuleInfo(key: "embed_tokens") var embedTokens: Embedding
+ 
+     fileprivate let layers: [Qwen3NextDecoderLayer]
+@@ -592,7 +677,7 @@ public class Qwen3NextModelInner: Module {
+         cache: [KVCache?]?,
+         useCompiledDecode: Bool
+     ) -> MLXArray {
+-        if useCompiledDecode, inputs.dim(1) == 1, let cache,
++        if badgerTrace == nil, useCompiledDecode, inputs.dim(1) == 1, let cache,
+             let output = decodeStep(inputs, cache)
+         {
+             return output
+@@ -611,8 +696,11 @@ public class Qwen3NextModelInner: Module {
+         for (i, layer) in layers.enumerated() {
+             let mask = layer.isLinear ? ssmMask : nil
+             let attnMask = layer.isLinear ? MLXFast.ScaledDotProductAttentionMaskMode.none : faMask
++            layer.customMoE = badgerTrace?.record == true && badgerTrace?.fused.count == 48 ? badgerTrace?.fused[i] : nil
++            layer.linearAttn?.trace = badgerTrace
+             hiddenStates = layer(
+                 hiddenStates, attentionMask: attnMask, ssmMask: mask, cache: cacheArray?[i])
++            if [3,11,23,35,43].contains(i) { badgerTrace?.features.append(hiddenStates) }
+         }
+ 
+         return norm(hiddenStates)

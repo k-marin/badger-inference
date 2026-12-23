@@ -15,6 +15,8 @@ from .adapters import protocol, qwen
 from .budget import status_file
 from .engine import G, load, log
 
+worker = None
+
 
 def tokens(s):
     return tok.encode(s, add_special_tokens=False).ids
@@ -33,8 +35,12 @@ class Prefix:
             if a != b:
                 break
             same += 1
-        if same == 0 or not all(
-            callable(getattr(c, "trim", None)) and hasattr(c, "offset") for c in self.kv
+        if (
+            store.adapter.vlm
+            or same == 0
+            or not all(
+                callable(getattr(c, "trim", None)) and hasattr(c, "offset") for c in self.kv
+            )
         ):
             self.reset()
             same = 0
@@ -54,7 +60,16 @@ class Prefix:
                 else "generating"
             )
             try:
-                scores = model(mx.array([chunk]), cache=self.kv)[0, -1]
+                if store.budget.mode == "resident":
+                    store.budget.tick(mx.get_active_memory())
+                    if (
+                        getattr(store, "pulse", None)
+                        and time.monotonic() - getattr(store, "last", 0) > 5
+                    ):
+                        store.pulse()
+                        store.last = time.monotonic()
+                result = model(mx.array([chunk]), cache=self.kv)
+                scores = (result.logits if store.adapter.vlm else result)[0, -1]
                 mx.eval(scores)
                 self.ids.extend(chunk)
             except BaseException:
@@ -66,7 +81,7 @@ class Prefix:
 prefix = Prefix()
 
 
-def generate(ids, limit, recipients=("user",), tools=None):
+def generate(ids, limit, recipients=("user",), tools=None, lookup=0, pattern=0):
     started = time.monotonic()
     old = store.reads, store.hits
     emitted = ""
@@ -74,19 +89,33 @@ def generate(ids, limit, recipients=("user",), tools=None):
     native = store.family == "qwen3_next" and bool(tools)
     required = native and recipients == ("required",)
     pending = required
+    stream = None
     try:
-        if store.family != "muse_spark":
+        if worker is not None:
+            stream = worker.tokens(ids, limit, stops, lookup, pattern)
+            target = "user"
+        elif store.family != "muse_spark":
             scores = prefix.start(ids)
             target = "user"
         else:
             scores, target = route(ids, recipients)
         for step in range(limit):
-            i = mx.argmax(scores).item()
-            if i in stops:
+            i = next(stream, None) if stream is not None else mx.argmax(scores).item()
+            if i is None or i in stops:
                 if target != "user" or pending:
                     raise ValueError("Incomplete tool request")
                 return
             result.append(i)
+            # Once inside XML there is no text to stream. Decode the entire
+            # payload only when the closing marker can be complete. The
+            # marker is ASCII, at most one byte per fallback token.
+            if (
+                worker is not None
+                and pending
+                and qwen.CLOSE
+                not in tok.decode(result[-(len(qwen.CLOSE) + 1) :], skip_special_tokens=True)
+            ):
+                continue
             text = tok.decode(result, skip_special_tokens=True)
             if native:
                 visible, call = qwen.split((qwen.OPEN if required else "") + text)
@@ -106,23 +135,63 @@ def generate(ids, limit, recipients=("user",), tools=None):
             elif not text.endswith("\ufffd") and text.startswith(emitted):
                 yield text[len(emitted) :]
                 emitted = text
-            if step + 1 < limit:
+            if step + 1 < limit and stream is None:
                 scores = prefix.feed([i])
         if target != "user" or pending:
             raise ValueError("Tool request exceeded output budget")
         yield None
     finally:
+        if stream is not None:
+            stream.close()
         store.budget.phase = "idle"
         store.budget.tick(mx.get_active_memory(), True)
         log(
-            f"{len(result)} generated in {time.monotonic() - started:.1f}s including prompt,",
+            ("\n" if not store.budget.live else "")
+            + f"{len(result)} generated in {time.monotonic() - started:.1f}s including prompt,",
             store.reads - old[0],
             "expert reads,",
             store.hits - old[1],
             "cache hits,",
-            round(psutil.Process().memory_info().rss / G, 1),
+            round(psutil.Process(worker.proc.pid if worker else None).memory_info().rss / G, 1),
             "GiB resident",
         )
+
+
+def chat_response(body, ids, limit, recipients, tools, compact=False):
+    # A client retry would replay the same greedy output. Retry locally with
+    # explicit tool guidance only before any assistant content is committed.
+    sent = False
+    for attempt in range(2):
+        try:
+            for piece in generate(
+                ids,
+                limit,
+                recipients,
+                tools,
+                body.get("badger_lookup", 0),
+                body.get("badger_pattern", 0),
+            ):
+                if piece == "":
+                    continue
+                sent = True
+                yield piece
+            return
+        except qwen.InvalidCall as exc:
+            log("Rejected tool call", str(exc))
+            if recipients != ("auto",):
+                raise
+            if not sent and not attempt:
+                revised, recipients, tools = qwen.prepare(
+                    chat, body, retry=True, compact=compact
+                )
+                if len(revised) <= INPUT:
+                    ids = revised
+                    continue
+            yield (
+                "\n\nI couldn't produce a valid call for the tools available in this chat. "
+                "No tool ran for that call. Please attach the relevant file or paste the code."
+            )
+            return
 
 
 def route(ids, recipients):
@@ -155,9 +224,9 @@ def route(ids, recipients):
     return scores, target
 
 
-def prepare(body):
+def prepare(body, compact=False):
     if store.family == "qwen3_next":
-        return qwen.prepare(chat, body)
+        return qwen.prepare(chat, body, compact=compact)
     if store.family == "muse_spark":
         text, recipients, tools = protocol.prompt(body)
         return [200000] + tokens(text), recipients, tools
@@ -171,6 +240,16 @@ def prepare(body):
         if role not in ("system", "user", "assistant"):
             raise ValueError("Text messages only")
         messages.append(dict(role=role, content=protocol.clean(msg["content"])))
+    if store.family == "deepseek_v4":
+        from mlx_vlm.models.deepseek_v4.encoding_dsv4 import encode_messages
+
+        return (
+            tok.encode(
+                encode_messages(messages, thinking_mode="chat"), add_special_tokens=False
+            ).ids,
+            ("user",),
+            None,
+        )
     ids = chat.apply_chat_template(
         messages,
         tokenize=True,
@@ -178,6 +257,10 @@ def prepare(body):
         enable_thinking=False,
         return_dict=False,
     )
+    if store.family == "glm5_next" and tok.decode(ids, skip_special_tokens=False).endswith(
+        "<think>"
+    ):
+        ids = list(ids) + tok.encode("</think>", add_special_tokens=False).ids
     return list(ids), ("user",), None
 
 
@@ -188,6 +271,8 @@ class Server(HTTPServer):
         return sock, address
 
     def service_actions(self):
+        if worker is not None and worker.proc.poll() is not None:
+            raise RuntimeError("Swift worker exited. Free memory before restarting Badger.")
         store.budget.tick(mx.get_active_memory())
 
 
@@ -231,9 +316,21 @@ class Handler(BaseHTTPRequestHandler):
             body = json.loads(self.rfile.read(size))
             if body["model"] != NAME:
                 raise ValueError("Unknown model")
-            ids, recipients, tools = prepare(body)
+            lookup = body.setdefault("badger_lookup", self.server.lookup)
+            if type(lookup) is not int or not 0 <= lookup <= 256 or (lookup and worker is None):
+                raise ValueError("badger_lookup requires Swift and an integer from 0 to 256")
+            pattern = body.setdefault("badger_pattern", self.server.pattern)
+            if (
+                type(pattern) is not int
+                or not 0 <= pattern <= 256
+                or (pattern and worker is None)
+            ):
+                raise ValueError("badger_pattern requires Swift and an integer from 0 to 256")
+            ids, recipients, tools = prepare(body, self.server.compact)
+            # File-writing calls must fit the complete serialized tool arguments.
+            default_limit = OUTPUT if worker is not None and tools else min(1024, OUTPUT)
             limit = int(
-                body.get("max_completion_tokens") or body.get("max_tokens") or min(1024, OUTPUT)
+                body.get("max_completion_tokens") or body.get("max_tokens") or default_limit
             )
             if not 1 <= limit <= OUTPUT or len(ids) > INPUT:
                 raise ValueError(f"Limit is {INPUT} input and {OUTPUT} output tokens.")
@@ -273,7 +370,9 @@ class Handler(BaseHTTPRequestHandler):
             answer = ""
             reason = "stop"
             msg = dict(role="assistant")
-            for piece in generate(ids, limit, recipients, tools):
+            for piece in chat_response(
+                body, ids, limit, recipients, tools, self.server.compact
+            ):
                 if piece is None:
                     reason = "length"
                 elif isinstance(piece, dict):
@@ -309,7 +408,8 @@ class Handler(BaseHTTPRequestHandler):
         except (BrokenPipeError, ConnectionResetError):
             log("Client disconnected")
         except MemoryError as e:
-            prefix.reset()
+            if worker is None:
+                prefix.reset()
             for page in store.budget.pages:
                 page.cache.clear()
             log(str(e))
@@ -323,8 +423,21 @@ class Handler(BaseHTTPRequestHandler):
             store.pulse = None
 
 
-def start(alias, p, checkpoint, ram, prompt, limit, key, vscode=False):
-    global NAME, INPUT, OUTPUT, BATCH, store, model, tok, stops, chat, auth
+def start(
+    alias,
+    p,
+    checkpoint,
+    plan,
+    prompt,
+    limit,
+    key,
+    vscode=False,
+    swift=False,
+    lookup=0,
+    compact=False,
+    pattern=0,
+):
+    global worker, NAME, INPUT, OUTPUT, BATCH, store, model, tok, stops, chat, auth
     NAME, INPUT, OUTPUT, BATCH = alias, p["input"], p["output"], p["batch"]
     store = checkpoint
     tok = Tokenizer.from_file(str(store.root / "tokenizer.json"))
@@ -335,20 +448,36 @@ def start(alias, p, checkpoint, ram, prompt, limit, key, vscode=False):
             tok.token_to_id("<|eom|>"),
             tok.token_to_id("<|start|>"),
         }
+    elif store.family == "deepseek_v4":
+        stops = {store.cfg["eos_token_id"]}
     else:
         from transformers import AutoTokenizer
 
         chat = AutoTokenizer.from_pretrained(
             str(store.root), local_files_only=True, trust_remote_code=False
         )
-        eos = store.cfg.get("eos_token_id", chat.eos_token_id)
+        eos = store.cfg.get("text_config", store.cfg).get("eos_token_id", chat.eos_token_id)
         stops = set(eos if isinstance(eos, list) else [eos])
         stops.add(chat.eos_token_id)
+        if store.family == "qwen4_exp":
+            stops.update(store.cfg["eos_token_id"])
     if prompt is None:
         auth = ("Bearer " + key).encode()
         server = Server(("127.0.0.1", p["port"]), Handler)
-    model = load(store, alias, ram, prompt is None)
-    prefix.reset()
+        server.lookup = lookup
+        server.pattern = pattern
+        server.compact = compact
+    if swift:
+        from .swift import SwiftWorker
+
+        worker = SwiftWorker(store, alias, plan, BATCH, live=prompt is None)
+        digits = [tok.token_to_id(str(n)) for n in range(10)]
+        if digits[0] is not None and digits == list(range(digits[0], digits[0] + 10)):
+            worker.zero = digits[0]
+        log("Swift worker ready", worker.proc.pid)
+    else:
+        model = load(store, alias, plan, prompt is None)
+        prefix.reset()
     if prompt is not None:
         ids, recipients, tools = prepare(dict(messages=[dict(role="user", content=prompt)]))
         if len(ids) > INPUT or not 1 <= limit <= OUTPUT:
@@ -367,5 +496,7 @@ def start(alias, p, checkpoint, ram, prompt, limit, key, vscode=False):
     except KeyboardInterrupt:
         pass
     finally:
+        if worker is not None:
+            worker.close()
         server.server_close()
         status_file(alias).unlink(missing_ok=True)
