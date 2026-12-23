@@ -1,0 +1,11 @@
+# Fallback for a separate Apple Silicon Python 3.11 environment.
+# See docs/configuration.md for the tested bundled versions.
+mlx>=0.32.5
+mlx-lm>=0.32.0
+numpy
+psutil
+transformers
+tokenizers
+jsonschema>=4.20
+referencing
+jinja2

@@ -1,0 +1,13 @@
+#!/bin/zsh
+set -eu
+cd "${0:A:h}"
+export PYTHONDONTWRITEBYTECODE=1
+R=/Applications/oMLX.app/Contents/Resources/Python
+if [[ -n "${BADGER_PYTHON:-}" ]]; then
+  exec "$BADGER_PYTHON" -m unittest discover -v
+elif [[ -x "$R/cpython-3.11/bin/python3.11" ]]; then
+  export PYTHONPATH="$R/framework-mlx-base/lib/python3.11/site-packages"
+  exec "$R/cpython-3.11/bin/python3.11" -m unittest discover -v
+else
+  exec python3 -m unittest discover -v
+fi

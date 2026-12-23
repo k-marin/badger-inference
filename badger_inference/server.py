@@ -1,0 +1,371 @@
+"""One authenticated, single-flight loopback server per model."""
+
+import json
+import secrets
+import time
+import uuid
+from http.server import BaseHTTPRequestHandler, HTTPServer
+
+import mlx.core as mx
+import psutil
+from mlx_lm.models.cache import make_prompt_cache
+from tokenizers import Tokenizer
+
+from .adapters import protocol, qwen
+from .budget import status_file
+from .engine import G, load, log
+
+
+def tokens(s):
+    return tok.encode(s, add_special_tokens=False).ids
+
+
+class Prefix:
+    def reset(self):
+        self.ids = []
+        self.kv = make_prompt_cache(model)
+
+    def start(self, ids):
+        if not hasattr(self, "kv"):
+            self.reset()
+        same = 0
+        for a, b in zip(self.ids, ids[:-1]):
+            if a != b:
+                break
+            same += 1
+        if same == 0 or not all(
+            callable(getattr(c, "trim", None)) and hasattr(c, "offset") for c in self.kv
+        ):
+            self.reset()
+            same = 0
+        else:
+            for c in self.kv:
+                c.trim(c.offset - same)
+        self.ids = self.ids[:same]
+        log("Prefix reuse", same, "of", len(ids))
+        return self.feed(ids[same:])
+
+    def feed(self, ids):
+        for n in range(0, len(ids), BATCH):
+            chunk = ids[n : n + BATCH]
+            store.budget.phase = (
+                f"prompt {n + 1}-{n + len(chunk)} of {len(ids)}"
+                if len(ids) > 1
+                else "generating"
+            )
+            try:
+                scores = model(mx.array([chunk]), cache=self.kv)[0, -1]
+                mx.eval(scores)
+                self.ids.extend(chunk)
+            except BaseException:
+                self.reset()
+                raise
+        return scores
+
+
+prefix = Prefix()
+
+
+def generate(ids, limit, recipients=("user",), tools=None):
+    started = time.monotonic()
+    old = store.reads, store.hits
+    emitted = ""
+    result = []
+    native = store.family == "qwen3_next" and bool(tools)
+    required = native and recipients == ("required",)
+    pending = required
+    try:
+        if store.family != "muse_spark":
+            scores = prefix.start(ids)
+            target = "user"
+        else:
+            scores, target = route(ids, recipients)
+        for step in range(limit):
+            i = mx.argmax(scores).item()
+            if i in stops:
+                if target != "user" or pending:
+                    raise ValueError("Incomplete tool request")
+                return
+            result.append(i)
+            text = tok.decode(result, skip_special_tokens=True)
+            if native:
+                visible, call = qwen.split((qwen.OPEN if required else "") + text)
+                pending = call is not None
+                if pending and qwen.CLOSE in call:
+                    yield qwen.parse(call.split(qwen.CLOSE, 1)[0], tools)
+                    return
+                text = visible
+            if target != "user":
+                if "</atem:invoke>" in text:
+                    yield protocol.parse(
+                        target,
+                        text.split("</atem:invoke>", 1)[0] + "</atem:invoke>",
+                        tools,
+                    )
+                    return
+            elif not text.endswith("\ufffd") and text.startswith(emitted):
+                yield text[len(emitted) :]
+                emitted = text
+            if step + 1 < limit:
+                scores = prefix.feed([i])
+        if target != "user" or pending:
+            raise ValueError("Tool request exceeded output budget")
+        yield None
+    finally:
+        store.budget.phase = "idle"
+        store.budget.tick(mx.get_active_memory(), True)
+        log(
+            f"{len(result)} generated in {time.monotonic() - started:.1f}s including prompt,",
+            store.reads - old[0],
+            "expert reads,",
+            store.hits - old[1],
+            "cache hits,",
+            round(psutil.Process().memory_info().rss / G, 1),
+            "GiB resident",
+        )
+
+
+def route(ids, recipients):
+    routes = {n: tokens("=" + n + "<|message|>") for n in recipients}
+    if len(routes) == 1:
+        target = next(iter(routes))
+        ids = (
+            ids
+            + routes[target]
+            + (tokens(protocol.opening(target)) if target != "user" else [])
+        )
+        scores = prefix.start(ids)
+    else:
+        scores = prefix.start(ids)
+        while len(routes) > 1:
+            options = sorted({v[0] for v in routes.values()})
+            pick = (
+                options[mx.argmax(scores[mx.array(options)]).item()]
+                if len(options) > 1
+                else options[0]
+            )
+            routes = {k: v[1:] for k, v in routes.items() if v[0] == pick}
+            extra = [pick]
+            if len(routes) == 1:
+                target = next(iter(routes))
+                extra += routes[target]
+                if target != "user":
+                    extra += tokens(protocol.opening(target))
+            scores = prefix.feed(extra)
+    return scores, target
+
+
+def prepare(body):
+    if store.family == "qwen3_next":
+        return qwen.prepare(chat, body)
+    if store.family == "muse_spark":
+        text, recipients, tools = protocol.prompt(body)
+        return [200000] + tokens(text), recipients, tools
+    if body.get("tools") and body.get("tool_choice") != "none":
+        raise ValueError("This adapter is text only. Select Ask and disable tools.")
+    messages = []
+    for msg in body["messages"]:
+        role = msg["role"]
+        if role == "developer":
+            role = "system"
+        if role not in ("system", "user", "assistant"):
+            raise ValueError("Text messages only")
+        messages.append(dict(role=role, content=protocol.clean(msg["content"])))
+    ids = chat.apply_chat_template(
+        messages,
+        tokenize=True,
+        add_generation_prompt=True,
+        enable_thinking=False,
+        return_dict=False,
+    )
+    return list(ids), ("user",), None
+
+
+class Server(HTTPServer):
+    def get_request(self):
+        sock, address = super().get_request()
+        sock.settimeout(30)
+        return sock, address
+
+    def service_actions(self):
+        store.budget.tick(mx.get_active_memory())
+
+
+class Handler(BaseHTTPRequestHandler):
+    def reply(self, code, obj):
+        data = json.dumps(obj).encode()
+        self.send_response(code)
+        self.send_header("Content-Type", "application/json")
+        self.send_header("Content-Length", str(len(data)))
+        self.end_headers()
+        self.wfile.write(data)
+
+    def do_GET(self):
+        if self.path == "/v1/models":
+            return self.reply(
+                200,
+                dict(
+                    object="list",
+                    data=[dict(id=NAME, object="model", owned_by="local")],
+                ),
+            )
+        self.send_error(404)
+
+    def do_POST(self):
+        if self.path != "/v1/chat/completions":
+            return self.send_error(404)
+        if not any(
+            secrets.compare_digest(self.headers.get(k, "").encode(), expected)
+            for k, expected in [
+                ("Authorization", auth),
+                ("X-Badger-Key", auth[7:]),
+                ("api-key", auth[7:]),
+                ("x-api-key", auth[7:]),
+            ]
+        ):
+            return self.send_error(401)
+        try:
+            size = int(self.headers.get("Content-Length", "0"))
+            if not 0 < size <= 2**20:
+                raise ValueError("Invalid request length")
+            body = json.loads(self.rfile.read(size))
+            if body["model"] != NAME:
+                raise ValueError("Unknown model")
+            ids, recipients, tools = prepare(body)
+            limit = int(
+                body.get("max_completion_tokens") or body.get("max_tokens") or min(1024, OUTPUT)
+            )
+            if not 1 <= limit <= OUTPUT or len(ids) > INPUT:
+                raise ValueError(f"Limit is {INPUT} input and {OUTPUT} output tokens.")
+            log(
+                "Accepted",
+                len(ids),
+                "input tokens, output limit",
+                limit,
+                "tools",
+                len(tools or {}),
+            )
+        except (KeyError, TypeError, ValueError, AttributeError) as e:
+            return self.reply(400, dict(error=dict(message=str(e))))
+        meta = dict(id="chatcmpl-" + uuid.uuid4().hex, model=NAME, created=int(time.time()))
+        stream = body.get("stream", False)
+
+        def send(delta, reason=None):
+            chunk = dict(
+                **meta,
+                object="chat.completion.chunk",
+                choices=[dict(index=0, delta=delta, finish_reason=reason)],
+            )
+            self.wfile.write(("data: " + json.dumps(chunk) + "\n\n").encode())
+
+        try:
+            if stream:
+                self.send_response(200)
+                self.send_header("Content-Type", "text/event-stream")
+                self.send_header("Cache-Control", "no-cache")
+                self.end_headers()
+                send(dict(role="assistant"))
+
+                def pulse():
+                    self.wfile.write(b": processing\n\n")
+
+                store.pulse = pulse
+            answer = ""
+            reason = "stop"
+            msg = dict(role="assistant")
+            for piece in generate(ids, limit, recipients, tools):
+                if piece is None:
+                    reason = "length"
+                elif isinstance(piece, dict):
+                    reason = "tool_calls"
+                    msg["tool_calls"] = [piece]
+                    if stream:
+                        send(dict(tool_calls=[dict(index=0, **piece)]))
+                else:
+                    if stream:
+                        send(dict(content=piece))
+                    answer += piece
+            msg["content"] = answer or None
+            if stream:
+                send({}, reason)
+                self.wfile.write(b"data: [DONE]\n\n")
+            else:
+                self.reply(
+                    200,
+                    dict(
+                        **meta,
+                        object="chat.completion",
+                        choices=[dict(index=0, message=msg, finish_reason=reason)],
+                    ),
+                )
+        except ValueError as e:
+            log("Tool validation failed", str(e))
+            if not stream:
+                self.reply(422, dict(error=dict(message=str(e))))
+            else:
+                self.wfile.write(
+                    ("data: " + json.dumps(dict(error=dict(message=str(e)))) + "\n\n").encode()
+                )
+        except (BrokenPipeError, ConnectionResetError):
+            log("Client disconnected")
+        except MemoryError as e:
+            prefix.reset()
+            for page in store.budget.pages:
+                page.cache.clear()
+            log(str(e))
+            if not stream:
+                self.reply(503, dict(error=dict(message=str(e))))
+            else:
+                self.wfile.write(
+                    ("data: " + json.dumps(dict(error=dict(message=str(e)))) + "\n\n").encode()
+                )
+        finally:
+            store.pulse = None
+
+
+def start(alias, p, checkpoint, ram, prompt, limit, key, vscode=False):
+    global NAME, INPUT, OUTPUT, BATCH, store, model, tok, stops, chat, auth
+    NAME, INPUT, OUTPUT, BATCH = alias, p["input"], p["output"], p["batch"]
+    store = checkpoint
+    tok = Tokenizer.from_file(str(store.root / "tokenizer.json"))
+    if store.family == "muse_spark":
+        stops = {
+            200001,
+            tok.token_to_id("<|eot|>"),
+            tok.token_to_id("<|eom|>"),
+            tok.token_to_id("<|start|>"),
+        }
+    else:
+        from transformers import AutoTokenizer
+
+        chat = AutoTokenizer.from_pretrained(
+            str(store.root), local_files_only=True, trust_remote_code=False
+        )
+        eos = store.cfg.get("eos_token_id", chat.eos_token_id)
+        stops = set(eos if isinstance(eos, list) else [eos])
+        stops.add(chat.eos_token_id)
+    if prompt is None:
+        auth = ("Bearer " + key).encode()
+        server = Server(("127.0.0.1", p["port"]), Handler)
+    model = load(store, alias, ram, prompt is None)
+    prefix.reset()
+    if prompt is not None:
+        ids, recipients, tools = prepare(dict(messages=[dict(role="user", content=prompt)]))
+        if len(ids) > INPUT or not 1 <= limit <= OUTPUT:
+            raise ValueError("Outside profile token limits")
+        for piece in generate(ids, limit, recipients, tools):
+            print(piece or "", end="", flush=True)
+        print()
+        return
+    if vscode:
+        from .vscode import register
+
+        print(register(alias, p, store.adapter.tools))
+    log(f"Badger ready: http://127.0.0.1:{p['port']}/v1   model={alias}")
+    try:
+        server.serve_forever()
+    except KeyboardInterrupt:
+        pass
+    finally:
+        server.server_close()
+        status_file(alias).unlink(missing_ok=True)
