@@ -1,6 +1,18 @@
 """Swift-only Jundot Flash Next Q4. Expert banks stay resident, PLE is mapped."""
 
 PLE = "model.layers.1.ple.ple_embedding.ngram_embedding.shards."
+# Mirror the request bounds in native/flash-next/main.swift. The checkpoint
+# advertises a larger context than this worker accepts.
+MAX_CONTEXT = 32768
+MAX_OUTPUT = 8192
+
+
+def profile_limits(cfg, output=None):
+    text = cfg.get("text_config", cfg)
+    window = min(text.get("max_position_embeddings") or MAX_CONTEXT, MAX_CONTEXT)
+    if output is None:
+        output = min(4096, window // 4)
+    return window - output, output
 
 
 def text_index(index):
@@ -52,7 +64,7 @@ def validate(store):
 
 
 def choose_plan(store, profile, requested, gb, usable):
-    from ..planning import G, GB, Plan
+    from ..planning import GB, G, Plan
 
     if requested != "auto":
         raise ValueError("Use --mode auto for Swift Flash Next with mapped PLE")

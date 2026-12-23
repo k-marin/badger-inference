@@ -72,4 +72,16 @@ For the full model porting workflow, resident Swift path, speculative decoding a
 
 The [Flash Next adapter](../native/flash-next/README.md) keeps its experts resident. Its disk-backed component is the 32 GB n-gram embedding table. The text worker maps the checkpoint shards and gathers only the packed rows selected by the recent token history. The model's own MTP head supplies draft tokens. Each block is verified against the target model over the full vocabulary. A rejection restores the attention cache, recurrent states, convolution history and n-gram window at the same accepted prefix.
 
+### Reusing a prefix between requests
+
+The Flash Next worker keeps a single token sequence. It compares exact token IDs through the first difference, including all rendered instructions and tools. A checkpoint must lie inside that common span. Each target attention layer reuses its KV buffers and sparse indexer after both offsets have been verified and trimmed. Each recurrent layer restores all its slots, including the convolution and n-gram histories where present. The draft head pairs feature i with token i+1, so for n restored target tokens it rewinds to n−1, then resumes with the saved last feature and the new successor. Only an exact endpoint with a known prediction can skip target prefill entirely.
+
+Save checkpoints during prefill, near the prompt end, at a learned shared header and periodically after verified generation. Keep the final feature row compact and bound the number of saved states. The active branch can include only committed target inputs. A cancelled stream may leave different target and draft lengths. Check the actual offsets and start cold on any mismatch. Never infer a cache hit from matching strings, message counts, or the Python expert-cache metric.
+
+For other adapters, test the same prompt twice, change the next token after a saved boundary, branch after cancellation and compare with a fresh decode. Time first-token latency and entire editor turns separately. Include model calls, output length, cache warmth and user-visible task checks in the comparison. See the [offline replay checks](../native/flash-next/check_prefix.py).
+
+### Porting and profiling
+
 For another model, check the tensor shapes, group sizes and expert count before reusing Metal kernels. A new shared-expert precision or a partial final tile can require separate code. Test target-only decoding and rejected blocks, then vary draft depth and Metal command-buffer limits with the same prompts. Record first-token latency, verification time per round and actual visible throughput separately. See the [measurements](../native/flash-next/RESULTS.md).
+
+MLX builds a lazy computation graph. During Flash Next multi-token verification, Swift calls `asyncEval(h)` every four layers to let Metal execute the prefix while Swift constructs the remaining graph. The final logits read still synchronizes before committing any recurrent state or emitting a correction. Keep the submission interval independent of MTP depth. Compare alternating pairs on the same loaded worker and check exact token IDs, since sustained system load can distort results across separate launches.

@@ -4,6 +4,7 @@ import errno
 import re
 import socket
 
+from .adapters import flash_next
 from .config import path_of, validate_id, validate_profiles
 
 
@@ -34,15 +35,19 @@ def suggest(store, data, alias=None, gb=100):
     validate_id(alias)
     if alias in data:
         raise ValueError("Alias already in use. Choose --alias NAME.")
-    cfg = store.cfg.get("text_config", store.cfg)
-    window = cfg.get("max_position_embeddings") or 10240
-    output = min(2048, window // 4)
+    if getattr(store, "family", None) == "qwen4_exp":
+        input_tokens, output = flash_next.profile_limits(store.cfg)
+    else:
+        cfg = store.cfg.get("text_config", store.cfg)
+        window = cfg.get("max_position_embeddings") or 10240
+        output = min(2048, window // 4)
+        input_tokens = min(8192, window - output)
     p = dict(
         path=str(store.root),
         mode="auto",
         ram_gb=gb,
         port=next_port(data),
-        input=min(8192, window - output),
+        input=input_tokens,
         output=output,
         batch=store.adapter.batch,
     )

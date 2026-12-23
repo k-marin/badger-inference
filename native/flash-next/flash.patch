@@ -1,5 +1,5 @@
 diff --git a/Libraries/MLXLLM/Models/Qwen4Exp.swift b/Libraries/MLXLLM/Models/Qwen4Exp.swift
-index c752d20a..860f0487 100644
+index c752d20a..5008acdf 100644
 --- a/Libraries/MLXLLM/Models/Qwen4Exp.swift
 +++ b/Libraries/MLXLLM/Models/Qwen4Exp.swift
 @@ -94,7 +94,7 @@ public final class Qwen4ExpModel: Module, LLMModel, KVCacheDimensionProvider,
@@ -21,20 +21,27 @@ index c752d20a..860f0487 100644
      }
  
      public func sanitize(weights: [String: MLXArray]) throws -> [String: MLXArray] {
-@@ -163,3 +164,19 @@ extension Qwen4ExpModel {
+@@ -163,3 +164,26 @@ extension Qwen4ExpModel {
      public var toolCallFormat: ToolCallFormat? { .xmlFunction }
      public var reasoningConfig: ReasoningConfig? { QwenReasoningProtocol.tagged }
  }
 +
 +extension Qwen4ExpModel {
++    public func badgerSchedule(_ stride: Int) { model.verificationStride = stride }
++
 +    public func badgerBack(_ lookup: @escaping (MLXArray, [Int64], [Int], Int) -> MLXArray) {
 +        model.badgerBack(lookup)
 +    }
-+    public func badgerForward(_ ids: MLXArray, _ cache: [KVCache], prefill: Bool) throws
++    public func badgerForward(
++        _ ids: MLXArray, _ cache: [KVCache], prefill: Bool, step: Int = 512, boundary: Int = 0,
++        onChunk: ((Int, MLXArray) -> Void)? = nil
++    ) throws
 +        -> (MLXArray, MLXArray)
 +    {
 +        if prefill {
-+            let (last, streams) = try model.prefillStreams(ids, cache: cache, prefill: .init())
++            let (last, streams) = try model.prefillStreams(
++                ids, cache: cache, prefill: .init(stepSize: step),
++                boundary: boundary, onChunk: onChunk)
 +            return (argMax(logits(last),axis:-1).asType(.int32), streams)
 +        }
 +        let (x, streams) = model.forward(ids, cache: cache, checkpointAfter: 1)
@@ -82,7 +89,7 @@ index 042642ed..7fd14996 100644
          super.init(size: 2, leftPadding: leftPadding)
      }
 diff --git a/Libraries/MLXLMCommon/Models/Qwen4Exp.swift b/Libraries/MLXLMCommon/Models/Qwen4Exp.swift
-index d89a6070..3fbd96b3 100644
+index d89a6070..37b39e9e 100644
 --- a/Libraries/MLXLMCommon/Models/Qwen4Exp.swift
 +++ b/Libraries/MLXLMCommon/Models/Qwen4Exp.swift
 @@ -476,7 +476,7 @@ private final class Qwen4ExpFusedProjection {
@@ -117,7 +124,22 @@ index d89a6070..3fbd96b3 100644
          }
  
          var mixedQKV = projected[0]
-@@ -1337,7 +1342,7 @@ private final class Qwen4ExpSparseMoeBlock: Module, UnaryLayer {
+@@ -1326,7 +1331,13 @@ private final class Qwen4ExpSparseMoeBlock: Module, UnaryLayer {
+         let topLogits: MLXArray
+         // A few tokens take the fused top-k row by row, as one token does.
+         let experts = logits.dim(-1)
+-        if Device.defaultDevice().deviceType == .gpu, logits.size / experts <= qwen4ExpKernelRows,
++        var routeOrder: MLXArray? = nil
++        if badgerGroupedExperts, Device.defaultDevice().deviceType == .gpu,
++            topK == 10, experts == 512, logits.dtype == .float32,
++            (2...8).contains(logits.size / experts)
++        {
++            (indices, topLogits, routeOrder) = badgerSelect(logits)
++        } else if Device.defaultDevice().deviceType == .gpu, logits.size / experts <= qwen4ExpKernelRows,
+             experts <= maxFusedRouterExperts, topK <= experts
+         {
+             (indices, topLogits) = fusedRouterTopK(
+@@ -1337,7 +1348,7 @@ private final class Qwen4ExpSparseMoeBlock: Module, UnaryLayer {
                  argPartition(-logits, kth: topK - 1, axis: -1)[.ellipsis, ..<topK])
              topLogits = takeAlong(logits, indices, axis: -1)
          }
@@ -126,7 +148,16 @@ index d89a6070..3fbd96b3 100644
              qwen4ExpSupportsMoEDecode(
                  x, indices: indices, logits: topLogits, hyper: residual.hyper,
                  inject: residual.inject, streams: residual.connection.hc),
-@@ -1544,8 +1549,13 @@ private final class Qwen4ExpGatedResidual: Module {
+@@ -1349,7 +1360,7 @@ private final class Qwen4ExpSparseMoeBlock: Module, UnaryLayer {
+             type(of: switchMLP) == SwitchGLU.self, switchMLP.activationProduct != nil
+         {
+             return qwen4ExpMoEDecode(
+-                x, indices: indices, logits: topLogits, weights: weights, hyper: residual.hyper,
++                order: routeOrder, x, indices: indices, logits: topLogits, weights: weights, hyper: residual.hyper,
+                 inject: residual.inject, streams: residual.connection.hc)
+         }
+         let shared: MLXArray
+@@ -1544,8 +1555,13 @@ private final class Qwen4ExpGatedResidual: Module {
              )
          }
          let normed = hcNorm(hyper)
@@ -142,7 +173,7 @@ index d89a6070..3fbd96b3 100644
          let mixed = fusions.mix(up.reshaped(prefix + [hc, d]), normed.reshaped(prefix + [hc, d]))
          guard useCombine else { return (mixed, nil) }
          return (mixed, blockInjectWeight.map { $0(normed) } ?? down[.ellipsis, lowrank...])
-@@ -1681,6 +1691,7 @@ private enum Qwen4ExpNGramHash {
+@@ -1681,6 +1697,7 @@ private enum Qwen4ExpNGramHash {
  private final class Qwen4ExpNGramEmbedding: Module {
      let ngramSize: Int
      let headsPerNgram: Int
@@ -150,7 +181,7 @@ index d89a6070..3fbd96b3 100644
      let ngramHeads: Int
      let eosTokenId: Int
      let headVocabSizes: [Int]
-@@ -1699,16 +1710,14 @@ private final class Qwen4ExpNGramEmbedding: Module {
+@@ -1699,16 +1716,14 @@ private final class Qwen4ExpNGramEmbedding: Module {
          headsPerNgram = args.headsPerNgram
          ngramHeads = (ngramSize - 1) * headsPerNgram
          eosTokenId = args.eosTokenId
@@ -169,7 +200,7 @@ index d89a6070..3fbd96b3 100644
  
          let multipliers = Qwen4ExpNGramHash.multipliers(
              vocabularySize: args.vocabularySize, ngramSize: ngramSize,
-@@ -1755,6 +1764,7 @@ private final class Qwen4ExpNGramEmbedding: Module {
+@@ -1755,6 +1770,7 @@ private final class Qwen4ExpNGramEmbedding: Module {
              checkpoint.slots[3] = checkpoint.window(history, n: n - 1) ^ eosTokenId
          }
  
@@ -177,7 +208,14 @@ index d89a6070..3fbd96b3 100644
          if ngramSize >= 2,
              qwen4ExpSupportsNGramEmbedding(ngramEmbedding, headsPerNgram: headsPerNgram)
          {
-@@ -2099,6 +2109,15 @@ package final class Qwen4ExpModelInner: Module {
+@@ -2072,4 +2088,6 @@ private final class Qwen4ExpDecoderLayer: Module {
+ package final class Qwen4ExpModelInner: Module {
++    // In verification, submit completed layer groups while Swift builds the rest.
++    package var verificationStride = 0
+     let configuration: Qwen4ExpTextConfiguration
+     let hc: Int
+     let firstAttention: Int
+@@ -2099,6 +2117,15 @@ package final class Qwen4ExpModelInner: Module {
      package var decoderLayers: [Module] { layers }
  
      /// The n-gram tables of the PLE layers. Only lookups read them.
@@ -193,7 +231,48 @@ index d89a6070..3fbd96b3 100644
      package var ngramTables: [Embedding] {
          layers.flatMap { $0.ple?.pleEmbedding.ngramEmbedding ?? [] }
      }
-@@ -2257,7 +2276,9 @@ extension Qwen4ExpModelInner {
+@@ -2158,20 +2185,38 @@ package final class Qwen4ExpModelInner: Module {
+             h = layer(
+                 h, mask: mask, convMask: convMask, cache: cache?[i], ids: ids, rotary: rotary,
+                 checkpointAfter: checkpointAfter)
++            if checkpointAfter != nil, verificationStride > 0, (i+1) % verificationStride == 0 {
++                asyncEval(h)
++            }
+         }
+         return (hyperConnectionMixer(h).mixed, h)
+     }
+
+     /// The last mixed row of the prompt `ids` `[1, L]` and the streams of every row, which an
+     /// MTP head reads, prefilled in the chunks of `prefill`.
+-    package func prefillStreams(_ ids: MLXArray, cache: [KVCache], prefill: PrefillParameters)
++    package func prefillStreams(
++        _ ids: MLXArray, cache: [KVCache], prefill: PrefillParameters,
++        boundary: Int = 0, onChunk: ((Int, MLXArray) -> Void)? = nil
++    )
+         throws -> (mixed: MLXArray, streams: MLXArray)
+     {
+         var streams = [MLXArray]()
+         let total = ids.dim(1)
+-        let processed = try prefill.forEachChunk(total: total) { range in
++        // Preserve a short tail for edits near the end of a turn. The
++        // stock caller keeps its original one-token final pass.
++        let tail = onChunk != nil && total >= 256 ? 64 : 1
++        func consume(_ range: Range<Int>) {
+             streams.append(forward(ids[0..., range], cache: cache).streams)
+             asyncEval(cache, streams)
++            onChunk?(range.upperBound, streams.last!)
++        }
++        let processed = try prefill.forEachChunk(total: total, reserving: tail) { range in
++            if range.lowerBound < boundary && boundary < range.upperBound {
++                consume(range.lowerBound..<boundary)
++                consume(boundary..<range.upperBound)
++            } else {
++                consume(range)
++            }
+         }
+         if processed > 0 { eval(cache) }
+         let last = forward(ids[0..., processed...], cache: cache)
+@@ -2257,7 +2302,9 @@ extension Qwen4ExpModelInner {
      {
          // HF and mlx-vlm (flat layout, `shards.{i}` n-gram names) store these norms as
          // `w` for a `1 + w` scale; other checkpoints already hold `1 + w`.
@@ -204,7 +283,7 @@ index d89a6070..3fbd96b3 100644
              key.hasPrefix("model.language_model.")
                  || (key.hasPrefix("language_model.") && key.contains(".ngram_embedding.shards."))
          }
-@@ -2310,6 +2331,10 @@ extension Qwen4ExpModelInner {
+@@ -2310,6 +2357,10 @@ extension Qwen4ExpModelInner {
                  $0.hasPrefix("\(prefix)shards.") && $0.hasSuffix(".weight")
              }
              let sizes = try ngramEmbedding(forKey: key).headVocabSizes
@@ -215,7 +294,7 @@ index d89a6070..3fbd96b3 100644
              try Self.moveQuantization(
                  &checkpoint, from: (0 ..< count).map { "\(prefix)shards.\($0)" },
                  to: sizes.indices.map { "\(prefix)\($0)" })
-@@ -2649,7 +2674,7 @@ package final class Qwen4ExpMTPPredictor: Module {
+@@ -2649,7 +2700,7 @@ package final class Qwen4ExpMTPPredictor: Module {
  
      /// The head's streams after its layers, for `tokens` `[B, L]` and the streams `[B, L, hc *
      /// hidden]` that predicted them.
@@ -224,7 +303,7 @@ index d89a6070..3fbd96b3 100644
          _ tokens: MLXArray, streams: MLXArray, target: any Qwen4ExpMTPTarget, cache: [KVCache]
      ) -> MLXArray {
          let embedding = fcEmbedding(preFCNormEmbedding(target.qwen4ExpModel.embedTokens(tokens)))
-@@ -2667,7 +2692,7 @@ package final class Qwen4ExpMTPPredictor: Module {
+@@ -2667,7 +2718,7 @@ package final class Qwen4ExpMTPPredictor: Module {
      }
  
      /// The token the head predicts after the last row of `streams`.
@@ -233,10 +312,75 @@ index d89a6070..3fbd96b3 100644
          _ streams: MLXArray, target: any Qwen4ExpMTPTarget, sampler: any LogitSampler
      ) -> MLXArray {
          let hidden = hyperConnectionMixer(streams[0..., (-1)..., 0...]).mixed
+@@ -2676,6 +2727,23 @@ package final class Qwen4ExpMTPPredictor: Module {
+                 hidden: hidden, targetEmbedTokens: target.qwen4ExpModel.embedTokens,
+                 lmHead: target.qwen4ExpLMHead, sampler: sampler)
+         }
++        if let q = head.shortlist, sampler is ArgMaxSampler, let offsets = head.common.biases {
++            // Interleave the groups so adjacent token IDs can both reach the
++            // Q8 rescoring pass. Special tokens always compete at full precision.
++            let groups = 256
++            let rough = q(hidden).reshaped(Self.draftHeadTokens / groups, groups)
++            let picks = argMax(rough, axis: 0).asType(.int32) * Int32(groups)
++                + MLXArray.arange(0, groups, dtype: .int32)
++            let scores = quantizedMatmul(hidden, take(head.common.weight, picks, axis: 0),
++                scales: take(head.common.scales, picks, axis: 0),
++                biases: take(offsets, picks, axis: 0),
++                transpose: true, groupSize: head.common.groupSize, bits: head.common.bits)
++            let logits = concatenated([scores, head.special(hidden)], axis: -1)
++            let id = argMax(logits, axis: -1).asType(.int32)
++            let selected = take(picks, minimum(id, Int32(groups - 1)), axis: 0)
++            return MLX.where(id .< Int32(groups), selected,
++                id + Int32(Self.draftHeadTokens + head.skipped - groups))
++        }
+         let common = head.common(hidden)
+         let special = head.special(hidden)
+         let skipped = MLXArray.full(
+@@ -2688,7 +2756,10 @@ package final class Qwen4ExpMTPPredictor: Module {
+     /// The rows of the target's output projection the head drafts over: the 65,536 lowest token
+     /// ids, which text mostly uses, and the special tokens from the first end token on. The
+     /// target verifies every draft over the whole vocabulary.
++    // This cache belongs only to the draft model. All target logits retain
++    // their original precision and vocabulary, including during verification.
+     private struct DraftHead {
++        let shortlist: QuantizedLinear?
+         let source: MLXArray
+         let common: QuantizedLinear
+         let special: QuantizedLinear
+@@ -2714,8 +2785,19 @@ package final class Qwen4ExpMTPPredictor: Module {
+                     biases: lmHead.biases?[range], groupSize: lmHead.groupSize,
+                     bits: lmHead.bits, mode: lmHead.mode)
+             }
++            let common = rows(0 ..< first)
++            var shortlist: QuantizedLinear?
++            if ProcessInfo.processInfo.environment["BADGER_DRAFT_HEAD"] == "shortlist",
++                common.bits == 8, common.mode == .affine, let bias = common.biases
++            {
++                let values = dequantized(common.weight, scales: common.scales, biases: bias,
++                    groupSize: common.groupSize, bits: common.bits)
++                let q = QuantizedLinear(weight: values, bias: nil, groupSize: 32, bits: 4)
++                eval(q)
++                shortlist = q
++            }
+             let head = DraftHead(
+-                source: lmHead.weight, common: rows(0 ..< first),
++                shortlist: shortlist, source: lmHead.weight, common: common,
+                 special: rows(special ..< configuration.vocabularySize),
+                 skipped: special - first)
+             draftHeadCache = head
 diff --git a/Libraries/MLXLMCommon/Models/Qwen4ExpKernels.swift b/Libraries/MLXLMCommon/Models/Qwen4ExpKernels.swift
-index 79bd65e9..bb7bd3ef 100644
+index 79bd65e9..6564869f 100644
 --- a/Libraries/MLXLMCommon/Models/Qwen4ExpKernels.swift
 +++ b/Libraries/MLXLMCommon/Models/Qwen4ExpKernels.swift
+@@ -65,7 +65,7 @@ private final class Qwen4ExpKernels: Sendable {
+             name: "qwen4_exp_moe_experts_up",
+             inputNames: [
+                 "x", "idx", "gw", "gs", "gb", "uw", "us", "ub", "shw", "shs", "shb", "suw", "sus",
+-                "sub", "sgw", "sgs", "sgb",
++                "sub", "sgw", "sgs", "sgb", "order",
+             ],
+             outputNames: ["act", "shared_gate"], source: moeExpertsUpSource,
+             header: mlxOperationsHeader)
 @@ -577,8 +577,8 @@ private let gatedDeltaNetSource = """
                  }
                  out = simd_sum(out);
@@ -271,7 +415,32 @@ index 79bd65e9..bb7bd3ef 100644
          ],
          outputDTypes: [dtype, dtype, .float32, dtype, .float32])
      return (out[0], out[1], out[2], split > 0 ? (out[3], out[4]) : nil)
-@@ -944,21 +945,35 @@ private let moeExpertsUpSource = """
+@@ -937,28 +938,59 @@ private let moeExpertsUpSource = """
+         constexpr int UNITS = (K + 1) * I / 2;
+         uint lane = thread_index_in_simdgroup;
+         int unit = threadgroup_position_in_grid.x * 2 + simdgroup_index_in_threadgroup;
+-        if (unit > UNITS) return;
+         uint token = threadgroup_position_in_grid.y;
++        if (SORT) {
++            constexpr int TILE = 16;
++            // Two SIMD groups per threadgroup. Each position adds
++            // one shared gate and one unused slot after the row pairs.
++            int flat = int(token) * (UNITS + 2) + unit;
++            if (flat < S * UNITS) {
++                int group = flat / (TILE * S);
++                int pos = (group / (I / (2*TILE))) * S + (flat / TILE) % S;
++                int rowid = (group % (I / (2*TILE))) * TILE + flat % TILE;
++                int route = int(order[pos]);
++                token = route / (K+1);
++                unit = (route % (K+1)) * (I/2) + rowid;
++            } else {
++                token = flat - S * UNITS;
++                if (token >= S) return;
++                unit = UNITS;
++            }
++        } else if (unit > UNITS) return;
+         x += token * D;
+         idx += token * K;
          act += token * (K + 1) * I;
          shared_gate += token;
          thread float x_thread[V];
@@ -319,7 +488,7 @@ index 79bd65e9..bb7bd3ef 100644
          // Rows 2u and 2u + 1 of one expert's gate and up projections.
          int slot = unit / (I / 2);
          int i = (unit % (I / 2)) * 2;
-@@ -1021,13 +1036,27 @@ private let moeExpertsDownSource = """
+@@ -1021,13 +1053,27 @@ private let moeExpertsDownSource = """
  
          // Simdgroup j: rows f0 to f0 + F - 1 of routed expert j's down projection, or of the
          // shared one for j = K.
@@ -349,7 +518,7 @@ index 79bd65e9..bb7bd3ef 100644
              float sum = load_vector4_from<T, V>(act + j * I + k + lane * V, x_thread);
              int g = (k + lane * V) / GS;
              int o = (k + lane * V) / 2;
-@@ -1048,17 +1077,17 @@ private let moeExpertsDownSource = """
+@@ -1048,17 +1094,17 @@ private let moeExpertsDownSource = """
              maxval = (maxval < logits[j]) ? logits[j] : maxval;
          }
          float e[K];
@@ -371,7 +540,7 @@ index 79bd65e9..bb7bd3ef 100644
          float inv = 1 / total;
  
          for (int r = 0; r < F; r++) {
-@@ -1111,15 +1140,15 @@ struct Qwen4ExpMoEDecodeWeights {
+@@ -1111,15 +1157,15 @@ struct Qwen4ExpMoEDecodeWeights {
                      && $0.scales.dtype == dtype && $0.biases?.dtype == dtype
              }),
              linears.allSatisfy({
@@ -390,7 +559,7 @@ index 79bd65e9..bb7bd3ef 100644
              up.outputDims == intermediate, down.inputDims == intermediate,
              down.outputDims == hidden, sharedGate.shape == (intermediate, hidden),
              sharedUp.shape == (intermediate, hidden), sharedDown.shape == (hidden, intermediate),
-@@ -1144,7 +1173,7 @@ func qwen4ExpSupportsMoEDecode(
+@@ -1144,7 +1190,7 @@ func qwen4ExpSupportsMoEDecode(
      let hidden = x.dim(-1)
      let tokens = x.size / Swift.max(hidden, 1)
      return runsDecodeKernels(x.dtype) && tokens <= qwen4ExpKernelRows
@@ -399,7 +568,28 @@ index 79bd65e9..bb7bd3ef 100644
          && logits.size == indices.size && logits.dtype == .float32
          && indices.dtype == .uint32 && hyper.dtype == x.dtype && inject.dtype == x.dtype
          && hyper.size == x.size * streams && inject.size == tokens * streams && hidden % 8 == 0
-@@ -1442,3 +1471,94 @@ func qwen4ExpRouterLogits(_ x: MLXArray, weight: MLXArray) -> MLXArray {
+@@ -1156,6 +1202,7 @@ func qwen4ExpSupportsMoEDecode(
+ /// - Returns: the streams `hyper` with the MoE output injected, as
+ ///   ``qwen4ExpMoECombine(sorted:inverseOrder:logits:sharedGate:shared:residual:)`` gives them.
+ func qwen4ExpMoEDecode(
++    order: MLXArray?,
+     _ x: MLXArray, indices: MLXArray, logits: MLXArray, weights: Qwen4ExpMoEDecodeWeights,
+     hyper: MLXArray, inject: MLXArray, streams: Int
+ ) -> MLXArray {
+@@ -1175,9 +1222,10 @@ func qwen4ExpMoEDecode(
+             weights.sharedGate.weight, weights.sharedGate.scales, weights.sharedGate.biases!,
+             weights.sharedUp.weight, weights.sharedUp.scales, weights.sharedUp.biases!,
+             weights.sharedExpertGate.weight, weights.sharedExpertGate.scales,
+-            weights.sharedExpertGate.biases!,
++            weights.sharedExpertGate.biases!, order ?? indices.reshaped(-1),
+         ],
+-        template: [("T", dtype), ("K", k), ("D", hidden), ("I", intermediate), ("GS", groupSize)],
++        template: [("T", dtype), ("K", k), ("D", hidden), ("I", intermediate), ("GS", groupSize),
++            ("S", tokens), ("SORT", order != nil && intermediate % 32 == 0 ? 1 : 0)],
+         grid: (64 * ((units + 1) / 2), tokens, 1),
+         threadGroup: (64, 1, 1),
+         outputShapes: [[tokens * (k + 1) * intermediate], [tokens]],
+@@ -1442,3 +1490,152 @@ func qwen4ExpRouterLogits(_ x: MLXArray, weight: MLXArray) -> MLXArray {
          outputShapes: [Array(x.shape.dropLast()) + [experts]],
          outputDTypes: [.float32])[0]
  }
@@ -493,4 +683,62 @@ index 79bd65e9..bb7bd3ef 100644
 +        template: [("T", x.dtype), ("D", d), ("S", s), ("N", n)],
 +        grid: (32*n,1,1), threadGroup: (64,1,1),
 +        outputShapes: [Array(x.shape.dropLast()) + [n]], outputDTypes: [x.dtype])[0]
++}
++
++// MARK: - Flash Next grouped routing
++
++// Flash Next has 512 router logits and ten routes per position. One SIMD
++// group selects the ten winners of one position. Ties go to lower expert IDs.
++// Keep the original score order for combining. Only the gate/up execution
++// order changes so adjacent tiles can reuse the same expert weights.
++let badgerGroupedExperts = ProcessInfo.processInfo.environment["BADGER_EXPERTS"] != "original"
++
++private let badgerRoutes = MLXFast.metalKernel(
++    name: "badger_routes", inputNames: ["values"], outputNames: ["ids", "scores", "order"],
++    source: """
++        uint lane = thread_index_in_simdgroup;
++        uint row = simdgroup_index_in_threadgroup;
++        uint t = row * 32 + lane;
++        threadgroup uint keys[S*10];
++        uint local[16];
++        for (uint j = 0; j < 16; ++j) {
++            float v = values[row*512 + j*32 + lane];
++            uint b = v == 0.0f ? 0u : as_type<uint>(v);
++            local[j] = isnan(v) ? 0xffffffffu : b ^ (uint(int(b) >> 31) | 0x80000000u);
++        }
++        #pragma clang loop unroll(disable)
++        for (uint q = 0; q < 10; ++q) {
++            uint best = 0;
++            for (uint j = 0; j < 16; ++j) best = max(best, local[j]);
++            uint hi = simd_max(best);
++            uint win = 512;
++            for (uint j = 0; j < 16; ++j)
++                if (local[j] == hi) win = min(win, j*32+lane);
++            win = simd_min(win);
++            for (uint j = 0; j < 16; ++j)
++                if (j*32+lane == win) local[j] = 0;
++            if (lane == 0) {
++                uint slot = row*10+q;
++                ids[slot] = win;
++                scores[slot] = values[row*512+win];
++                keys[slot] = (win << 16) | (row*11 + q);
++            }
++        }
++        threadgroup_barrier(mem_flags::mem_threadgroup);
++        if (t < S*10) {
++            uint key = keys[t];
++            uint rank = 0;
++            for (uint j = 0; j < S*10; ++j) rank += uint(keys[j] < key);
++            order[rank] = key & 0xffff;
++        }
++        if (t < S) order[S*10+t] = t*11+10;
++        """)
++
++func badgerSelect(_ logits: MLXArray) -> (MLXArray, MLXArray, MLXArray) {
++    let n = logits.size / 512
++    let shape = Array(logits.shape.dropLast()) + [10]
++    let result = badgerRoutes([logits], template: [("S", n)],
++        grid: (32*n,1,1), threadGroup: (32*n,1,1),
++        outputShapes: [shape,shape,[n*11]], outputDTypes: [.uint32,.float32,.uint32])
++    return (result[0], result[1], result[2])
 +}

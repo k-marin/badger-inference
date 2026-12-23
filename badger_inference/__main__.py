@@ -5,6 +5,7 @@ import struct
 import sys
 from pathlib import Path
 
+from .adapters import flash_next
 from .checkpoint import Store
 from .config import (
     MODES,
@@ -48,8 +49,8 @@ def parser():
     add.add_argument("path")
     add.add_argument("--port", type=int, required=True)
     add.add_argument("--ram-gb", type=int, default=48)
-    add.add_argument("--input", type=int, default=32768)
-    add.add_argument("--output", type=int, default=4096)
+    add.add_argument("--input", type=int)
+    add.add_argument("--output", type=int)
     add.add_argument("--batch", type=int)
     add.add_argument("--mode", choices=MODES, default="auto")
     for cmd in ["plan", "verify", "serve", "run", "status", "set-ram", "vscode"]:
@@ -135,8 +136,13 @@ def inspect(root):
 
 def context(s, p):
     window = s.cfg.get("text_config", s.cfg).get("max_position_embeddings")
-    if s.family == "qwen4_exp" and (p["input"] + p["output"] > 32768 or p["output"] > 8192):
-        raise ValueError("Flash Next supports up to 32768 total and 8192 output tokens")
+    if s.family == "qwen4_exp" and (
+        p["input"] + p["output"] > flash_next.MAX_CONTEXT or p["output"] > flash_next.MAX_OUTPUT
+    ):
+        raise ValueError(
+            f"Flash Next supports up to {flash_next.MAX_CONTEXT} total "
+            f"and {flash_next.MAX_OUTPUT} output tokens"
+        )
     if window and p["input"] + p["output"] > window:
         raise ValueError(f"Input + output exceeds model window {window}")
     if p["batch"] > s.adapter.batch:
@@ -185,13 +191,18 @@ def main():
             raise ValueError("Use a new model ID and unused profile port")
         root = resolve(args.path)
         s = Store(root).validate()
+        if s.family == "qwen4_exp":
+            default_input, output = flash_next.profile_limits(s.cfg, args.output)
+        else:
+            default_input = 32768
+            output = args.output if args.output is not None else 4096
         p = dict(
             path=str(root),
             ram_gb=args.ram_gb,
             mode=args.mode,
             port=args.port,
-            input=args.input,
-            output=args.output,
+            input=args.input if args.input is not None else default_input,
+            output=output,
             batch=args.batch if args.batch is not None else s.adapter.batch,
         )
         context(s, p)

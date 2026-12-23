@@ -1,4 +1,4 @@
-"""Qwen3-Coder's native XML protocol. Only the client may execute a tool."""
+"""Native Qwen3-Coder and Flash Next XML. Only the client may execute a tool."""
 
 import json
 import re
@@ -7,13 +7,14 @@ from . import protocol
 
 OPEN = "<tool_call>"
 CLOSE = "</tool_call>"
+FAMILIES = ("qwen3_next", "qwen4_exp")
 
 
 class InvalidCall(ValueError):
     pass
 
 
-def prepare(chat, body, *, retry=False, compact=False):
+def prepare(chat, body, *, retry=False, compact=False, flash=False):
     tools = {}
     choice = body.get("tool_choice") or "auto"
     if choice != "none":
@@ -44,6 +45,12 @@ def prepare(chat, body, *, retry=False, compact=False):
         if role not in ("user", "system", "assistant", "tool"):
             raise ValueError("Unsupported role")
         entry = dict(role=role, content=protocol.clean(msg.get("content") or ""))
+        if flash and role == "system" and messages:
+            # Flash Next accepts a single system message at the beginning.
+            if len(messages) != 1 or messages[0]["role"] != "system":
+                raise ValueError("Flash Next requires system instructions before the user")
+            messages[0]["content"] += "\n\n" + entry["content"]
+            continue
         if role == "assistant" and msg.get("tool_calls"):
             entry["tool_calls"] = []
             for tc in msg["tool_calls"]:
@@ -66,6 +73,22 @@ def prepare(chat, body, *, retry=False, compact=False):
         messages.append(entry)
     if not messages:
         raise ValueError("Missing messages")
+    # Preserve the exact template for plain Flash Next prompts and benchmarks.
+    if (
+        flash
+        and not retry
+        and not tools
+        and choice == "auto"
+        and all(m["role"] == "user" for m in messages)
+    ):
+        ids = chat.apply_chat_template(
+            messages,
+            tokenize=True,
+            add_generation_prompt=True,
+            enable_thinking=False,
+            return_dict=False,
+        )
+        return list(ids), (choice,), tools
     if messages[0]["role"] != "system":
         messages.insert(0, dict(role="system", content="You are a helpful coding assistant."))
     if tools:
@@ -75,6 +98,20 @@ def prepare(chat, body, *, retry=False, compact=False):
             + ", ".join(tools)
             + ". Ignore examples of any other tool names. Answer directly if no tool is needed."
         )
+        if flash:
+            # Copilot can put thousands of tokens between the XML template and
+            # the task. Repeat required keys without inventing tool aliases.
+            required = {
+                name: spec["parameters"]["required"]
+                for name, spec in tools.items()
+                if spec["parameters"].get("required")
+            }
+            guide += (
+                " Report a file change only when a tool result confirms it succeeded."
+                " Include every required parameter with its exact name in a separate"
+                " <parameter=...> block. Required names by function: "
+                + protocol.clean(protocol.dump(required))
+            )
         if retry:
             guide += (
                 " Your previous attempt used an invalid tool call. Choose an available"
@@ -87,6 +124,11 @@ def prepare(chat, body, *, retry=False, compact=False):
                 )
     else:
         guide = "No tools are available. Answer directly from the supplied context. If a file is missing, ask the user to attach it. Never simulate a tool call or print a placeholder view command."
+        if flash:
+            guide += (
+                " For a request to create code, give the complete code directly in chat."
+                " Do not print XML tool calls or claim to have edited files."
+            )
     if compact and tools:
         # Qwen attaches tool schemas to the first system message. Keep
         # changing workspace details after it, preserving the client roles.

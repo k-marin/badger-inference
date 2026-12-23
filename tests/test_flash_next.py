@@ -1,8 +1,12 @@
-from types import SimpleNamespace
 import unittest
+from pathlib import Path
+from types import SimpleNamespace
+from unittest.mock import patch
 
-from badger_inference.__main__ import parser
+from badger_inference.__main__ import context, parser
+from badger_inference.adapters import ADAPTERS
 from badger_inference.adapters.flash_next import PLE, text_index, validate
+from badger_inference.onboard import suggest
 from badger_inference.planning import GB, G, choose
 
 
@@ -11,8 +15,33 @@ class FlashNext(unittest.TestCase):
         self.vm = SimpleNamespace(total=128 * G, available=105 * GB)
         self.p = dict(input=8192, output=2048)
         self.s = SimpleNamespace(
-            family="qwen4_exp", total=107 * GB, ple_bytes=32 * GB, cfg={}
+            family="qwen4_exp",
+            adapter=ADAPTERS["qwen4_exp"],
+            root=Path("/tmp/Flash Next").resolve(),
+            total=107 * GB,
+            ple_bytes=32 * GB,
+            cfg={},
         )
+
+    @patch("badger_inference.onboard.next_port", return_value=18107)
+    def test_profile_window(self, _port):
+        for window, expected in (
+            (262144, (28672, 4096)),
+            (None, (28672, 4096)),
+            (8192, (6144, 2048)),
+        ):
+            with self.subTest(window=window):
+                self.s.cfg = {"text_config": {"max_position_embeddings": window}}
+                _, profile = suggest(self.s, {})
+                self.assertEqual((profile["input"], profile["output"]), expected)
+                context(self.s, profile)
+                with self.assertRaises(ValueError):
+                    context(self.s, dict(profile, input=profile["input"] + 1))
+
+    def test_output_bound(self):
+        context(self.s, dict(input=24576, output=8192, batch=512))
+        with self.assertRaises(ValueError):
+            context(self.s, dict(input=24575, output=8193, batch=512))
 
     def test_counts_only_resident_weights(self):
         p = choose(self.s, self.p, "auto", 100, self.vm)

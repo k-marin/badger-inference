@@ -2,7 +2,7 @@ import json
 import unittest
 from unittest.mock import Mock
 
-from badger_inference.adapters import qwen
+from badger_inference.adapters import ADAPTERS, qwen
 
 
 class TestQwen(unittest.TestCase):
@@ -34,6 +34,67 @@ class TestQwen(unittest.TestCase):
         self.assertEqual(qwen.split("Read\n<tool_"), ("Read\n", None))
         self.assertEqual(qwen.split("Read\n<tool_call>" + self.xml), ("Read\n", self.xml))
         self.assertIsNone(qwen.split("```xml\n<tool_call>\n```")[1])
+
+    def test_flash_tools_and_history(self):
+        self.assertTrue(ADAPTERS["qwen4_exp"].tools)
+        chat = Mock()
+        chat.apply_chat_template.return_value = [1]
+        chat.encode.return_value = [2]
+        body = dict(
+            messages=[
+                dict(role="system", content="Workspace"),
+                dict(role="developer", content="Read only"),
+                dict(role="user", content="Read the note"),
+            ],
+            tools=[dict(type="function", function=self.tools["view"])],
+            tool_choice=dict(type="function", function=dict(name="view")),
+        )
+        ids, choice, available = qwen.prepare(chat, body, flash=True)
+        self.assertEqual((ids, choice, set(available)), ([1, 2], ("required",), {"view"}))
+        chat.encode.assert_called_once_with(qwen.OPEN, add_special_tokens=False)
+        args = chat.apply_chat_template.call_args
+        self.assertEqual([m["role"] for m in args.args[0]], ["system", "user"])
+        self.assertTrue(args.args[0][0]["content"].startswith("Workspace\n\nRead only"))
+        self.assertIn('{"view":["path"]}', args.args[0][0]["content"])
+        self.assertEqual(args.kwargs["tools"][0]["function"]["name"], "view")
+        call = qwen.parse(self.xml, available)
+        body["messages"].extend(
+            [
+                dict(role="assistant", content=None, tool_calls=[call]),
+                dict(role="tool", tool_call_id=call["id"], content="SAMPLE"),
+            ]
+        )
+        body["tool_choice"] = "none"
+        _, choice, available = qwen.prepare(chat, body, flash=True)
+        self.assertEqual((choice, available), (("none",), {}))
+        args = chat.apply_chat_template.call_args
+        self.assertEqual(args.kwargs["tools"], [])
+        self.assertNotIn("Required names", args.args[0][0]["content"])
+        self.assertEqual(args.args[0][-1]["name"], "view")
+        self.assertIn("directly in chat", args.args[0][0]["content"])
+        body["messages"][-1]["tool_call_id"] = "missing"
+        with self.assertRaisesRegex(ValueError, "Unmatched"):
+            qwen.prepare(chat, body, flash=True)
+
+    def test_flash_plain_prompt_and_retry(self):
+        chat = Mock()
+        chat.apply_chat_template.return_value = [5]
+        body = dict(messages=[dict(role="user", content="create todo html js")])
+        self.assertEqual(qwen.prepare(chat, body, flash=True), ([5], ("auto",), {}))
+        self.assertEqual(chat.apply_chat_template.call_args.args[0], body["messages"])
+        qwen.prepare(chat, body, retry=True, flash=True)
+        self.assertIn("No tools", chat.apply_chat_template.call_args.args[0][0]["content"])
+
+    def test_flash_streamed_xml(self):
+        preface = "I will create a todo app.\n\n"
+        payload = "<function=bash>\n<parameter=command>\nls\n</parameter>\n</function>"
+        for size in range(1, len(qwen.OPEN)):
+            visible, pending = qwen.split(preface + qwen.OPEN[:size])
+            self.assertEqual((visible, pending), (preface, None))
+        visible, call = qwen.split(preface + qwen.OPEN + payload + qwen.CLOSE)
+        self.assertEqual(visible, preface)
+        with self.assertRaisesRegex(qwen.InvalidCall, "Unavailable"):
+            qwen.parse(call.split(qwen.CLOSE)[0], self.tools)
 
     def test_result(self):
         chat = Mock()

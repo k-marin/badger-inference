@@ -29,16 +29,144 @@ private func stream<I: IteratorProtocol>(_ it: inout I, _ req: Command) where I.
     emit(String(id))
   }
 }
+// One in-memory branch per single-flight worker. Attention KV and QSA share
+// their original allocations. Only non-trimmable state and one MTP input row
+// need a snapshot. No decoded text or speculative guesses are cache keys.
+private final class FlashPrefix {
+  struct Point {
+    let length: Int
+    let layers: [(Int, KVCache)]
+    let last: MLXArray
+    let next: Int32?
+  }
+  enum Slot: Hashable { case chunk(Int), shared, tail, prompt, generated }
+  let step: Int
+
+  init(step: Int) { self.step = step }
+
+  let enabled = ProcessInfo.processInfo.environment["BADGER_PREFIX_CACHE"] != "0"
+  private(set) var sharedEnd = 0
+  private var points = [Slot: Point]()
+  private(set) var target = [KVCache]()
+  private(set) var draft = [KVCache]()
+  private(set) var tokens = [Int32]()
+
+  func reset() {
+    points.removeAll()
+    target = []
+    draft = []
+    tokens = []
+  }
+
+  // Each Flash attention layer has a paired KV and indexer cache. Check
+  // both offsets, including after a cancelled or partially consumed round.
+  private func rewind(_ caches: [KVCache], to n: Int) -> Bool {
+    for layer in caches {
+      if layer is MambaCache { continue }
+      guard let pair = layer as? CacheList else { return false }
+      let drop = pair[0].offset - n
+      guard drop >= 0, pair[1].offset == pair[0].offset,
+        drop == 0 || pair.trim(drop) == drop,
+        pair[0].offset == n, pair[1].offset == n
+      else { return false }
+    }
+    return true
+  }
+
+  func start(_ prompt: [Int32], model: Qwen4ExpModel, head: Qwen4ExpMTPDraftModel) throws -> Point? {
+    var common = 0
+    while common < min(tokens.count, prompt.count), tokens[common] == prompt[common] {
+      common += 1
+    }
+    let best = points.values.filter {
+      $0.length <= common && ($0.length < prompt.count || $0.next != nil)
+    }.max { $0.length < $1.length }
+    var used = 0
+    defer {
+      if enabled { tokens = prompt }
+      // Learn where a recurring system/tool header ends without inspecting
+      // text. Avoid another split for a small tail or an exact match.
+      sharedEnd = enabled && common - used >= 128 && prompt.count - common >= 256 ? common : 0
+      log("Flash prefix prompt=\(prompt.count) common=\(common) reused=\(used) fresh=\(prompt.count - used) draft=\(max(0, used - 1))")
+    }
+    // Draft position i consumes target feature i and token i+1. The old
+    // successor of the last matched token may belong to another branch.
+    if let point = best, rewind(target, to: point.length), rewind(draft, to: point.length - 1) {
+      used = point.length
+      points = points.filter { $0.value.length <= used }
+      for (i, saved) in point.layers { target[i] = saved.copy() }
+      return point
+    }
+    reset()
+    target = try model.newCache(parameters: nil)
+    draft = head.badgerCache()
+    return nil
+  }
+
+  func save(_ slot: Slot, at n: Int, streams: MLXArray, next: Int32? = nil) {
+    guard enabled else { return }
+    // copy() includes the recurrent matrix and convolution, plus the
+    // PLE convolution and XOR n-gram history where present.
+    var layers = [(Int, KVCache)]()
+    for (i, layer) in target.enumerated() where layer is MambaCache {
+      layers.append((i, layer.copy()))
+    }
+    // A slice alone would pin the entire prefill buffer for each point.
+    let last = take(streams, MLXArray([Int32(streams.dim(1) - 1)]), axis: 1)
+    asyncEval(last)
+    points[slot] = Point(length: n, layers: layers, last: last, next: next)
+  }
+
+  func chunk(_ n: Int, streams: MLXArray) {
+    guard enabled else { return }
+    // At most 16 coarse positions plus four dedicated slots at 32K.
+    if n == sharedEnd {
+      save(.shared, at: n, streams: streams)
+    } else if tokens.count - n <= 64 {
+      save(.tail, at: n, streams: streams)
+    } else if ((n - 1) / 2048 + 1) * 2048 - n < step {
+      save(.chunk((n - 1) / 2048), at: n, streams: streams)
+    }
+  }
+
+  func commit(_ block: ArraySlice<Int32>) {
+    if enabled { tokens.append(contentsOf: block) }
+  }
+}
+
 // At round start, current is the target's next token. The draft cache
 // ends immediately before the shifted tokens in pending.
 private func speculate(
   _ model: Qwen4ExpModel, _ head: Qwen4ExpMTPDraftModel,
-  _ req: Command, _ ids: MLXArray
+  _ req: Command, _ prefix: FlashPrefix
 ) throws {
-  let target = try model.newCache(parameters: nil)
-  let draft = head.badgerCache()
-  let (first, features) = try model.badgerForward(ids.reshaped(1, -1), target, prefill: true)
-  var current = first.item(Int32.self)
+  let startTime = ProcessInfo.processInfo.systemUptime
+  let point = try prefix.start(req.prompt, model: model, head: head)
+  let target = prefix.target
+  let draft = prefix.draft
+  let n = point?.length ?? 0
+  var current: Int32
+  var hidden: MLXArray
+  if let point, n == req.prompt.count, let next = point.next {
+    current = next
+    hidden = point.last
+  } else {
+    let ids = MLXArray(Array(req.prompt.dropFirst(n))).reshaped(1, -1)
+    let (first, features) = try model.badgerForward(
+      ids, target, prefill: true, step: prefix.step,
+      boundary: max(0, prefix.sharedEnd - n)
+    ) { end, streams in
+      prefix.chunk(n + end, streams: streams)
+    }
+    current = first.item(Int32.self)
+    hidden = point.map { concatenated([$0.last, features], axis: 1) } ?? features
+  }
+  if ProcessInfo.processInfo.environment["BADGER_PROFILE"] == "1" {
+    let seconds = ProcessInfo.processInfo.systemUptime - startTime
+    log(String(format: "Flash prefill %.3fs for %d fresh IDs | active %.2f GB | peak %.2f GB",
+               seconds, req.prompt.count - n, Double(Memory.activeMemory) / 1e9,
+               Double(Memory.peakMemory) / 1e9))
+  }
   if req.stops.contains(Int(current)) { return }
   emit("prefill \(req.prompt.count)")
   emit(String(current))
@@ -46,12 +174,26 @@ private func speculate(
   var accepted = 0
   var proposed = 0
   var rounds = 0
-  var pending = MLXArray(Array(req.prompt.dropFirst()) + [current]).reshaped(1, -1)
-  var hidden = features
+  var pending = MLXArray(Array(req.prompt.dropFirst(max(n, 1))) + [current]).reshaped(1, -1)
+  var lastSaved = req.prompt.count
   var fd = pollfd(fd: STDIN_FILENO, events: Int16(POLLIN), revents: 0)
+  let profile = ProcessInfo.processInfo.environment["BADGER_PROFILE"] == "1"
+  var acceptedBins = [Int](repeating: 0, count: req.depth + 1)
+  let started = ProcessInfo.processInfo.systemUptime
   var draftTime = 0.0
   var verifyTime = 0.0
   defer {
+    let elapsed = ProcessInfo.processInfo.systemUptime - started
+    if profile && rounds > 0 {
+      let ms = 1000 / Double(rounds)
+      // Count tokens actually emitted after the initial token. The last
+      // verified prefix can extend beyond EOS or the requested length.
+      let extra = max(0, elapsed - draftTime - verifyTime)
+      let budget = (Double(count - 1) / 150) * ms
+      log(String(format: "Flash profile | %d rounds | draft %.3f ms | verify %.3f ms | other %.3f ms | budget at 150 t/s %.3f ms | emitted %d | accepted histogram %@",
+        rounds, draftTime * ms, verifyTime * ms, extra * ms, budget, count - 1,
+        String(describing: acceptedBins)))
+    }
     log("rounds=\(rounds) accepted=\(accepted)/\(proposed) draft=\(draftTime) verify=\(verifyTime)")
   }
   while count < req.count {
@@ -79,6 +221,14 @@ private func speculate(
     if depth > 1 {
       for layer in draft where layer.trim(depth - 1) != depth - 1 { throw AdapterError.request }
     }
+    // The draft has now consumed the committed target prefix. Checkpoints
+    // never contain unverified tokens, even if the client cancels on XML.
+    if rounds == 0 {
+      prefix.save(.prompt, at: req.prompt.count, streams: hidden, next: current)
+    } else if prefix.tokens.count - lastSaved >= 192 {
+      lastSaved = prefix.tokens.count
+      prefix.save(.generated, at: lastSaved, streams: hidden, next: current)
+    }
     let verify = ProcessInfo.processInfo.systemUptime
     let (logits, streams) = try model.badgerForward(
       MLXArray(block).reshaped(1, -1), target, prefill: false)
@@ -88,6 +238,7 @@ private func speculate(
     var kept = 1
     while kept < block.count && predicted[kept - 1] == block[kept] { kept += 1 }
     rounds += 1
+    if profile { acceptedBins[kept - 1] += 1 }
     accepted += kept - 1
     proposed += depth
     for layer in target {
@@ -97,6 +248,7 @@ private func speculate(
         throw AdapterError.request
       }
     }
+    prefix.commit(block.prefix(kept))
     for id in predicted.prefix(kept) {
       if count >= req.count || req.stops.contains(Int(id)) { return }
       emit(String(id))
@@ -109,6 +261,24 @@ private func speculate(
 }
 
 private func serve(_ root: URL) throws {
+  let configuredStep = ProcessInfo.processInfo.environment["BADGER_PREFILL_STEP"] ?? "2048"
+  guard let step = Int(configuredStep), (512...2048).contains(step) else {
+    log("BADGER_PREFILL_STEP must be an integer from 512 to 2048")
+    throw AdapterError.request
+  }
+  log("Flash prefill step \(step)")
+  let experts = ProcessInfo.processInfo.environment["BADGER_EXPERTS"] ?? "grouped"
+  guard ["original", "grouped"].contains(experts) else {
+    log("BADGER_EXPERTS must be original or grouped")
+    throw AdapterError.request
+  }
+  log("Expert execution: " + experts)
+  let mode = ProcessInfo.processInfo.environment["BADGER_DRAFT_HEAD"] ?? "original"
+  guard ["original", "shortlist"].contains(mode) else {
+    log("BADGER_DRAFT_HEAD must be original or shortlist")
+    throw AdapterError.request
+  }
+  log("Draft head: \(mode)")
   let data = try Data(contentsOf: root.appendingPathComponent("config.json"))
   let base = try JSONDecoder().decode(BaseConfiguration.self, from: data)
   guard base.modelType == "qwen4_exp", let quant = base.perLayerQuantization else {
@@ -129,6 +299,15 @@ private func serve(_ root: URL) throws {
   try model.prepare()
   eval(model)
   Memory.clearCache()
+  // Zero defers all work to the final logits read. A positive stride lets
+  // Metal execute a group while Swift constructs the following layers.
+  let setting = ProcessInfo.processInfo.environment["BADGER_VERIFY_STRIDE"] ?? "4"
+  guard let stride = Int(setting), (0...48).contains(stride) else {
+    log("BADGER_VERIFY_STRIDE must be an integer from 0 to 48")
+    throw AdapterError.request
+  }
+  model.badgerSchedule(stride)
+  log("Verification submission stride \(stride)")
   model.train(false)
   log("Flash Next loaded target \(Memory.activeMemory)")
   let head = Qwen4ExpMTPDraftModel(config)
@@ -138,6 +317,8 @@ private func serve(_ root: URL) throws {
   head.train(false)
   try head.validateCompatibility(with: model)
   log("Flash Next with MTP \(Memory.activeMemory), peak \(Memory.peakMemory)")
+  let prefix = FlashPrefix(step: step)
+  log("Flash prefix cache enabled=\(prefix.enabled)")
   emit("ready")
   while let line = readLine() {
     if line == "cancel" { continue }
@@ -147,15 +328,16 @@ private func serve(_ root: URL) throws {
       req.prompt.allSatisfy({ $0 >= 0 && $0 < model.vocabularySize })
     else { throw AdapterError.request }
     let params = GenerateParameters(maxTokens: req.count, temperature: 0)
-    let prompt = MLXArray(req.prompt)
+    if req.depth <= 1 { prefix.reset() }
     if req.depth > 1 {
-      try speculate(model, head, req, prompt)
+      try speculate(model, head, req, prefix)
+      if !prefix.enabled { prefix.reset() }
     } else if req.depth == 0 {
-      var it = try TokenIterator(prompt: prompt, model: model, parameters: params)
+      var it = try TokenIterator(prompt: MLXArray(req.prompt), model: model, parameters: params)
       stream(&it, req)
     } else {
       var it = try MTPSpeculativeTokenIterator(
-        input: LMInput(tokens: prompt),
+        input: LMInput(tokens: MLXArray(req.prompt)),
         mainModel: model, drafter: head, parameters: params, blockSize: 2)
       stream(&it, req)
       log(

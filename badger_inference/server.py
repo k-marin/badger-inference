@@ -86,7 +86,9 @@ def generate(ids, limit, recipients=("user",), tools=None, lookup=0, pattern=0):
     old = store.reads, store.hits
     emitted = ""
     result = []
-    native = store.family == "qwen3_next" and bool(tools)
+    # Detect Flash Next XML even in chats with no tools. Never leak a
+    # fabricated workspace operation as a successful text response.
+    native = store.family == "qwen4_exp" or (store.family == "qwen3_next" and bool(tools))
     required = native and recipients == ("required",)
     pending = required
     stream = None
@@ -120,8 +122,14 @@ def generate(ids, limit, recipients=("user",), tools=None, lookup=0, pattern=0):
             if native:
                 visible, call = qwen.split((qwen.OPEN if required else "") + text)
                 pending = call is not None
+                if pending and not tools:
+                    raise qwen.InvalidCall("No functions available")
                 if pending and qwen.CLOSE in call:
-                    yield qwen.parse(call.split(qwen.CLOSE, 1)[0], tools)
+                    try:
+                        parsed = qwen.parse(call.split(qwen.CLOSE, 1)[0], tools)
+                    except ValueError as exc:
+                        raise qwen.InvalidCall(str(exc)) from exc
+                    yield parsed
                     return
                 text = visible
             if target != "user":
@@ -178,15 +186,19 @@ def chat_response(body, ids, limit, recipients, tools, compact=False):
             return
         except qwen.InvalidCall as exc:
             log("Rejected tool call", str(exc))
-            if recipients != ("auto",):
+            if recipients == ("required",):
                 raise
             if not sent and not attempt:
-                revised, recipients, tools = qwen.prepare(
-                    chat, body, retry=True, compact=compact
-                )
+                revised, recipients, tools = prepare(body, compact, retry=True)
                 if len(revised) <= INPUT:
                     ids = revised
                     continue
+            if not tools:
+                yield (
+                    "\n\nNo tools were available. No command ran and no file was changed. "
+                    "Ask for the code in chat or start a new Agent chat with tools enabled."
+                )
+                return
             yield (
                 "\n\nI couldn't produce a valid call for the tools available in this chat. "
                 "No tool ran for that call. Please attach the relevant file or paste the code."
@@ -224,9 +236,11 @@ def route(ids, recipients):
     return scores, target
 
 
-def prepare(body, compact=False):
-    if store.family == "qwen3_next":
-        return qwen.prepare(chat, body, compact=compact)
+def prepare(body, compact=False, *, retry=False):
+    if store.family in qwen.FAMILIES:
+        return qwen.prepare(
+            chat, body, compact=compact, retry=retry, flash=store.family == "qwen4_exp"
+        )
     if store.family == "muse_spark":
         text, recipients, tools = protocol.prompt(body)
         return [200000] + tokens(text), recipients, tools
@@ -327,8 +341,10 @@ class Handler(BaseHTTPRequestHandler):
             ):
                 raise ValueError("badger_pattern requires Swift and an integer from 0 to 256")
             ids, recipients, tools = prepare(body, self.server.compact)
-            # File-writing calls must fit the complete serialized tool arguments.
-            default_limit = OUTPUT if worker is not None and tools else min(1024, OUTPUT)
+            # VS Code can omit both token fields for text-only Flash Next chats.
+            # Keep the advertised reply budget for these and Swift tool calls.
+            full_budget = store.family == "qwen4_exp" or (worker is not None and tools)
+            default_limit = OUTPUT if full_budget else min(1024, OUTPUT)
             limit = int(
                 body.get("max_completion_tokens") or body.get("max_tokens") or default_limit
             )

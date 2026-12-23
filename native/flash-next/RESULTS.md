@@ -1,5 +1,202 @@
 # Flash Next benchmark
 
+The primary benchmark reached a median of **126.76 visible tokens/s** across 18 requests with grouped routing and the optional shortlist. The Swift HTTP status prompt reached **150.70 visible tokens/s** on a single 384-token follow-up. The primary workload still falls short of 150.
+
+## VS Code Agent benchmark with prefix reuse
+
+On 23 December 2026 the installed Badger worker completed the three warm todo runs in **25, 23 and 22 seconds**. Stock oMLX took **24, 43 and 24 seconds**. Badger's warm median was 23 seconds versus 24 seconds for oMLX, a 4.2% reduction. One second is a small margin on a whole-second display. Badger produced fewer tokens and the oMLX middle run included extra work. These results support a small improvement on this particular task. They cannot establish that Swift decodes faster in general.
+
+All runs used VS Code Agent in separate empty folders, with a new chat and only one loaded model at a time. The checkpoint was Jundot Qwen3.8-Flash-Next-oQ4e-mtp on the same M5 Max. Stock used the existing oMLX provider with MTP active. Badger used the 100 GB profile, MTP depth four, grouped experts, the optional shortlist and four-layer verification scheduling. The two providers have different templates, tool formatting, sampling behavior and context limits. The initial requests used 19,846 input tokens for stock and about 20,050 for Badger. All fit the configured windows.
+
+### Task
+
+> Create a todo app with HTML, CSS, and vanilla JS in this empty workspace. Use the create tool to write exactly index.html, styles.css and app.js here. Include adding, completing and deleting tasks and localStorage persistence. Keep it concise. No other files, shell commands, browser tools or network. Finish with a one-sentence summary.
+
+This controls scope more tightly than the earlier open-ended todo request. The previous 137 and 107 second runs are historical context only. All ten apps below had exactly the three requested files. They passed Node syntax checks and a small simulated DOM and localStorage test for adding, reloading, completing, reloading again and deleting. Visual design and browser compatibility were outside these checks.
+
+### All trials in order
+
+| Worker | First request cache | VS Code seconds | Model calls | Input IDs | Reused IDs | Fresh IDs | Output IDs |
+|---|---|---:|---:|---:|---:|---:|---:|
+| oMLX 1 | Warm | 24 | 2 | 41,675 | 32,487 | 9,188 | 2,180 |
+| oMLX 2 | Warm | 43 | 4 | 86,740 | 76,814 | 9,926 | 3,924 |
+| oMLX 3 | Warm | 24 | 2 | 41,782 | 33,606 | 8,176 | 2,315 |
+| Badger initial 1 | Empty | 72 | 5 | 105,002 | 84,260 | 20,742 | 1,702 |
+| Badger initial 2 | Warm | 24 | 4 | 83,282 | 74,781 | 8,501 | 1,685 |
+| Badger initial 3 | Warm | 23 | 4 | 83,202 | 74,720 | 8,482 | 1,626 |
+| Badger final 1 | Empty | 32 | 4 | 83,215 | 62,687 | 20,528 | 1,661 |
+| Badger final 2 | Warm | 25 | 4 | 83,780 | 75,291 | 8,489 | 2,013 |
+| Badger final 3 | Warm | 23 | 4 | 83,808 | 76,922 | 6,886 | 1,989 |
+| Badger final 4 | Warm | 22 | 5 | 105,338 | 98,109 | 7,229 | 1,840 |
+
+The timer covers submission through the final summary with the model already loaded. Cache warmth refers to prompt state at the beginning of the task. OS file caches were left intact. Stock restored 12,646, 12,646 and 13,765 IDs respectively on its first requests. The first three trials of the final Badger build had a 25 second median including its empty-cache start. We added a fourth trial to collect three warm runs as for stock. There was no cold stock control. Stock batched the three create calls. Badger returned one at a time. The stock counts came from VS Code and the oMLX log. The Badger provider showed zero usage in VS Code, so the table uses the worker's prefix log and the server's generated counts, excluding discarded guesses.
+
+### What changed
+
+The initial worker already reused exact prefixes but still gathered mapped rows serially and used 512-token prefill chunks. The final worker reads independent rows in parallel, uses up to 2,048 tokens per target chunk and saves both a short tail and a learned common boundary. In the last two fresh workspaces it restored all 13,616 shared initial IDs. Initial target prefill across the four final runs took 15.272, 5.805, 4.824 and 4.653 seconds. The difference between the two empty-cache runs also includes file-cache effects and different model outputs.
+
+Across all 13 follow-up calls of the final worker, **273,783 of 275,923 input tokens were reused (99.22%)**. Across all 17 calls, the worker profiler reported 112.22 tokens/s after the first token. Target verification used 32.91 ms per round, 85.4% of the total. The worker emitted some extra IDs before cancellation arrived, so this rate differs from client-visible throughput. Reaching 150 tokens/s at this acceptance rate would require about 28.83 ms per whole round, down from 38.54 ms.
+
+The [offline test](check_prefix.py) passed repeated prompts, cancellation followed by reuse of committed generation, changed successors, edited suffixes, unrelated prompts and learned header boundaries. On a synthetic 19,526-token prompt the edited request processed 56 fresh tokens and returned the same two output IDs in 0.218 seconds versus 11.960 seconds from an empty cache. The unchanged repeat took 0.046 seconds. A separate synthetic comparison of the packing loop matched serial and parallel bytes over 14 lengths from 1 to 2,048, four repeats each. The 37 repository tests passed.
+
+### Reproduce the serving configuration
+
+Stop any active model worker before starting another. In a new Agent chat choose **flash-next (Badger)** and use the task above. Repeat in fresh folders and retain the first run separately if it begins with zero reused IDs.
+
+```sh
+BADGER_EXPERTS=grouped BADGER_DRAFT_HEAD=shortlist BADGER_PROFILE=1 \
+  ./badger serve flash-next --mtp-depth 4 --vscode
+```
+
+## Grouped Q4 expert routing
+
+The default Flash Next worker now groups the gate and up projection tiles by expert. Selection still returns the same ten experts in descending score order. The kernel writes results into the original positions, so the down projection and weighted sum keep the original arithmetic. Set `BADGER_EXPERTS=original` to restore the previous execution order. The original Q8 draft head remains the default.
+
+### What changed on the GPU
+
+The earlier router compared every score against 512 scores for each position. The new router uses one SIMD group per position. It selects ten winners, resolves ties by expert ID and builds a separate ordering for the gate and up tiles. Both the original route order and the new execution order fit in one small Metal dispatch for two through eight positions. Larger batches use the prior path.
+
+In isolated Metal tests, changing the amount of work per SIMD group and vectorizing Q4 loads reduced the best median from 141.27 to 140.28 microseconds. Assigning adjacent tiles to the same expert helped more. On a fixed routing pattern, the original took 140.16 microseconds and the best preordered version took 127.70. Those measurements used nine independent synthetic weight banks per command buffer, 29 randomized trials per variant, and GPU start and end timestamps. The isolated ordering test excluded the cost of finding the order. The production kernel calculates it dynamically and uses 16 row pairs per tile. Its complete cost is included in the worker and HTTP measurements.
+
+### Paired worker comparison
+
+We ran three comparisons on the local Jundot Qwen3.8 Flash Next oQ4e MTP checkpoint with depth four. In each comparison both original and grouped routing ran twice on the same loaded worker with a short warmup before each block. We rotated HTML todo, Swift LRU and Python CSV, capped at 384 tokens. The order was original, grouped, grouped, original, with other experimental settings tested in the middle of the second and third comparisons.
+
+| Metric | Original | Grouped |
+|---|---:|---:|
+| Verification per round, weighted | 28.38 ms | 27.69 ms |
+| Worker throughput, pooled | 116.32 tokens/s | 118.51 tokens/s |
+| Median individual worker request | 115.51 tokens/s | 120.60 tokens/s |
+
+The grouped path won 14 of 18 paired requests. The median change within pairs was +2.33%. Every generation matched the stored Badger sequence of 384 IDs. The paired estimate is the most useful comparison because the GPU speed varied over time. Matching these sequences does not establish parity on every input.
+
+### Other experiments
+
+- Verification at depths five through seven used wider fused projections. All nine longer-depth coding outputs diverged from the depth-four references, and pooled throughput declined. We retained depth four.
+- Sorting the down projection too required a separate combine dispatch. It did not show a consistent gain. The production kernel still reduces experts in score order.
+- Replacing the attention output projection changed greedy decisions, including at token index 15 on HTML and 326 on Swift. We kept the original attention operation. Wider Q8 reads also failed to improve the matched workload reliably.
+- Fusing the rank-320 mixer projection, activation and four injection coefficients matched the output but offered no repeatable speedup over grouped routing alone.
+
+### Correctness checks
+
+All 54 isolated gate and up cases produced byte-identical outputs within their respective sweeps. The Metal router matched the CPU reference on 630 rows across 126 blocks, including ties, signed zero, infinities and NaNs. The original and grouped projection kernels also matched all 985,740 FP16 values across 28 blocks with shared, disjoint, partially overlapping and randomly chosen routes. These last two checks are reproducible with `verify_routes.py`.
+
+### Streaming API results
+
+Each primary run used one warmup followed by nine requests. We rotated the HTML todo, Swift LRU and Python CSV prompts three times with a 384-token cap, greedy decoding, MTP depth four and a four-layer submission stride. Median client throughput uses retokenized visible text after the first visible chunk. Worker timing starts after the first generated token ID. The two metrics can differ slightly. The worker served one request at a time, with no other model loaded. The timings exclude the VS Code UI, tools and editor context.
+
+| Settings | HTML | Swift | CSV | Overall tokens/s | Draft ms | Verify ms |
+|---|---:|---:|---:|---:|---:|---:|
+| Grouped + shortlist, first launch | 125.90 | 135.34 | 115.62 | 125.90 | 3.61 | 26.64 |
+| Original, first run | 90.59 | 95.59 | 84.61 | 90.87 | 4.75 | 37.03 |
+| Original, after idle | 121.88 | 129.90 | 113.55 | 121.88 | 3.92 | 27.40 |
+| Grouped + original draft | 123.09 | 131.94 | 114.26 | 123.09 | 3.98 | 26.83 |
+| Grouped + shortlist, second launch | 127.63 | 133.42 | 114.57 | 127.63 | 3.45 | 26.91 |
+| Grouped + shortlist, 18 requests | 126.76 | 134.21 | 115.13 | 126.76 | 3.53 | 26.78 |
+
+All 45 primary responses matched the earlier Badger text, including both launches with the draft shortlist. This is a speed and regression check on capped output. Longer outputs and other inputs can differ, and the 384-token cap often truncates code.
+
+The original process went from 90.87 to 121.88 tokens/s after about 35 seconds idle, with unchanged settings and 909 rounds in both runs. The machine was on AC power. A short sample during the slow run showed the GPU spending much of its active time at P5 through P8. macOS reported no thermal warning. These observations do not identify a cause. A comparison to the slow launch would greatly overstate the gain. No power or cooling settings were changed.
+
+### Where 150 tokens/s was observed
+
+We used three additional coding tasks after selecting the optimization. These were a Swift HTTP status enum, TypeScript issue interfaces and Python slug tests. The same prompts were used in both launches with the draft shortlist. The Swift HTTP prompt produced a 150.09 visible tokens/s response in the first launch. Counting generated IDs over the entire worker decode interval gave 149.51 tokens/s for that request.
+
+We also alternated 384- and 1,024-token versions of the same Swift HTTP prompt. A 384-token repeat reached 150.70 visible tokens/s and 150.16 worker tokens/s. The timing difference matters near 150 because visible throughput excludes all tokens in the first streamed chunk. The worker excludes only the first generated ID.
+
+The two runs of the three additional tasks had medians of 130.75 and 137.06 visible tokens/s. Across the 16 alternating Swift requests, the short version had a median of 140.25 and the long version 132.08. Across all 79 streaming measurements in this study, 2 reached 150 visible tokens/s and 1 reached 150 worker tokens/s. The original coding benchmark did not sustain 150 tokens/s.
+
+### Remaining gap
+
+Over the 18 primary requests with both optimizations we generated an average of 3.79 tokens per round after the first token. The Swift HTTP enum at 384 tokens yielded 4.56. With fewer accepted guesses the same model verification cost is spread over fewer tokens.
+
+The primary workload at 150 tokens/s allows 25.28 ms per round. Drafting took 3.53 ms, target verification 26.78 ms and other work 0.23 ms. At fixed acceptance, verification needs to fall to 21.52 ms, a further 19.6% reduction. At fixed timing, acceptance would need to increase the output to 4.58 tokens per round. Faster draft token selection alone cannot close this gap.
+
+## Earlier Metal profile and draft shortlist
+
+On the M5 Max with 128 GiB, we used the full Jundot oQ4e checkpoint, four draft tokens, and a four-layer verification stride. Each launch used an arithmetic warmup and nine localhost streaming requests. We rotated the HTML todo, Swift LRU and Python CSV prompts three times with a 384-token cap. No other model worker was loaded during each run. The editor and tool definitions were outside this timing.
+
+The first four numeric columns show median visible tokens/s. The last two are wall-clock milliseconds per verification round, weighted by round count. Visible throughput excludes the first visible chunk and is retokenized by the HTTP client. The worker separately measures time after emitting the first token ID.
+
+| Run | HTML | Swift | CSV | Overall | Draft ms | Verify ms |
+|---|---:|---:|---:|---:|---:|---:|
+| Fresh baseline | 121.51 | 129.03 | 110.51 | 121.51 | 3.97 | 27.77 |
+| Shortlist 1 | 120.56 | 129.07 | 112.15 | 120.56 | 3.49 | 27.87 |
+| Original on new build | 118.70 | 124.06 | 105.92 | 118.70 | 4.08 | 28.51 |
+| Shortlist 2 | 93.29 | 98.90 | 87.18 | 93.29 | 4.07 | 36.43 |
+| Shortlist pooled | 106.76 | 114.18 | 100.27 | 106.32 | 3.78 | 32.15 |
+| Original on final restart | 118.11 | 121.99 | 104.57 | 118.11 | 4.08 | 28.70 |
+| Original on new build pooled | 118.41 | 123.02 | 105.48 | 118.41 | 4.08 | 28.60 |
+
+All 45 responses matched the previous Badger text for these prompts. This limited check does not establish quality on other inputs. The earlier oMLX median of 117.14 tokens/s used the same prompts and checkpoint. It was recorded separately. Variation between launches makes a small throughput difference inconclusive. No run reached a median of 150 tokens/s.
+
+We kept the original draft head and the original expert kernels. The two original-mode runs on the installed build gave a combined median of 118.41 tokens/s over 18 requests. The first visible text on the final restart arrived after a median of 118 ms. The complete 384-token requests took a median of 3.36 seconds. VS Code uses this local endpoint, with additional prompt and client overhead.
+
+### What limits throughput
+
+Each nine-request run required 909 verification rounds to emit 3,447 tokens after the initial tokens. At this acceptance rate, 150 tokens/s allows 25.28 ms per round for everything. In the final run, verification took 28.70 ms of 33.02 ms per round (86.9%). Drafting took 4.08 ms and other work took 0.24 ms. With those costs unchanged, verification needs to fall to 20.96 ms, a 27% reduction. Even eliminating draft time entirely would leave verification alone over budget.
+
+A separate profiling build recorded Metal command buffer GPU start and end timestamps, forcing frequent commits. On a 96-token HTML sample, isolated dispatches for five-position blocks showed medians of 164.9 microseconds for the expert gate/up kernel and 84.5 microseconds for expert down/combine. Scaling those two medians across 48 layers suggests about 12 ms per block. The main Q8 projections and gated residual mixers were also substantial. The trace changes execution timing. These estimates are useful for ranking work and should not be added to the uninstrumented measurements. The tracing changes were removed from the installed binary.
+
+### Sustained run and hardware variation
+
+The second shortlist process stayed loaded. After the short answer checks and an idle interval, we ran another 18 requests with the same prompts and checkpoint. The median recovered to 119.97 tokens/s without restarting the process. All 18 texts matched. The 93.29 tokens/s run remains in the separate launch comparison above.
+
+We sampled the Mac's GPU performance-state residency once per second during the 18-request run. The mean active state index and per-round verification duration had a Pearson correlation of −0.92 in this sample. For example, HTML verification took 26.96 ms at an average index of 13.0 and 29.11 ms at 10.26. The state indices rank performance levels. They do not measure clock frequency. The time alignment is approximate because the HTTP log uses whole seconds. This is observational evidence. It cannot identify what drove those changes or prove the cause of the earlier 93.29 tokens/s run. No system power or cooling settings were changed.
+
+### Repeated experts in a verification block
+
+A diagnostic build recorded the routing decisions for 302 full five-position blocks across the three prompts. Each position selects ten experts. Across the 14,496 layer observations, the 50 selections used an average of 31.34 different experts. The repeated fraction was 36.2% for HTML, 39.5% for Swift and 36.5% for Python. On average, only 0.94 experts were common to all five positions. The diagnostic forced evaluation of the indices and was excluded from the timings.
+
+Counting the gate, up and down matrices, the repeated selections represent about 2.48 GB of logical Q4 weights per block. This estimate uses 48 layers, 640 × 2,560 values per matrix and 0.5625 bytes per value including scales and offsets. The GPU can cache some of those weights. Actual memory traffic and time savings require separate measurements.
+
+We tested two Metal kernels that pair positions using the same expert in the gate and up projections. One looked up the matching position for each pair of output rows. The second computed those matches once per layer in a separate dispatch. Both kept the shared expert and down projection unchanged. Each test ran six 384-token generations after an arithmetic warmup. Every output token ID matched the original. The table uses median worker throughput and round-weighted timings. Each variant ran in its own process in the order shown.
+
+| Expert implementation | Worker tokens/s | Draft ms | Verify ms |
+|---|---:|---:|---:|
+| Lookup per row pair | 110.24 | 4.58 | 29.21 |
+| Original | 119.76 | 4.00 | 27.99 |
+| Precomputed pairs | 115.20 | 4.41 | 27.58 |
+
+Precomputing the matches brought verification time down to 27.58 ms, 0.41 ms below the original in these separate launches. The first long prompt also spent more time drafting. Across all six requests, pooled worker rates were essentially tied at 117.68 and 117.64 tokens/s respectively. This is too small a difference to justify a change. Neither pairing kernel is enabled.
+
+### Experiments and decisions
+
+1. Changing expert access order to group weight rows across positions gave slower verification on all three prompts. We retained the original layout.
+2. Confidence-based truncation and deeper proposals changed the greedy output and did not improve speed consistently. We kept fixed depth four.
+3. Splitting the small Q8 output matrices across positions did not yield a reliable gain. The original kernel remains in use.
+4. Q4 drafting alone reduced the median draft step from 4.05 to 3.46 ms but consumed six extra verification rounds over nine pairs. The median paired speedup was 0.33%.
+5. Selecting Q4 candidates within contiguous ID groups and rescoring with Q8 won six of nine pairs at a median paired gain of 1.11%. The final version interleaves IDs so adjacent candidates can both reach rescoring. It restored the original verification round counts on all three tasks. Use the optional shortlist for testing. Original mode remains the default.
+
+The release passed 32 repository tests. The five short answer checks included recall after 2,528 input tokens and a repeated arithmetic prompt. A generated Python example passed a syntax check. Generated code was not executed.
+
+## Verification scheduling follow-up
+
+Badger now submits work to Metal after each group of four target layers while Swift builds the next group. The draft depth stayed at four. No quantization, vocabulary or acceptance settings changed.
+
+### Matched worker test
+
+A test worker alternated early and deferred submission on the same loaded weights. It reversed the order on successive pairs. Each of the three prompts ran three times per schedule with a 384-token limit. The four-layer setting won 9 of 9 pairs, with a median paired throughput improvement of 4.54% (range 3.22% to 5.33%). The two schedules produced the same 3,456 token IDs in matching positions. This is a regression check on these prompts only.
+
+| Schedule | Median worker tokens/s | Median per-request verification time per round |
+|---|---:|---:|
+| Deferred | 97.94 | 34.52 ms |
+| Every four layers | 103.01 | 32.64 ms |
+
+### Streaming API runs
+
+The installed release was tested in three separate launches, with nine measured requests each. All 27 responses matched the prior Badger text. The table shows median visible tokens per second. The first launch was slower than the control. Loads and clock rates were not held constant across launches. The control itself was below the earlier Badger median of 110.51 tokens/s. The matched worker test gives the clearest estimate of the scheduling effect. The throughput targets of 117.14 and 150 tokens/s remain unproven across the workload.
+
+| Launch | HTML | Swift | CSV | Overall |
+|---|---:|---:|---:|---:|
+| Four layers, first launch | 89.75 | 97.25 | 85.76 | 89.75 |
+| Original schedule | 96.99 | 102.23 | 90.23 | 96.99 |
+| Four layers, second launch | 98.69 | 105.20 | 91.84 | 98.69 |
+
+The 28 repository tests and five answer checks passed. A separate generated Python example parsed successfully. The measurements used the local endpoint, without VS Code UI overhead. See the [run guide](README.md) for the stride control.
+
+## Previous baseline
+
 M5 Max with 128 GiB unified memory, 23 December 2026. One active model worker at a time. The comparison uses the same local Jundot Qwen3.8-Flash-Next-oQ4e-mtp files and the earlier oMLX 0.8.7 fixed-depth-four measurements from this machine. Both used memory-mapped PLE, greedy decoding and disabled thinking.
 
 | Prompt | Badger tokens/s | oMLX tokens/s | Badger elapsed | oMLX elapsed |

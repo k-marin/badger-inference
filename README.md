@@ -60,7 +60,7 @@ See [DeepSeek V4 and GLM 5.3 setup](docs/deepseek-glm.md) for the three tested t
 
 | Profile | Checkpoint | Indexed weights | Base weights | Example RAM target | Port | Client |
 |---|---|---:|---:|---:|---:|---|
-| [`flash-next`](native/flash-next/README.md) | Jundot Qwen3.8-Flash-Next-oQ4e-mtp | 107.67 GB | 38.82 GB including 32 GB mapped PLE | 100 GB | 18107 | Ask with Swift Metal and MTP |
+| [`flash-next`](native/flash-next/README.md) | Jundot Qwen3.8-Flash-Next-oQ4e-mtp | 107.67 GB | 38.82 GB including 32 GB mapped PLE | 100 GB | 18107 | Ask or Agent with Swift Metal and MTP |
 | `qwen-coder` | NexVeridian Qwen3-Coder-Next-8bit | 84.66 GB | 2.51 GB | 100 GB | 18102 | Ask and Qwen3-Coder function calls |
 | `muse-spark` | staccs Muse Spark Open 816B A42B lecore | 260.26 GB | 10.62 GB | 100 GB | 18101 | Ask and function calls |
 

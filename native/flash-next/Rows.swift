@@ -3,7 +3,15 @@ import MLX
 
 // Gather only the selected PLE rows. The 128 on-disk shards are partitions of
 // one logical table, not one shard per hash head.
-final class FlashRows {
+final class FlashRows: Sendable {
+  // Valid only inside withUnsafeMutableBytes. Each iteration writes a
+  // separate token interval in all three planes. concurrentPerform joins
+  // all readers before the closure returns or MLX consumes the buffer.
+  private struct Output: @unchecked Sendable {
+    let base: UnsafeMutableRawPointer
+  }
+  private let parallel = ProcessInfo.processInfo.environment["BADGER_PARALLEL_ROWS"] != "0"
+
   enum Failure: Error { case unsupportedLayout }
   private struct Span {
     let file: Data
@@ -65,26 +73,36 @@ final class FlashRows {
         && sizes.reduce(0, +) <= rows * banks.count)
     var packed = Data(count: n * 16 * 100)
     packed.withUnsafeMutableBytes { (dest: UnsafeMutableRawBufferPointer) in
-      for t in 0..<n {
-        var h = Int64(ids[t + 2]) &* mul[0]
-        h ^= Int64(ids[t + 1]) &* mul[1]
-        var base = 0
-        for i in 0..<16 {
-          if i == 8 { h ^= (ids[t + 1] == eos ? Int64(eos) : Int64(ids[t])) &* mul[2] }
-          let row = base + Int(UInt64(bitPattern: h) % UInt64(sizes[i]))
-          base += sizes[i]
-          let bank = banks[row / rows]
-          let j = t * 16 + i
-          for k in 0..<3 {
-            let width = k == 0 ? 80 : 10
-            let offset = bank[k].offset + (row % rows) * width
-            let dst = (k == 0 ? 0 : (70 + 10 * k) * 16 * n) + j * width
-            bank[k].file.withUnsafeBytes { (src: UnsafeRawBufferPointer) in
-              dest.baseAddress!.advanced(by: dst).copyMemory(
-                from: src.baseAddress!.advanced(by: offset), byteCount: width)
+      let output = Output(base: dest.baseAddress!)
+      let jobs = parallel && n >= 64 ? min(64, (n + 7) / 8) : 1
+      let copy: @Sendable (Int) -> Void = { [self] job in
+        let range = (n * job / jobs)..<(n * (job + 1) / jobs)
+        for t in range {
+          var h = Int64(ids[t + 2]) &* mul[0]
+          h ^= Int64(ids[t + 1]) &* mul[1]
+          var base = 0
+          for i in 0..<16 {
+            if i == 8 { h ^= (ids[t + 1] == eos ? Int64(eos) : Int64(ids[t])) &* mul[2] }
+            let row = base + Int(UInt64(bitPattern: h) % UInt64(sizes[i]))
+            base += sizes[i]
+            let bank = banks[row / rows]
+            let j = t * 16 + i
+            for k in 0..<3 {
+              let width = k == 0 ? 80 : 10
+              let offset = bank[k].offset + (row % rows) * width
+              let dst = (k == 0 ? 0 : (70 + 10 * k) * 16 * n) + j * width
+              bank[k].file.withUnsafeBytes { (src: UnsafeRawBufferPointer) in
+                output.base.advanced(by: dst).copyMemory(
+                  from: src.baseAddress!.advanced(by: offset), byteCount: width)
+              }
             }
           }
         }
+      }
+      if jobs == 1 {
+        copy(0)
+      } else {
+        DispatchQueue.concurrentPerform(iterations: jobs, execute: copy)
       }
     }
     let len = n * 16

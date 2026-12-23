@@ -9,7 +9,7 @@ cd ~/dev/badger-inference
 
 The server binds to 127.0.0.1, loads the base weights, and registers a **Badger / muse-spark** custom endpoint. Each ID gets one group. In VS Code Chat, choose **muse-spark (Badger)**. Start a fresh chat after switching models. If necessary use ⌘⇧P and **Developer: Reload Window**. The picker entry persists while the server is offline. Start the same server again before sending a request.
 
-Use `./badger serve qwen-coder --vscode` for Qwen. Select **qwen-coder (Badger)** in Ask or Agent. Qwen3-Coder-Next and Muse support functions. For Agent mode, retain manual permissions and start with a read-only instruction such as “List the workspace root with the directory tool. Make no changes.” VS Code provides tool definitions, executes approved calls, and passes results back. The server has no commands to access the workspace itself. Check all proposed edits and shell commands.
+Use `./badger serve qwen-coder --vscode` for Qwen. Select **qwen-coder (Badger)** in Ask or Agent. Qwen3-Coder-Next, [Flash Next](../native/flash-next/README.md) and Muse support functions. For Agent mode, retain manual permissions and start with a read-only instruction such as “List the workspace root with the directory tool. Make no changes.” VS Code provides tool definitions, executes approved calls, and passes results back. The server has no commands to access the workspace itself. Check all proposed edits and shell commands.
 
 ### Preview, update and remove
 
@@ -38,7 +38,7 @@ Use the examples from a second terminal with the server running. The first endpo
 |---|---|
 | GET /v1/models | One active model |
 | POST /v1/chat/completions | OpenAI-style messages, model, stream, max_tokens or max_completion_tokens |
-| Muse and Qwen3-Coder functions | tools and tool_choice with auto, none, required or a named function |
+| Muse, Qwen3-Coder and Flash Next functions | tools and tool_choice with auto, none, required or a named function |
 | Streaming | Server-sent events with a final finish reason and [DONE]. Keepalive comments during prompt processing. |
 
 Requests are serialized. The body limit is 1 MiB. Decoding is greedy. Images, audio, parallel tool execution, sampling controls, embeddings, the Responses API and token billing are outside this implementation. One tool call can be returned per turn. A client may make multiple turns.
@@ -56,6 +56,6 @@ Requests are serialized. The body limit is 1 MiB. Decoding is greedy. Images, au
 | Incomplete tool request | Retry a smaller task with a higher output allowance. Invalid tool arguments are rejected. |
 
 
-### Qwen prints a view code block
+### Qwen prints a command or raw tool markup
 
-A literal Python block containing `view` is text. It does not read a file. The Qwen3-Coder adapter uses the native XML template, validates the requested name and arguments, and returns a structured tool call for VS Code to run. It never runs code from Markdown blocks. Refresh with `./badger vscode qwen-coder` after restarting an older version, and start a **new** Agent chat so earlier placeholders are not replayed. The server log should show a positive tools count. Turn on only the tools needed for the task. When no functions are supplied, attach the file directly.
+A literal Python block containing `view` is text. It does not read a file. Qwen3-Coder and Flash Next use the native XML template, validate the requested name and arguments, and return a structured tool call for VS Code to run. Badger never executes Markdown examples. After updating and restarting the server, refresh with `./badger vscode qwen-coder` or `./badger vscode flash-next`, and start a **new** Agent chat so earlier placeholders are not replayed. The server log should show a positive tools count. Turn on only the tools needed for the task. When no functions are supplied, attach the file directly.
