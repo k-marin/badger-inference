@@ -39,7 +39,7 @@ private final class FlashPrefix {
     let last: MLXArray
     let next: Int32?
   }
-  enum Slot: Hashable { case chunk(Int), shared, tail, prompt, generated }
+  enum Slot: Hashable { case chunk(Int), shared, nested, tail, prompt, generated }
   let step: Int
 
   init(step: Int) { self.step = step }
@@ -119,9 +119,12 @@ private final class FlashPrefix {
 
   func chunk(_ n: Int, streams: MLXArray) {
     guard enabled else { return }
-    // At most 16 coarse positions plus four dedicated slots at 32K.
+    // At most 16 coarse positions plus five dedicated slots at 32K.
     if n == sharedEnd {
-      save(.shared, at: n, streams: streams)
+      // A tool retry can introduce a second shared boundary inside a
+      // conversation. Preserve the shorter system header for the next chat.
+      let nested = points[.shared].map { $0.length < n } ?? false
+      save(nested ? .nested : .shared, at: n, streams: streams)
     } else if tokens.count - n <= 64 {
       save(.tail, at: n, streams: streams)
     } else if ((n - 1) / 2048 + 1) * 2048 - n < step {
@@ -152,7 +155,7 @@ private func speculate(
     hidden = point.last
   } else {
     let ids = MLXArray(Array(req.prompt.dropFirst(n))).reshaped(1, -1)
-    let (first, features) = try model.badgerForward(
+    let (first, features, _) = try model.badgerForward(
       ids, target, prefill: true, step: prefix.step,
       boundary: max(0, prefix.sharedEnd - n)
     ) { end, streams in
@@ -172,6 +175,7 @@ private func speculate(
   emit(String(current))
   var count = 1
   var accepted = 0
+  var relaxed = 0
   var proposed = 0
   var rounds = 0
   var pending = MLXArray(Array(req.prompt.dropFirst(max(n, 1))) + [current]).reshaped(1, -1)
@@ -194,6 +198,7 @@ private func speculate(
         rounds, draftTime * ms, verifyTime * ms, extra * ms, budget, count - 1,
         String(describing: acceptedBins)))
     }
+    if fastVerification { log("Flash approximate relaxed=\(relaxed) emitted=\(count - 1)") }
     log("rounds=\(rounds) accepted=\(accepted)/\(proposed) draft=\(draftTime) verify=\(verifyTime)")
   }
   while count < req.count {
@@ -230,13 +235,29 @@ private func speculate(
       prefix.save(.generated, at: lastSaved, streams: hidden, next: current)
     }
     let verify = ProcessInfo.processInfo.systemUptime
-    let (logits, streams) = try model.badgerForward(
+    let (winners, streams, gaps) = try model.badgerForward(
       MLXArray(block).reshaped(1, -1), target, prefill: false)
-    let predicted = logits.asArray(Int32.self)
+    if let gaps { eval(winners, gaps) }
+    var predicted = winners.asArray(Int32.self)
+    let margins = gaps?.asArray(Float.self)
     draftTime += verify - begin
     verifyTime += ProcessInfo.processInfo.systemUptime - verify
     var kept = 1
-    while kept < block.count && predicted[kept - 1] == block[kept] { kept += 1 }
+    while kept < block.count {
+      let i = kept - 1
+      if predicted[i] != block[kept] {
+        // 248044 starts the Flash Next added-token range. Keep control
+        // tokens and client stop IDs strict in both directions.
+        guard let margins, margins[i] >= 0, margins[i] <= draftMargin,
+          predicted[i] < 248044, block[kept] < 248044,
+          !req.stops.contains(Int(predicted[i])), !req.stops.contains(Int(block[kept]))
+        else { break }
+        predicted[i] = block[kept]
+        relaxed += 1
+      }
+      kept += 1
+      if req.stops.contains(Int(block[kept - 1])) { break }
+    }
     rounds += 1
     if profile { acceptedBins[kept - 1] += 1 }
     accepted += kept - 1
@@ -260,6 +281,9 @@ private func speculate(
   }
 }
 
+private let fastVerification = ProcessInfo.processInfo.environment["BADGER_FLASH_FAST"] == "1"
+private let draftMargin: Float = 1.5
+
 private func serve(_ root: URL) throws {
   let configuredStep = ProcessInfo.processInfo.environment["BADGER_PREFILL_STEP"] ?? "2048"
   guard let step = Int(configuredStep), (512...2048).contains(step) else {
@@ -271,6 +295,14 @@ private func serve(_ root: URL) throws {
   guard ["original", "grouped"].contains(experts) else {
     log("BADGER_EXPERTS must be original or grouped")
     throw AdapterError.request
+  }
+  let fast = ProcessInfo.processInfo.environment["BADGER_FLASH_FAST"] ?? "0"
+  guard ["0", "1"].contains(fast), !fastVerification || experts == "grouped" else {
+    log("BADGER_FLASH_FAST must be 0 or 1. Fast mode requires BADGER_EXPERTS=grouped")
+    throw AdapterError.request
+  }
+  if fastVerification {
+    log("Approximate Flash Next verification enabled, 5 of 10 experts, draft margin \(draftMargin). Output can change.")
   }
   log("Expert execution: " + experts)
   let mode = ProcessInfo.processInfo.environment["BADGER_DRAFT_HEAD"] ?? "original"

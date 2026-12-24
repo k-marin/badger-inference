@@ -24,6 +24,23 @@ Select **flash-next (Badger)** in a new VS Code chat. Reload the window if the p
 
 For a one-shot run with the server stopped, use `./badger run flash-next "Write a Swift stack" --tokens 256 --mtp-depth 4`. Depth zero uses greedy target decoding, one uses the library's single draft step and two through six enable Badger block verification.
 
+## Experimental fast verification
+
+The normal launch keeps ten experts and requires every accepted proposal to match the target's top token. A packed projection lets the recurrent Metal kernel read QKV and the three gates from one buffer during short verification blocks. This optimization runs in both modes. It leaves the original checkpoint files alone.
+
+For a speed and quality tradeoff, stop the current worker and run the following from the repository root.
+
+```sh
+BADGER_FLASH_FAST=1 BADGER_DRAFT_HEAD=shortlist BADGER_PROFILE=1 ./badger serve flash-next --mtp-depth 4 --vscode
+```
+
+The alias and port stay the same. Choose **flash-next (Badger)** in a new VS Code chat. The startup log says `Approximate Flash Next verification enabled`. To restore strict verification, stop the worker and restart without `BADGER_FLASH_FAST`.
+
+* The optional mode uses the five highest-scoring routed experts out of the usual ten and renormalizes their weights during block verification. The shared expert remains active. Prompt processing and the MTP head keep their original routing.
+* A proposed ordinary token can win if the five-expert target scores it within 1.5 logits of the top choice. This is roughly 22% or more of the top token's probability. The final bonus token always comes from the target. A mismatch involving a control token or a client stop ID always uses the target choice. The `relaxed` counter records accepted mismatches. Reducing the expert count can also change the target's own choices.
+* This option can alter code, tool arguments and answers even with temperature zero. Use the default for fidelity checks. Review generated code and run its tests. The option requires grouped experts. Use MTP depth four to reproduce the measurements. Depths zero and one do not use the block verifier.
+* `bench.py` reports the median, pooled rate and number of streams at or above 150 tokens/s. The pooled rate divides all visible tokens after the initial chunk by total time from first to last chunk. It excludes prompt processing and tool execution. See [measured results](RESULTS.md) for the separate VS Code test.
+
 ## VS Code context and replies
 
 New Flash Next profiles reserve 28,672 tokens for input and 4,096 for replies. VS Code displays the combined window as **33K**. The Swift worker accepts up to 32,768 tokens in total and up to 8,192 generated tokens. Badger uses the profile's reply limit when a chat request omits both token limits.
@@ -42,11 +59,11 @@ If literal `<tool_call>` markup appears, check that the server log reports a pos
 
 With MTP depths 2 through 6 the worker keeps one branch of token IDs and model state in memory. It searches for an exact common prefix, rewinds the attention and indexer caches, restores convolution, recurrent and n-gram state together, then processes the suffix. The MTP head needs the following token as input, so it rewinds one position further and pairs the saved feature row with the actual next token. A repeated prompt can use its saved next prediction directly.
 
-The worker keeps up to 16 intermediate checkpoints plus the end of a shared header, a point near the end of the prompt, the prompt itself and a rolling checkpoint during generation. It records only accepted target inputs. A changed token excludes every checkpoint beyond that position. If the cache offsets disagree, the worker starts over. Restarting clears all saved state. Requests are serialized and unrelated chats can evict each other.
+The worker keeps up to 16 intermediate checkpoints plus the end of a shared header, one longer boundary for a nested retry, a point near the end of the prompt, the prompt itself and a rolling checkpoint during generation. It records only accepted target inputs. A changed token excludes every checkpoint beyond that position. If the cache offsets disagree, the worker starts over. Restarting clears all saved state. Requests are serialized and unrelated chats can evict each other.
 
 * `BADGER_PREFIX_CACHE=0` disables cross-request reuse. Use this when comparing cold prompts or when prompt state should be released between requests.
 * `BADGER_PREFILL_STEP=2048` sets the maximum target prefill chunk. Accepted values range from 512 to 2048. The draft still uses up to 512 tokens. Different chunk boundaries can change floating-point rounding and occasionally the greedy continuation.
-* `BADGER_PARALLEL_ROWS=0` restores serial gathers for the mapped embedding table. By default prefill batches of at least 64 positions use disjoint CPU copies. Short decoding blocks stay serial.
+* `BADGER_PARALLEL_ROWS=0` restores serial gathers for the mapped embedding table. Large prefill chunks use up to 64 independent token ranges. For verification blocks of two to eight positions, each token uses four disjoint ranges of hash heads so several mapped pages can be read concurrently. This scheduling change preserves the original row addresses and packed values.
 * `BADGER_PROFILE=1` adds target prefill time and MLX allocation statistics. In each `Flash prefix` line, `common` counts matching IDs, `reused` is the restored target position, `fresh` is the suffix length and `draft` is the restored MTP position. The Python expert-cache counter measures a different operation.
 
 To test on the full checkpoint, stop the server and unload any other large model. Run this from the repository root using Badger's Python environment.
@@ -61,7 +78,7 @@ BADGER_DRAFT_HEAD=shortlist BADGER_PROFILE=1 python3 native/flash-next/check_pre
 * Badger validates the 48-layer qwen4_exp text model, 512 experts, ten routes per token, embedded MTP head, and 128 PLE shards. The Python service handles local HTTP, tokenization and lifecycle. A persistent Swift worker runs the forward passes using MLX Swift and Metal.
 * The checkpoint occupies about 107.7 GB. The worker maps the original 32.0 GB per-layer embedding (PLE) table. It computes two- and three-token indices and reads 16 selected compressed rows per token. macOS can retain touched pages. The 100 GB setting governs startup admission, with runtime headroom. It is not a hard RSS limit. Only auto mode is supported.
 * The packed routed weights stay Q4 and shared projections stay Q8. Floating BF16 parameters are converted to FP16 in memory. The fused Metal kernels cover ten routed experts plus the shared expert and reuse Q8 projection rows across the verification block. Numerical differences can change greedy output versus oMLX. Check quality separately from speed.
-* The draft head consumes accepted tokens and shifted hidden streams. Target verification compares proposed tokens with target argmax in order, emits the matching prefix and first correction, and trims speculative attention entries. Recurrence and PLE history are restored from the checkpoint at the accepted position. At depths two through six, compatible requests share a bounded prefix cache. The worker logs proposal acceptance and wall time for draft and verification in seconds.
+* The draft head consumes accepted tokens and shifted hidden streams. By default, verification compares proposed tokens with target argmax in order, emits the matching prefix and first correction, and trims speculative attention entries. Recurrence and PLE history are restored from the checkpoint at the accepted position. At depths two through six, compatible requests share a bounded prefix cache. The worker logs proposal acceptance and wall time for draft and verification in seconds.
 * `./badger verify` compares expert loading with the Python MLX reference. It does not check the custom Metal math. Use the integration checks and review generated text as well.
 
 ## Verification scheduling
@@ -78,7 +95,7 @@ Restart without the variable to restore the default. The server log shows the se
 
 ## Grouped expert execution
 
-The default is `BADGER_EXPERTS=grouped`. On this checkpoint the router selects ten of 512 experts per position. During short verification blocks the worker places gate and up projection tiles for the same expert near one another. This helps reuse cached weights. Activations go back to their original positions, and the weighted sum still uses score order. The setting leaves the weights, vocabulary and acceptance rule unchanged. Other shapes keep the previous selection path.
+The default is `BADGER_EXPERTS=grouped`. With fast verification off, the router selects ten of 512 experts per position. During short verification blocks the worker places gate and up projection tiles for the same expert near one another. This helps reuse cached weights. Activations go back to their original positions, and the weighted sum still uses score order. The setting leaves the weights, vocabulary and acceptance rule unchanged. Other shapes keep the previous selection path.
 
 Use the commands below for separate launches from the repository root. Stop the previous server before each launch. The first command reproduces the original execution order. The second enables both grouped routing and the experimental draft shortlist. Omit the draft setting to use the original Q8 draft head with grouped routing.
 

@@ -9,7 +9,7 @@ from pathlib import Path
 import mlx.core as mx
 
 
-def check_routes(patch):
+def check_routes(patch, k):
     # Load the exact Metal source from Badger’s Swift LM patch.
     raw = Path(patch).read_text()
     code = "\n".join(l.removeprefix("+") for l in raw.splitlines())
@@ -54,27 +54,27 @@ def check_routes(patch):
             x = mx.array(r, dtype=mx.float32)
             ids, scores, order = kernel(
                 inputs=[x],
-                template=[("S", s)],
+                template=[("S", s), ("K", k)],
                 grid=(32 * s, 1, 1),
                 threadgroup=(32 * s, 1, 1),
-                output_shapes=[(s, 10), (s, 10), (11 * s,)],
+                output_shapes=[(s, k), (s, k), ((k + 1) * s,)],
                 output_dtypes=[mx.uint32, mx.float32, mx.uint32],
             )
             expect = []
             winners = ids.tolist()
             for row, (values, selected) in enumerate(zip(x.tolist(), scores.tolist())):
-                top = sorted(range(512), key=lambda e: (-key(values[e]), e))[:10]
+                top = sorted(range(512), key=lambda e: (-key(values[e]), e))[:k]
                 assert winners[row] == top, (s, case, row, top, winners[row])
                 assert [bits(x) for x in selected] == [bits(values[j]) for j in top]
-                expect.extend((e, 11 * row + i) for i, e in enumerate(top))
+                expect.extend((e, (k + 1) * row + i) for i, e in enumerate(top))
             assert order.tolist() == [j for _, j in sorted(expect)] + [
-                t * 11 + 10 for t in range(s)
+                t * (k + 1) + k for t in range(s)
             ]
             rows += s
-    print(f"Passed {rows} router rows in 126 blocks with 2 through 8 positions")
+    print(f"Passed {rows} top-{k} router rows in 126 blocks with 2 through 8 positions")
 
 
-def check_activations(filename):
+def check_activations(filename, k):
     text = Path(filename).read_text()
 
     def extract(key):
@@ -146,12 +146,12 @@ def check_activations(filename):
             for t in range(n):
                 row = [-1.0] * 512
                 if variant == "disjoint":
-                    choices = list(range(t * 10, t * 10 + 10))
+                    choices = list(range(t * k, t * k + k))
                 elif variant == "shared":
-                    choices = list(range(10))
+                    choices = list(range(k))
                 else:
                     choices = random.sample(
-                        range(25 if variant == "partial" else 80), 10
+                        range(25 if variant == "partial" else 80), k
                     )
                 random.shuffle(choices)
                 for rank, j in enumerate(choices):
@@ -159,10 +159,10 @@ def check_activations(filename):
                 logits.append(row)
             ids, _, order = select(
                 inputs=[mx.array(logits, dtype=mx.float32)],
-                template=[("S", n)],
+                template=[("S", n), ("K", k)],
                 grid=(32 * n, 1, 1),
                 threadgroup=(n * 32, 1, 1),
-                output_shapes=[(n, 10), (n, 10), (n * 11,)],
+                output_shapes=[(n, k), (n, k), (n * (k + 1),)],
                 output_dtypes=[mx.uint32, mx.float32, mx.uint32],
             )
             x = mx.random.uniform(-1, 1, (n * dim,), dtype=mx.float16)
@@ -172,16 +172,16 @@ def check_activations(filename):
                     inputs=[x, ids.flatten(), *w, order],
                     template=[
                         ("T", mx.float16),
-                        ("K", 10),
+                        ("K", k),
                         ("D", dim),
                         ("I", width),
                         ("GS", 64),
                         ("S", n),
                         ("SORT", flag),
                     ],
-                    grid=(64 * (11 * width // 4 + 1), n, 1),
+                    grid=(64 * ((k + 1) * width // 4 + 1), n, 1),
                     threadgroup=(64, 1, 1),
-                    output_shapes=[(n * 11 * width,), (n,)],
+                    output_shapes=[(n * (k + 1) * width,), (n,)],
                     output_dtypes=[mx.float16, mx.float16],
                 )
 
@@ -205,6 +205,7 @@ if __name__ == "__main__":
         parser.error("This check requires MLX with Metal support")
     if not __debug__:
         parser.error("Run without Python optimization so all assertions execute")
-    check_routes(Path(__file__).with_name("flash.patch"))
-    if args.kernels:
-        check_activations(args.kernels)
+    for k in (10, 5):
+        check_routes(Path(__file__).with_name("flash.patch"), k)
+        if args.kernels:
+            check_activations(args.kernels, k)

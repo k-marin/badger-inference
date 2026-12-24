@@ -5,7 +5,7 @@ import MLX
 // one logical table, not one shard per hash head.
 final class FlashRows: Sendable {
   // Valid only inside withUnsafeMutableBytes. Each iteration writes a
-  // separate token interval in all three planes. concurrentPerform joins
+  // disjoint token and head range in all three planes. concurrentPerform joins
   // all readers before the closure returns or MLX consumes the buffer.
   private struct Output: @unchecked Sendable {
     let base: UnsafeMutableRawPointer
@@ -74,15 +74,25 @@ final class FlashRows: Sendable {
     var packed = Data(count: n * 16 * 100)
     packed.withUnsafeMutableBytes { (dest: UnsafeMutableRawBufferPointer) in
       let output = Output(base: dest.baseAddress!)
-      let jobs = parallel && n >= 64 ? min(64, (n + 7) / 8) : 1
+      // Verification touches up to 48 scattered ranges per token. Split a
+      // short block by hash head too, so cold mapped pages can fault in
+      // concurrently. Large prompt chunks already have enough token jobs.
+      let stripes = parallel && (2...8).contains(n) ? 4 : 1
+      let chunks = parallel ? (n < 64 ? max(1, min(n, 8)) : min(64, (n + 7) / 8)) : 1
+      let jobs = chunks * stripes
       let copy: @Sendable (Int) -> Void = { [self] job in
-        let range = (n * job / jobs)..<(n * (job + 1) / jobs)
+        let chunk = job / stripes
+        let range = (n * chunk / chunks)..<(n * (chunk + 1) / chunks)
+        let heads = 16 / stripes
+        let first = (job % stripes) * heads
+        let initialBase = sizes.prefix(first).reduce(0, +)
         for t in range {
-          var h = Int64(ids[t + 2]) &* mul[0]
-          h ^= Int64(ids[t + 1]) &* mul[1]
-          var base = 0
-          for i in 0..<16 {
-            if i == 8 { h ^= (ids[t + 1] == eos ? Int64(eos) : Int64(ids[t])) &* mul[2] }
+          let pair = (Int64(ids[t + 2]) &* mul[0]) ^ (Int64(ids[t + 1]) &* mul[1])
+          let older = ids[t + 1] == eos ? Int64(eos) : Int64(ids[t])
+          let triple = pair ^ (older &* mul[2])
+          var base = initialBase
+          for i in first..<(first + heads) {
+            let h = i < 8 ? pair : triple
             let row = base + Int(UInt64(bitPattern: h) % UInt64(sizes[i]))
             base += sizes[i]
             let bank = banks[row / rows]

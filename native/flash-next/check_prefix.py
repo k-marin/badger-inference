@@ -110,6 +110,15 @@ def main():
             q = chat(header + workspace + "\n" + suffix + "What is 6 times 7? Reply in digits only.")
             ids = run(workspace, q, reuse=reuse)
             assert "42" in tok.decode(ids)
+            if workspace == "blue":
+                # A tool retry shares more than the system header. The longer
+                # checkpoint must not displace the one needed by green.
+                middle = header + "blue\n" + "An example tool response.\n" * 36
+                question = suffix + "What is 6 times 7? Reply in digits only."
+                retry = chat(middle + "Try again.\n" + question)
+                assert "42" in tok.decode(run("nested", retry, reuse="partial"))
+                variant = chat(middle + "Retry.\n" + question)
+                assert "42" in tok.decode(run("nested-replay", variant, reuse="shared"))
         print("Prefix checks passed")
 
 

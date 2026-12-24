@@ -1,6 +1,84 @@
 # Flash Next benchmark
 
-The primary benchmark reached a median of **126.76 visible tokens/s** across 18 requests with grouped routing and the optional shortlist. The Swift HTTP status prompt reached **150.70 visible tokens/s** on a single 384-token follow-up. The primary workload still falls short of 150.
+## Flash Next throughput on 24 December 2026
+
+The installed worker reached **150.53 visible tokens/s pooled** over 27 short coding streams in experimental fast mode. Median throughput was **149.63 tokens/s**. Twelve streams reached 150, including all nine after the final restart. The rate varied with the run and the prompt. The final build's strict mode pooled 107.61 tokens/s across nine streams. The two final VS Code Agent tasks pooled 126.58 worker tokens/s.
+
+Use [the run guide](README.md#experimental-fast-verification) to select a mode. Fast mode is opt-in. Use the default when preserving the original model's choices matters.
+
+Tests on the same M5 Max used Jundot Qwen3.8-Flash-Next-oQ4e-mtp, a 100 GB profile, MTP depth four, grouped expert execution, the draft shortlist and one loaded engine at a time. The checkpoint files stayed unchanged. The strict path still verifies the draft against all ten routed experts. The opt-in mode uses five during target verification and can keep an ordinary proposal up to 1.5 logits behind the winner. Both changes can affect output quality. The two modes generated different text on all three primary prompts.
+
+### Local streaming results
+
+Each set ran the same arithmetic warmup followed by three rotations through HTML todo, Swift LRU and Python CSV. Every stream produced 384 visible tokens. No prompt IDs were reused across these nine requests. The pooled rate divides 3,447 visible tokens by the summed times between each stream's first and last visible chunks. Prompt processing, app execution and external tools are outside this metric.
+
+| Worker | Median t/s | Pooled t/s | ≥150 |
+|---|---:|---:|---:|
+| Strict, packed | 124.98 | 120.21 | 0/9 |
+| Fast, packed | 161.88 | 162.34 | 9/9 |
+| Fast, retry fix | 154.17 | 146.04 | 6/9 |
+| Strict, parallel reader | 108.55 | 107.61 | 0/9 |
+| Fast, parallel reader | 145.70 | 146.43 | 0/9 |
+| Fast, after Agent | 149.63 | 150.43 | 3/9 |
+| Fast, restart | 155.09 | 154.97 | 9/9 |
+
+The first fast build accepted 147 proposals that differed from the five-expert winner over 3,447 emitted tokens after the first. That count excludes differences introduced by expert selection. The second fast run included all three slow streams following a fresh load. The two early fast runs together measured 157.05 median and 153.76 pooled, with 15 of 18 at or above 150. On that second load, four additional 384-token tasks measured 126.79 pooled and extending the three primary tasks to 1,024 tokens measured 122.19 pooled. Model outputs can be truncated at either cap.
+
+The final three fast sets used 10,341 post-first tokens. The first two sets ran on the same worker before and after VS Code. The last set used a fresh process. Final fast-mode outputs matched one another on all three repeated prompts. Each set accepted 147 proposals that differed from the reduced target’s own choice. This check does not establish equivalent quality. In a separate short test, generated code for balancing parentheses also counted brackets and braces contrary to the request.
+
+The final parallel reader returned the same text on the four extra tasks and three extended tasks as fast mode before the reader change. The extra tasks were Swift HTTP status, TypeScript event emitter, Python breadth-first traversal and a single-file todo app. They measured 151.56, 140.23, 140.77 and 145.37 respectively, pooling at 144.34 tokens/s. The 1,024-token runs of HTML, Swift and CSV measured 148.25, 143.29 and 145.11 respectively, pooling at 145.52. Timing varied appreciably between launches, including draft time. These comparisons cannot isolate the effect of a single kernel or establish performance across arbitrary prompts.
+
+### Profiling and changes
+
+* Verification consumed 88.3% of the first strict run. Reading QKV and gate slices directly from the packed projection reduces intermediate copies without changing the checkpoint. Both strict runs matched the original reference text on every stream.
+* With previously unseen code prompts, the mapped embedding reads averaged 6.36 ms across 399 serial gathers and 2.07 ms across 382 token-parallel gathers. These used different prompts interleaved within a worker. File cache state was uncontrolled. The final reader also divides each token into disjoint groups of four hash heads. Packed bytes matched the original at 22 lengths from one to 2,048, four repeats each.
+* The grouped router agreed with the CPU on 630 rows for each of five and ten routes. Grouped and ungrouped gate/up results agreed bit for bit within each configuration. This verifies the kernel implementation. Five experts cannot reproduce the ten-expert model in general.
+
+### VS Code Agent
+
+The first fast build ran the same three-file prompt shown below in three new workspaces. The first three runs predate the retry-cache fix and the parallel reader for short blocks. The first requests had 22,450 to 22,457 input tokens and 27 tools. The earlier reference runs had about 20,050 input tokens for Badger. These differences limit comparisons with the prior runs.
+
+| Run | Elapsed | Model calls | Total target prefill | Worker decode |
+|---|---:|---:|---:|---:|
+| Empty prefix | 33 s | 4 | 19.36 s | 132.26 t/s |
+| Warm with one retry | 30 s | 5 | 11.86 s | 128.02 t/s |
+| Warm | 29 s | 4 | 11.73 s | 108.27 t/s |
+
+The worker produced 5,822 post-first tokens at 122.03 tokens/s pooled. This includes tool syntax and the rejected attempt. VS Code reported zero usage, so these are internal decode measurements. One invalid create call was rejected and automatically retried. All three apps passed syntax and simulated DOM checks for adding, persisting, completing and deleting a task. The editor trials do not establish 150 tokens/s in Agent mode or a wall-clock win over the previous oMLX tests.
+
+A retry can create a longer shared prefix that used to displace the shorter system header. The fix keeps one additional bounded checkpoint. In a regression replay, the old worker restored 1,862 of 3,283 matching tokens on the next workspace. The new worker restored all 3,283. Target prefill fell from 1.354 to 0.556 seconds for that request. This is an isolated replay result.
+
+With the final reader and the cache fix installed, the same VS Code Agent prompt took **32 seconds with an empty prefix and 21 seconds warm**. The two workspaces used 22,456 and 22,454 initial input IDs. Each ran four model calls without a tool retry. Target prefill totaled 20.12 and 9.05 seconds respectively. All three files passed the same syntax and functional checks in both workspaces. These two runs pooled 3,027 worker tokens over 689 rounds at **126.58 tokens/s**. Average verification was 28.56 ms and drafting 5.73 ms. Sustaining 150 with that acceptance rate needs 29.29 ms per complete round, compared with the observed 34.71 ms.
+
+See [launch and measurement instructions](README.md#experimental-fast-verification). For reproducibility, the timing rows below include all three rotations in order. They use the same prompt order as the CLI.
+
+| Worker | Rotation | HTML | Swift | CSV |
+|---|---:|---:|---:|---:|
+| Strict, packed | 1 | 112.08 | 124.98 | 106.93 |
+| Strict, packed | 2 | 126.52 | 131.35 | 114.25 |
+| Strict, packed | 3 | 125.38 | 131.11 | 114.68 |
+| Fast, packed | 1 | 159.08 | 161.88 | 161.60 |
+| Fast, packed | 2 | 171.24 | 167.57 | 167.53 |
+| Fast, packed | 3 | 168.75 | 151.13 | 154.62 |
+| Fast, retry fix | 1 | 139.15 | 121.81 | 126.19 |
+| Fast, retry fix | 2 | 162.49 | 156.63 | 155.60 |
+| Fast, retry fix | 3 | 157.46 | 154.17 | 153.78 |
+| Strict, parallel reader | 1 | 108.55 | 112.83 | 97.67 |
+| Strict, parallel reader | 2 | 109.86 | 116.00 | 101.29 |
+| Strict, parallel reader | 3 | 108.21 | 114.81 | 102.28 |
+| Fast, parallel reader | 1 | 149.53 | 146.28 | 144.62 |
+| Fast, parallel reader | 2 | 148.16 | 145.70 | 145.25 |
+| Fast, parallel reader | 3 | 147.30 | 145.48 | 145.67 |
+| Fast, after Agent | 1 | 156.33 | 148.65 | 149.63 |
+| Fast, after Agent | 2 | 151.58 | 149.03 | 149.78 |
+| Fast, after Agent | 3 | 151.09 | 148.73 | 149.39 |
+| Fast, restart | 1 | 156.12 | 151.59 | 156.51 |
+| Fast, restart | 2 | 159.09 | 153.82 | 155.09 |
+| Fast, restart | 3 | 156.28 | 152.78 | 153.67 |
+
+## Earlier strict verification measurements
+
+The earlier primary benchmark reached a median of **126.76 visible tokens/s** across 18 requests with grouped routing and the optional shortlist. The Swift HTTP status prompt reached **150.70 visible tokens/s** on a single 384-token follow-up. The primary workload still falls short of 150.
 
 ## VS Code Agent benchmark with prefix reuse
 

@@ -61,13 +61,15 @@ def run(prompt, n):
     count = lambda x: len(tok.encode(x, add_special_tokens=False).ids)
     out = "".join(pieces)
     total = count(out)
+    after_first = total - count(pieces[0])
+    duration = times[-1] - times[0]
     return dict(
         visible=total,
+        after_first=after_first,
+        stream_seconds=duration,
         ttft=times[0],
         elapsed=elapsed,
-        tps=(total - count(pieces[0])) / (times[-1] - times[0])
-        if len(times) > 1
-        else 0,
+        tps=after_first / duration if duration > 0 else 0,
         reason=reason,
         thinking_chars=think,
         text=out,
@@ -100,3 +102,10 @@ for i in range(int(sys.argv[2])):
         )
         pathlib.Path(name + ".json").write_text(json.dumps(rows, indent=2))
 print("median", statistics.median(x["tps"] for x in rows))
+
+# Compute throughput from observed token counts and durations. Equal weighting
+# of per-run rates would overstate the effect of faster requests.
+seconds = sum(r["stream_seconds"] for r in rows)
+if seconds:
+    print("pooled", round(sum(r["after_first"] for r in rows) / seconds, 2))
+print("runs at or above 150 tokens/s", sum(r["tps"] >= 150 for r in rows), "of", len(rows))
