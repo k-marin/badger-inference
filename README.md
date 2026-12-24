@@ -4,6 +4,10 @@ Run large mixture-of-experts language models on Apple Silicon with all weights i
 
 **Built with Muse Spark Open.** The Muse adapter derives from the staccs lecore text tower. See [license](licenses/Muse.md) and [usage policy](licenses/Muse-Usage.md).
 
+For the model-specific tuning and test procedure, see the [architecture guide](architecture.md), [Flash Next measurements](native/flash-next/RESULTS.md) and [Muse Spark runbook](docs/muse-spark.md). The [stream benchmark](examples/benchmark_stream.py) works across local Badger text aliases.
+
+For large Muse checkpoints, the [native reader and verified edit guide](native/muse/README.md) covers the optional build, `--muse-draft 6`, fallback switches and measured rates for new code and small edits.
+
 ## Start here
 
 On the Mac where this was built, the models and the Python environment bundled with oMLX are already available. Start with Qwen for a quick test.

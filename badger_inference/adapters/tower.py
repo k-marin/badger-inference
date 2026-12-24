@@ -6,6 +6,7 @@ Expert operators are attached after strict loading of the base network.
 from dataclasses import dataclass
 from typing import Any, Dict, List, Optional
 
+import numpy as np
 import mlx.core as mx
 import mlx.nn as nn
 from mlx_lm.models.base import BaseModelArgs, scaled_dot_product_attention
@@ -207,10 +208,18 @@ class MoE(nn.Module):
         self.post_expert_norm = InputScaledNorm(a.moe_hidden_size, a.post_norm_eps)
         self.post_expert_proj = nn.Linear(a.moe_hidden_size, a.hidden_size, bias=False)
 
-    def __call__(self, x):
+    def __call__(self, x, ahead=None):
         idx, tw = self.gate(x)
+        op = self.switch_mlp
+        if ahead is not None:
+            target, scores = ahead
+            mx.async_eval(idx, scores)
+        elif idx.size <= 56 and getattr(op, "slots", None) and op.store.pipeline:
+            mx.async_eval(idx)
         h = self.pre_expert_norm(self.pre_expert_proj(x))
         y = self.post_expert_norm(self.switch_mlp(h, idx))
+        if ahead is not None:
+            op.slots.ahead.submit(target, np.asarray(scores).reshape(-1))
         y = (y.astype(mx.float32) * tw[..., None]).sum(axis=-2).astype(h.dtype)
         return self.post_expert_proj(y)
 
@@ -240,50 +249,66 @@ class Layer(nn.Module):
         self.post_attention_residual_gate = ResidualGate(H, a.residual_gate_temperature)
         self.post_feedforward_residual_gate = ResidualGate(H, a.residual_gate_temperature)
 
-    def prefill(self, x, cache, tile):
-        # Keep the original attention tiles, but route the whole layer before
-        # fetching experts. Each selected row only needs to be read once.
-        residuals, inputs, indices, scores = [], [], [], []
-        for start in range(0, x.shape[1], tile):
-            part = x[:, start : start + tile]
-            length = part.shape[1]
-            mask = "causal" if length > 1 else None
-            if self.sliding and length > 1:
-                window = self.self_attn.window
-                mask = _mask(length, min(cache.offset, window - 1), window)
-            a = self.self_attn(self.input_layernorm(part), mask, cache)
-            r = self.post_attention_residual_gate(part, self.post_attention_layernorm(a))
-            z = self.pre_feedforward_layernorm(r)
-            ix, tw = self.mlp.gate(z)
-            h = self.mlp.pre_expert_norm(self.mlp.pre_expert_proj(z))
-            mx.eval(r, h, ix, tw)
-            residuals.append(r)
-            inputs.append(h)
-            indices.append(ix)
-            scores.append(tw)
-        op, local = self.mlp.switch_mlp, mx.concatenate(indices, axis=1)
-        if hasattr(op, "prepare"):
-            op, local = op.prepare(local)
-        outputs = []
-        for j, (r, h, tw) in enumerate(zip(residuals, inputs, scores)):
-            y = op(h, local[:, j * tile : (j + 1) * tile])
-            y = self.mlp.post_expert_norm(y)
-            y = (y.astype(mx.float32) * tw[..., None]).sum(axis=-2).astype(h.dtype)
-            y = self.mlp.post_expert_proj(y)
-            out = self.post_feedforward_residual_gate(r, self.post_feedforward_layernorm(y))
-            mx.eval(out)
-            outputs.append(out)
-        return mx.concatenate(outputs, axis=1)
+    def route_tile(self, part, cache):
+        length = part.shape[1]
+        mask = "causal" if length > 1 else None
+        if self.sliding and length > 1:
+            window = self.self_attn.window
+            mask = _mask(length, min(cache.offset, window - 1), window)
+        a = self.self_attn(self.input_layernorm(part), mask, cache)
+        r = self.post_attention_residual_gate(part, self.post_attention_layernorm(a))
+        z = self.pre_feedforward_layernorm(r)
+        ix, tw = self.mlp.gate(z)
+        h = self.mlp.pre_expert_norm(self.mlp.pre_expert_proj(z))
+        mx.eval(r, h, ix, tw)
+        return r, h, ix, tw
 
-    def __call__(self, x, mask, cache=None):
+    def prefill(self, x, cache, tile, first=None, first_stage=None, following=None):
+        # An early tile has already updated this layer's KV cache. Start
+        # at tile two in that case. Never execute the first attention twice.
+        parts = [first] if first is not None else []
+        for start in range(len(parts) * tile, x.shape[1], tile):
+            parts.append(self.route_tile(x[:, start:start + tile], cache))
+        local = mx.concatenate([part[2] for part in parts], axis=1)
+        op = self.mlp.switch_mlp
+        if hasattr(op, "prepare"):
+            op, local = op.prepare(local, staged=first_stage)
+        outputs = []
+        next_first = next_stage = None
+        try:
+            for j, (r, h, _, tw) in enumerate(parts):
+                y = op(h, local[:, j * tile : (j + 1) * tile])
+                y = self.mlp.post_expert_norm(y)
+                y = (y.astype(mx.float32) * tw[..., None]).sum(axis=-2).astype(h.dtype)
+                y = self.mlp.post_expert_proj(y)
+                out = self.post_feedforward_residual_gate(r, self.post_feedforward_layernorm(y))
+                mx.eval(out)
+                outputs.append(out)
+                # The next layer can route its first tile without waiting
+                # for later tiles. Overlap its exact reads with our outputs.
+                if j == 0 and following is not None:
+                    layer, next_cache = following
+                    next_first = layer.route_tile(out, next_cache)
+                    next_stage = layer.mlp.switch_mlp.stage(next_first[2])
+        finally:
+            if next_stage:
+                next_stage.join()
+        return mx.concatenate(outputs, axis=1), next_first, next_stage
+
+    def __call__(self, x, mask, cache=None, following=None):
         x = self.post_attention_residual_gate(
             x,
             self.post_attention_layernorm(self.self_attn(self.input_layernorm(x), mask, cache)),
         )
-        return self.post_feedforward_residual_gate(
-            x,
-            self.post_feedforward_layernorm(self.mlp(self.pre_feedforward_layernorm(x))),
-        )
+        ahead = None
+        if following is not None:
+            gate = following.mlp.gate
+            a = following.pre_feedforward_layernorm(x)
+            w = mx.sigmoid((a.astype(mx.float32) @ gate.weight.T) * gate.mult)
+            ahead = following.mlp.switch_mlp.slots, w + gate.e_score_correction_bias
+        h = self.pre_feedforward_layernorm(x)
+        y = self.mlp(h, ahead) if ahead is not None else self.mlp(h)
+        return self.post_feedforward_residual_gate(x, self.post_feedforward_layernorm(y))
 
 
 def _mask(L, off, window):
@@ -313,8 +338,15 @@ class TextModel(nn.Module):
         L = h.shape[1]
         off = cache[0].offset if cache[0] is not None else 0
         if L > 2048 and cache[0] is not None:
-            for lay, c in zip(self.layers, cache):
-                h = lay.prefill(h, c, 2048)
+            page = self.layers[0].mlp.switch_mlp
+            overlap = (L >= 6144 and getattr(page, "slots", None)
+                       and page.slots.reader and page.store.overlap)
+            first = staged = None
+            for i, (lay, c) in enumerate(zip(self.layers, cache)):
+                following = None
+                if overlap and i + 1 < len(self.layers):
+                    following = self.layers[i + 1], cache[i + 1]
+                h, first, staged = lay.prefill(h, c, 2048, first, staged, following)
                 mx.eval(h)
             return self.norm(h)
         mfull = "causal" if L > 1 else None
@@ -323,8 +355,15 @@ class TextModel(nn.Module):
             if L > 1
             else None
         )
-        for lay, c in zip(self.layers, cache):
-            h = lay(h, mloc if lay.sliding else mfull, c)
+        slots = getattr(getattr(self.layers[0].mlp, "switch_mlp", None), "slots", None)
+        ahead = slots.ahead if slots and L == 1 and h.shape[0] == 1 else None
+        try:
+            for i, (lay, c) in enumerate(zip(self.layers, cache)):
+                following = self.layers[i+1] if ahead and i+1 < len(self.layers) else None
+                h = lay(h, mloc if lay.sliding else mfull, c, following)
+        finally:
+            if ahead:
+                ahead.finish()
         return self.norm(h)
 
 
@@ -337,8 +376,20 @@ class Model(nn.Module):
         if not args.tie_word_embeddings:
             self.lm_head = nn.Linear(args.hidden_size, args.vocab_size, bias=False)
 
-    def __call__(self, inputs, cache=None, input_embeddings=None):
-        h = self.model(inputs, cache, input_embeddings)[:, -1:, :]
+    def __call__(self, inputs, cache=None, input_embeddings=None, verify=False):
+        page = getattr(self.layers[0].mlp, "switch_mlp", None)
+        if verify and getattr(page, "slots", None):
+            if inputs.shape[1] > 7:
+                raise ValueError("Verification block is too wide")
+            page.store.verifying = True
+            try:
+                h = self.model(inputs, cache, input_embeddings)
+            finally:
+                page.store.verifying = False
+        else:
+            h = self.model(inputs, cache, input_embeddings)
+        if not verify:
+            h = h[:, -1:, :]
         lg = (
             self.model.embed_tokens.as_linear(h)
             if self.args.tie_word_embeddings

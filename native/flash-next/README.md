@@ -41,6 +41,28 @@ The alias and port stay the same. Choose **flash-next (Badger)** in a new VS Cod
 * This option can alter code, tool arguments and answers even with temperature zero. Use the default for fidelity checks. Review generated code and run its tests. The option requires grouped experts. Use MTP depth four to reproduce the measurements. Depths zero and one do not use the block verifier.
 * `bench.py` reports the median, pooled rate and number of streams at or above 150 tokens/s. The pooled rate divides all visible tokens after the initial chunk by total time from first to last chunk. It excludes prompt processing and tool execution. See [measured results](RESULTS.md) for the separate VS Code test.
 
+## Verification controls
+
+The Metal expert kernel loads an eight-element input and its sum once for two shared-expert rows. Sparse attention walks contiguous positions of one selected KV block at a time, clipping the last partial block without changing attention order. Neither change removes routes or alters the context window.
+
+The worker submits independent GPU work during mapped embedding reads. Set `BADGER_OVERLAP_ROWS=0` before launch to disable the early submission. On snapshot rounds, it also schedules the draft graph before copying committed checkpoint state. Cache trimming still waits for the proposed IDs.
+
+Draft depth is fixed by default. To experiment with a variable depth, launch from the repository root.
+
+```sh
+BADGER_ADAPTIVE_MTP=1 BADGER_PROFILE=1 BADGER_DRAFT_HEAD=shortlist ./badger serve flash-next --mtp-depth 4 --vscode
+```
+
+Depth starts at the requested maximum. Two consecutive rounds with less than half the proposals accepted reduce the depth by one, down to two. Two successive fully accepted rounds increase it by one, up to the requested limit. A short tail is excluded from learning. The history resets for each request. `Flash depth counts` shows the number of rounds by actual proposed length, including short tails. Depth zero and one bypass this controller. A different width can change floating point reductions and greedy output even with strict verification. This flag is independent of the approximate five-expert mode.
+
+Use the following checks with a saved copy of the preceding patched kernel source and a newly patched checkout. The kernel tests require the local MLX Python environment with Metal. The controller test needs Swift.
+
+```sh
+python3 native/flash-next/check_depth.py
+python3 native/flash-next/verify_routes.py --kernels "$NEW_KERNELS" --baseline "$OLD_KERNELS"
+python3 native/flash-next/verify_attention.py "$OLD_KERNELS" "$NEW_KERNELS"
+```
+
 ## VS Code context and replies
 
 New Flash Next profiles reserve 28,672 tokens for input and 4,096 for replies. VS Code displays the combined window as **33K**. The Swift worker accepts up to 32,768 tokens in total and up to 8,192 generated tokens. Badger uses the profile's reply limit when a chat request omits both token limits.

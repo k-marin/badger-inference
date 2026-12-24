@@ -81,11 +81,21 @@ For a running hybrid Muse instance, `./badger set-ram muse-spark 80` changes the
 
 ### Worked example — Muse Spark at a 100 GB target
 
+The [long prompt and paging tests](native/muse/PAGING.md) show which improvements transferred to VS Code. For a causal model, the next layer can process the first output tile before the current layer finishes later tiles. Stage only rows selected by the actual next router in a private buffer. Join the reads before reuse and avoid applying that tile to the attention cache twice. Test both execution orders with identical inputs. Compare final logits, every KV tensor and all offsets, then repeat the workload in the editor with a fixed warm-up sequence.
+
+The [earlier Muse guide](native/muse/README.md) covers the native reader and draft verification. With the same 100 GB target, seven local requests improved from 4.60 to 5.87 pooled visible tokens/s. First-run decode fell from 4.19 to 3.65. Separate shared-prefix edits from new code, and report total request time beside decode speed.
+
+Use a private staging buffer for predicted experts. Confirm the layer and selected ID before installing a row. Bound the size of routing history. On a miss, run the same expert that the unmodified model selected. Verify drafts with a causal target pass and roll back every rejected KV entry. For each port, remeasure the per-layer working set and check exact tensor shapes and quantization before enabling a specialized kernel.
+
 The checkpoint contained 260.260 GB of indexed tensors, including 10.615 GB of base weights and 249.645 GB of routed experts. The experts used 2-bit groups of 64 with scales and biases. Other projections used different precisions. The whole checkpoint stayed on SSD. RAM held the base, runtime, attention state, temporary buffers and a changing subset of rows. The early short-context estimate was about 90 cached experts per layer under favorable conditions. It was never a fixed 100 GB weight allocation.
 
 A cold token can request `62 × 8 × 15 MiB = 7.27 GiB` of expert data. Measure actual miss bytes per generated token and effective read bandwidth before tuning GPU arithmetic. The quotient estimates time spent servicing misses before overlap. OS file caching can change physical disk traffic substantially.
 
 For hybrid prefill, collect a union of expert IDs per layer across several attention tiles, load each missing row once, then split the computation into bounded tiles. Muse used 2,048-token tiles inside passes of up to 20,480 tokens. Increase the grouping only while saved reads outweigh staging memory and latency. Keep popular experts during prefill and favor recent selections during decode. See [Muse measurements](docs/experiments.md).
+
+[Muse Spark experiments and commands](docs/muse-spark.md) cover the Metal slot cache and the NumPy fallback. A row hit can still be expensive if the implementation copies every cached tensor before every layer. Measure a warm repeat, a changed suffix and an unrelated task before attributing a stall to the storage device. The new loader can use a stable single-token bank, but batching against a padded bank changed numerical results on this machine. Validate the layout on both prefill and decode.
+
+The [stream benchmark](examples/benchmark_stream.py) sends requests to the configured local alias. Use the same limits, stop conditions, model weights and prompt set for each run. Keep immediate repeats separate from rotations. For the editor check, start an empty workspace, confirm the selected provider and mode in the UI, run the same task, record tool count and context reuse from the server, then validate the resulting text or files independently.
 
 ## 4. Port a checkpoint in stages
 
@@ -139,7 +149,33 @@ From a second terminal, run `./badger status ALIAS` and `python3 examples/client
 
 The strongest controlled Muse prefill comparison used 17,597 identical synthetic tokens through two layers. Grouping reduced expert reads from 3,827 to 497 and time from 21.37 to 5.72 seconds. Tested logits and KV arrays agreed. The full-model trials used different prompts and output lengths, so use the two-layer test for the controlled comparison.
 
-### Resident Qwen case study
+### Flash Next and the cost of verification
+
+The [Flash Next results](native/flash-next/RESULTS.md) distinguish ten-expert greedy verification from the experimental five-expert mode with relaxed draft acceptance. Keep strict verification as the correctness baseline. The experimental mode changes both the selected experts and which tokens can be emitted. It requires its own quality tests. Never infer a kernel speedup by comparing these modes.
+
+A useful target is the time available for a complete speculative round. Divide emitted tokens after the first by completed rounds, then divide by the desired tokens per second. Include discarded work, cache repair, host reads and final synchronization in elapsed time. At 4.14 tokens per round and a target of 150 tokens/s the whole round has 27.6 ms. In one real editor task verification alone took 27.68 ms and drafting took 5.27 ms. A faster sampler by itself cannot close that gap.
+
+| Experiment | What to carry to another model |
+|---|---|
+| Packed QKV and gates | Pass the fused buffer through to its consumer when dimensions, dtype and layout agree. Keep the fallback for other shapes. Compare emitted IDs as well as timing. |
+| Expert tile ordering | Separate selection, execution order and reduction order. Stable ties and the original reduction order matter. Test shared, disjoint, partially overlapping and random routes at every supported block width. |
+| Parallel mapped reads | Partition by independent rows or hash heads, keep each write range disjoint and join before GPU use. Test unseen prompts. Warm repeated reads can hide page faults. |
+| Prefix checkpoints | Rewind attention, indexer, recurrence and token history together. Keep the MTP head one token behind. Test a changed suffix, a nested retry, a return to the shorter header and cancellation. |
+| Speculation | Record accepted lengths and elapsed time per depth. A longer accepted sequence can still be slower. Changing block width can change rounding and subsequent tokens. |
+| Agent evaluation | Use fresh workspaces, the same prompt, tool set, permissions and completion criteria. Retain retries and failed edits. Verify files independently and include long prompts. |
+
+Across 27 short coding streams the experimental worker pooled 150.53 tokens/s, with a 149.63 median and 12 streams at or above 150. Two full Agent tasks pooled 126.58 worker tokens/s. A separate open-ended task made 21 requests and generated over 22,000 tokens including an invalid-call retry. A constrained task made four requests and generated 2,681. A wall-clock difference between these tasks cannot isolate inference speed.
+
+### Repeatable evaluation for a new checkpoint
+
+1. Save a manifest of architecture, active routes, packing, tokenizer and chat template. Check adapter support, then run the planner and the smallest numerical reference check. Keep the checkpoint read-only.
+2. Calculate the minimum bytes touched per generated token. For SSD paging measure the actual cold fraction and effective bandwidth. For resident inference split time into drafting, target verification, attention and host synchronization where possible.
+3. Capture a fixed greedy baseline. Change one variable at a time. Alternate baseline and candidate on the same prompts and repeat across restarts. Test a short completion, a long completion and a tool-heavy context. Account for the first request separately.
+4. Preserve numerical invariants and validate cache rollback. Reject corrupt outputs, unstable memory growth and regressions on the workload being optimized. Treat changes in model math or decoding policy as separate opt-in experiments.
+5. Measure visible tokens after the first chunk divided by the corresponding time, then pool by summing counts and durations. Report per-request median, individual failures, first-token delay and task elapsed time too. In the editor, record the actual provider, tool rounds and whether the task worked.
+6. Publish the exact launch command, supported shapes, raw timing rows without private inputs, and how to restore the reference. Reuse the procedure on the next model. Recheck all numerical thresholds on its actual tensors.
+
+### Qwen3-Coder-Next resident case study
 
 The following choices came from the NexVeridian Qwen3-Coder-Next-8bit checkpoint on an M5 Max with 128 GiB unified memory. The original 84.66 GB Q8 weights stayed intact. FP16 refers to compute precision, with FP32 recurrent state. These dimensions and thresholds are specific to this implementation.
 
@@ -161,6 +197,27 @@ At 5.53 committed tokens per block, 150 tokens/s allows about 36.87 ms. The spli
 3. **Recurrent verification.** The [Swift LM patch](native/dflash/mlx-trace.patch) compiles the gated delta calculation per width and reuses evaluated queries, keys, values and gates for recovery. On warm runs verification fell from 29.60 to 28.08 ms/block and repair scheduling from 1.42 to 1.05 ms/block after the combined changes. Asynchronous repair can overlap other work. The first recurrent layer matched output and both states in 76 checked blocks. One 512-token control matched every generated ID. That leaves room for numerical differences on other prompts.
 
 Prefer the smallest change that addresses the profile. These wins came from C++ dispatch, Metal memory access and Swift graph reuse. CPU assembly would require evidence of a CPU hotspot. Keep dependency revisions pinned and recheck patches against a clean checkout after upgrades. The [isolated build](native/dflash/build) keeps the standard worker separate and verifies the downloaded drafter's digest.
+
+#### Qwen3-Coder-Next Q8 tuning and rollback
+
+Start with one of these server commands at a time from the repository root. Stop the previous process and release any other loaded copy of the checkpoint first. The DFlash command assumes the separate [DFlash build](native/dflash/README.md) has completed.
+
+```sh
+./badger serve qwen-coder --swift
+./badger serve qwen-coder --swift --compact-agent
+./badger serve qwen-coder --swift --lookup 96
+./badger serve qwen-coder --swift --pattern 64
+BADGER_PROFILE=1 BADGER_DFLASH=1 ./badger serve qwen-coder --swift --compact-agent
+```
+
+| Workload | Technique to isolate | How to check it |
+|---|---|---|
+| Long source edits | Exact prefix snapshots plus prompt lookup | Change the last instruction and compare against a fresh process. A 64-token control matched after a suffix change. The first text arrived in 229 ms versus 1.518 s after eviction in one trial. |
+| Small apps in Agent | Stable tool definitions, compact guidance, incremental XML end detection | Compare file behavior, requested scope and tool rounds. The 29 s versus 46 s median included prompt guidance and different output lengths. |
+| Repeated patterns | Deterministic proposals verified by Q8 | Pair each patterned task with an unrelated open-ended question. Pattern throughput overstates typical coding performance. |
+| Open-ended code | DFlash with split-K attention, fused experts and recurrent repair | Measure accepted length, full verifier time and rollback cost together. Verify first-token latency separately. The 151.48 warm median became 149.51 pooled across cold and warm requests. |
+
+For the standard worker, profile the [native benchmark](native/README.md) with the selected server stopped to avoid a second allocation. For a running server use [streaming comparison](native/Badger-vs-oMLX.md) or the [DFlash client](native/dflash/README.md). Revert to the first command to isolate a regression. Keep the 0.60 cutoff and four-row expert tile specific to this drafter and shape. The Flash Next MTP head has different weights, cache semantics and optimal widths.
 
 ## 6. Reproduce and judge a result
 

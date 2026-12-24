@@ -30,6 +30,7 @@ VS Code or local HTTP client
 | [CLI](../badger_inference/__main__.py) and [profiles](../badger_inference/config.py) | Discovery, configuration, context and port checks |
 | [Registry](../badger_inference/adapters/__init__.py) | Allowlisted implementations, module paths, maximum batches and tool support |
 | [Checkpoint](../badger_inference/checkpoint.py) | Safetensors headers, packed dimensions, quantization, byte ranges and row reads |
+| [Metal slots](../badger_inference/slots.py) | Muse expert buffers, parallel positional reads, eviction and compact prefill |
 | [Engine](../badger_inference/engine.py) | Base-network construction, expert selection, cache, verification and GPU execution |
 | [Memory policy](../badger_inference/budget.py) | Live target, memory pressure, swap, trimming and local progress reporting |
 | [Muse tower](../badger_inference/adapters/tower.py) | Muse text architecture, attention tiles and grouped long-prompt evaluation |
@@ -43,7 +44,7 @@ VS Code or local HTTP client
 1. Read config.json and the weight map. For an unindexed model, recognize standard model.safetensors and numbered shards. Parse each header and validate tensor bounds and sizes. Ignore unindexed sidecar weights when a map is present.
 2. Identify expert banks under `model.layers.N.mlp.switch_mlp`, `ffn.switch_mlp` or `block_sparse_moe.switch_mlp`. Each bank has gate, up and down projections. Each projection contains a uint32 packed weight, scales and affine biases with expert ID on axis zero. Derive dimensions and byte counts from the files. Validate the packed width against group size and bits.
 3. Build the text tower with lazy MLX parameters. Detach the native expert blocks before evaluation. Quantize the base layer structure according to checkpoint metadata, then load all non-expert tensors strictly. A missing tensor fails the load.
-4. In hybrid mode let the architecture's router select the experts. Deduplicate their IDs, serve cache hits, and read only the missing rows using up to six workers. The offset is the data start plus expert ID times the projection's row size. Pack the result, remap IDs into the compact range, then call MLX SwitchGLU with the original bit width for each projection.
+4. In hybrid mode let the architecture's router select the experts. Deduplicate their IDs, serve cache hits, and read only the missing rows using up to six workers. The offset is the data start plus expert ID times the projection's row size. Remap IDs and call MLX SwitchGLU with the original bit width for each projection. The general path packs compact arrays. [Muse on Metal](muse-spark.md) uses persistent row slots for single-token decode and restores compact ordering for batches.
 5. In hybrid mode during prefill, retain commonly selected experts using decayed counts. During decoding, favor recent selections. Grouped Muse prefill shares one expert read across multiple attention tiles. The native adapters use the original MLX-LM forward path with smaller batches.
 6. Reuse the last identical token prefix when every cache supports trimming. Recompute at least the last prompt token for the logits. Recurrent state such as Qwen3-Next's array cache is reset between requests when it cannot be trimmed. The disk expert cache and the attention cache have different jobs. Neither persists prompt content to disk.
 

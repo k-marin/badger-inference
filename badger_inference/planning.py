@@ -18,7 +18,7 @@ class Plan:
     reason: str
 
 
-def choose(store, profile, requested, gb, memory=None):
+def choose(store, profile, requested, gb, memory=None, *, optimize=False):
     vm = memory or psutil.virtual_memory()
     usable = min(gb * GB, vm.available, max(0, vm.total - 8 * G))
     cfg = store.cfg.get("text_config", store.cfg)
@@ -36,6 +36,14 @@ def choose(store, profile, requested, gb, memory=None):
     kv = 4 * heads * dim * layers * (profile["input"] + profile["output"])
     resident = store.total + kv + 6 * G
     hybrid = store.base + max(12 * G, store.total // 25, kv + 4 * G)
+    if optimize:
+        from .optimization import routing
+        k = routing(store)
+        # A prompt may touch every row of a bank. Allow a second bank for
+        # repacking or the next layer while the GPU is using the first.
+        largest = max(row * min(count, profile["batch"] * k)
+                      for count, _, _, row in store.layouts.values())
+        hybrid = max(hybrid, store.base + kv + 4 * G + 2 * largest)
     mode = (
         ("resident" if usable >= resident else "hybrid") if requested == "auto" else requested
     )
@@ -59,3 +67,35 @@ def choose(store, profile, requested, gb, memory=None):
         )
     )
     return Plan(mode, gb, resident, hybrid, usable, reason)
+
+
+def forecast_q4(store, profile, requested, gb, memory=None):
+    """Replace just the expert payload sizes in a read-only placement forecast."""
+    from types import SimpleNamespace
+    from .optimization import routing
+
+    if store.family == "qwen4_exp":
+        raise ValueError("Flash Next requires the exact mapped checkpoint. Use plan without --estimate-q4.")
+    layouts = {}
+    for prefix, (count, dim, inner, row) in store.layouts.items():
+        # Three dense projections. Scales, biases, groups and base stay fixed.
+        payload = sum(store.index[prefix + name + "_proj.weight"][2]
+                      for name in ("gate", "up", "down"))
+        if payload % count or dim * inner % 2 or row * count < payload:
+            raise ValueError("Cannot estimate this expert packing")
+        size = row - payload // count + 3 * dim * inner // 2
+        layouts[prefix] = (count, dim, inner, size)
+    one = sum(v[3] for v in layouts.values())
+    total = store.base + sum(v[0] * v[3] for v in layouts.values())
+    estimate = SimpleNamespace(family=store.family, base=store.base, total=total,
+                               cfg=store.cfg, layouts=layouts)
+    plan = choose(estimate, profile, requested, gb, memory, optimize=True)
+    n = next(iter(layouts.values()))[0]
+    rows = n if plan.mode == "resident" else min(n, (plan.usable - plan.hybrid) // one)
+    return [
+        "Estimate only. Q4 routed experts with unchanged base, group sizes, scales and biases.",
+        f"{store.total / GB:.2f} GB actual -> {total / GB:.2f} GB projected | "
+        f"base {store.base / GB:.2f} GB | cold token {one * routing(store) / GB:.3f} GB",
+        f"Target {gb} GB | usable {plan.usable / GB:.2f} GB | resident {plan.resident / GB:.2f} GB | "
+        f"hybrid {plan.hybrid / GB:.2f} GB | {plan.mode} | ~{rows}/{n} rows per bank after reserves",
+    ]

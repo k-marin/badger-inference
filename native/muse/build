@@ -1,0 +1,8 @@
+#!/bin/sh
+set -eu
+cd "$(dirname "$0")"
+mkdir -p ../.build-muse
+out=$(mktemp ../.build-muse/rows.XXXXXXXX)
+trap 'rm -f "$out"' EXIT
+xcrun clang -Wall -O3 -dynamiclib rows.c -o "$out"
+mv "$out" ../.build-muse/rows.dylib

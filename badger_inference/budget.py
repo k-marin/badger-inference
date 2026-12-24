@@ -77,7 +77,8 @@ def report(alias):
                     "| cached GB",
                     round(info["cached"] / GB, 2),
                     "| experts/layer",
-                    info["cap"],
+                    (f"{info['minimum']}-{info['maximum']}"
+                     if info.get("minimum") != info.get("maximum") else info["cap"]),
                     "|",
                     info["state"],
                 )
@@ -111,6 +112,25 @@ class ResidentBudget:
                 ),
             )
             self.previous = self.phase
+
+
+def apportion(cap, maximum, demand, top_k=8):
+    """Proportional equal-sized slots with a hard shared ceiling."""
+    if not demand or not all(demand) or cap < top_k:
+        return [cap] * len(demand)
+    average = sum(demand) / len(demand)
+    weights = [max(0.5, min(2.0, d / average)) for d in demand]
+    floor = min(top_k, cap)
+    remaining = (cap - floor) * len(weights)
+    total = sum(weights)
+    exact = [min(maximum, floor + remaining * w / total) for w in weights]
+    limits = [int(x) for x in exact]
+    extra = cap * len(weights) - sum(limits)
+    for j in sorted(range(len(limits)), key=lambda j: limits[j] - exact[j]):
+        if extra and limits[j] < maximum:
+            limits[j] += 1
+            extra -= 1
+    return limits
 
 
 class Budget:
@@ -155,10 +175,13 @@ class Budget:
         swap = psutil.swap_memory().used
         count = max(len(self.pages), 1)
         full = sum(p.row_size for p in self.pages) or self.row_size
-        used = sum(len(p.cache) * p.row_size for p in self.pages)
+        used = sum(getattr(p, "capacity", len(p.cache)) * p.row_size for p in self.pages)
         # Count the base weights and growing attention cache even if compressed.
-        base = max(self.active, self.base, PROC.memory_info().rss - used)
-        ceiling = max(0, int((self.gb * GB - base - 1.25 * G) // full))
+        # GPU-cached experts are already included in MLX active memory.
+        other = self.active - used if getattr(self, "metal_rows", False) else self.active
+        base = max(other, self.base, PROC.memory_info().rss - used)
+        reserve = max(1.25 * G, getattr(self, "staging_bytes", 0))
+        ceiling = max(0, int((self.gb * GB - base - reserve) // full))
         # A temporary staging allocation should not evict rows 62 times.
         # React immediately to critical pressure. Throttle repeated warnings.
         urgent = level >= 4 or available < 10 * G
@@ -182,7 +205,14 @@ class Budget:
         headroom = max(0, int((used + max(0, available - 13 * G)) // full))
         cap = min(self.maxcap, ceiling, headroom, self.experts)
         self.state = "pressure limited" if cap < ceiling else "on demand"
-        for page in self.pages:
+        limits = [cap] * len(self.pages)
+        if getattr(self, "adaptive", False):
+            limits = apportion(cap, self.experts, [p.demand for p in self.pages],
+                               getattr(self, "top_k", 8))
+        for page, limit in zip(self.pages, limits):
+            if hasattr(page, "trim"):
+                page.trim(limit, urgent)
+                continue
             page.cap = cap
             while len(page.cache) > cap:
                 page.cache.popitem(last=False)
@@ -194,6 +224,8 @@ class Budget:
                 pid=os.getpid(),
                 target=self.gb,
                 cap=cap,
+                minimum=min(limits),
+                maximum=max(limits),
                 cached=sum(len(p.cache) * p.row_size for p in self.pages),
                 state=self.state,
                 phase=self.phase,

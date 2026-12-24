@@ -10,6 +10,8 @@ The earlier omlx-refresh utility compared the authenticated oMLX /v1/models endp
 
 ## Muse Spark on the 128 GiB M5 Max
 
+See the [Metal slot results and reproduction steps](muse-spark.md) for the follow-up to the original experiments below.
+
 The installed oMLX server recognized Muse Spark but refused a normal load with HTTP 507 at an approximately 102 GiB dynamic ceiling. Its experimental expert-offload allowlist did not cover muse_spark at the time of testing. The solution was a standalone text loader using the oMLX-bundled Python and MLX libraries. No modification to the application bundle was needed.
 
 | Measurement | Value |

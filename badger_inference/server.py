@@ -1,6 +1,7 @@
 """One authenticated, single-flight loopback server per model."""
 
 import json
+import os
 import secrets
 import time
 import uuid
@@ -49,6 +50,15 @@ class Prefix:
                 c.trim(c.offset - same)
         self.ids = self.ids[:same]
         log("Prefix reuse", same, "of", len(ids))
+        # A small suffix can evict experts needed by a nearly identical answer.
+        # Use an isolated bank for this pass, subject to the per-layer size check.
+        if (getattr(store, "history_enabled", False) and getattr(store, "draft", 0)
+                and same >= 32 and 1 < len(ids) - same <= 16):
+            store.preserve = True
+            try:
+                return self.feed(ids[same:])
+            finally:
+                store.preserve = False
         return self.feed(ids[same:])
 
     def feed(self, ids):
@@ -73,7 +83,11 @@ class Prefix:
                 mx.eval(scores)
                 self.ids.extend(chunk)
             except BaseException:
-                self.reset()
+                try:
+                    if getattr(store, "pipeline", False):
+                        mx.synchronize()
+                finally:
+                    self.reset()
                 raise
         return scores
 
@@ -84,6 +98,17 @@ prefix = Prefix()
 def generate(ids, limit, recipients=("user",), tools=None, lookup=0, pattern=0):
     started = time.monotonic()
     old = store.reads, store.hits
+    track = getattr(store, "history_enabled", False)
+    if track:
+        store.tracking = False
+        for p in store.budget.pages:
+            p.slots.predict()
+    profile = store.budget.mode == "hybrid" and os.getenv("BADGER_PROFILE") == "1"
+    first = None
+    stages = getattr(store, "stages", 0)
+    ahead = getattr(store, "ahead", None)
+    if profile and ahead:
+        queued, used = ahead.scheduled, ahead.used
     emitted = ""
     result = []
     # Detect Flash Next XML even in chats with no tools. Never leak a
@@ -98,15 +123,27 @@ def generate(ids, limit, recipients=("user",), tools=None, lookup=0, pattern=0):
             target = "user"
         elif store.family != "muse_spark":
             scores = prefix.start(ids)
+            store.tracking = track
             target = "user"
         else:
             scores, target = route(ids, recipients)
+            if getattr(store, "draft", 0) and target == "user":
+                from .muse_draft import tokens as draft_tokens
+
+                store.tracking = track
+                stream = draft_tokens(
+                    model, prefix, scores, stops, limit, store.draft, log if profile else None
+                )
         for step in range(limit):
             i = next(stream, None) if stream is not None else mx.argmax(scores).item()
             if i is None or i in stops:
                 if target != "user" or pending:
                     raise ValueError("Incomplete tool request")
                 return
+            if profile:
+                last = (time.monotonic(), store.reads, store.hits)
+                if first is None:
+                    first = last
             result.append(i)
             # Once inside XML there is no text to stream. Decode the entire
             # payload only when the closing marker can be complete. The
@@ -149,8 +186,23 @@ def generate(ids, limit, recipients=("user",), tools=None, lookup=0, pattern=0):
             raise ValueError("Tool request exceeded output budget")
         yield None
     finally:
+        if track:
+            store.tracking = False
+        if ahead:
+            ahead.finish()
         if stream is not None:
             stream.close()
+        if first is not None:
+            dt, reads, hits = (end - begin for begin, end in zip(first, last))
+            n = len(result) - 1
+            log(f"Hybrid profile | first {first[0]-started:.3f}s | {n} after first "
+                f"in {dt:.4f}s | {n/dt if dt else 0:.2f} t/s | {reads} reads | {hits} hits")
+        if profile and getattr(store, "stages", 0) > stages:
+            log("Muse staged layers", store.stages - stages)
+        if profile and ahead:
+            count, useful = ahead.scheduled - queued, ahead.used - used
+            kind = "Muse" if store.family == "muse_spark" else "Expert"
+            log(f"{kind} prefetch | scheduled {count} | used {useful} | extra {count-useful}")
         store.budget.phase = "idle"
         store.budget.tick(mx.get_active_memory(), True)
         log(
@@ -427,7 +479,7 @@ class Handler(BaseHTTPRequestHandler):
             if worker is None:
                 prefix.reset()
             for page in store.budget.pages:
-                page.cache.clear()
+                page.trim(0)
             log(str(e))
             if not stream:
                 self.reply(503, dict(error=dict(message=str(e))))
@@ -495,13 +547,17 @@ def start(
         model = load(store, alias, plan, prompt is None)
         prefix.reset()
     if prompt is not None:
-        ids, recipients, tools = prepare(dict(messages=[dict(role="user", content=prompt)]))
-        if len(ids) > INPUT or not 1 <= limit <= OUTPUT:
-            raise ValueError("Outside profile token limits")
-        for piece in generate(ids, limit, recipients, tools):
-            print(piece or "", end="", flush=True)
-        print()
-        return
+        try:
+            ids, recipients, tools = prepare(dict(messages=[dict(role="user", content=prompt)]))
+            if len(ids) > INPUT or not 1 <= limit <= OUTPUT:
+                raise ValueError("Outside profile token limits")
+            for piece in generate(ids, limit, recipients, tools):
+                print(piece or "", end="", flush=True)
+            print()
+            return
+        finally:
+            if worker is not None:
+                worker.close()
     if vscode:
         from .vscode import register
 

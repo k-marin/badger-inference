@@ -56,10 +56,20 @@ def parser():
     for cmd in ["plan", "verify", "serve", "run", "status", "set-ram", "vscode"]:
         q = sub.add_parser(cmd)
         q.add_argument("model", metavar="ALIAS", help="use the ALIAS column in ./badger list")
+        if cmd in ("serve", "run", "plan", "verify"):
+            q.add_argument("--optimize", choices=("auto", "off"),
+                           help="select compatible kernels and paging, or use the reference pager")
+        if cmd == "plan":
+            q.add_argument("--estimate-q4", action="store_true",
+                           help="estimate Q4 routed experts with unchanged group metadata, no conversion")
+            q.add_argument("--probe-io", action="store_true",
+                           help="sample checkpoint reads for an auto-optimized hybrid plan")
         if cmd in ("serve", "run", "plan"):
             q.add_argument("--mode", choices=MODES, help="override profile mode (default auto)")
             q.add_argument("--ram-gb", type=int)
-        if cmd in ("serve", "run"):
+        if cmd in ("serve", "run", "plan"):
+            q.add_argument("--muse-draft", type=int, choices=range(7),
+                           help="Muse n-gram draft tokens verified together (experimental)")
             q.add_argument("--mtp-depth", type=int, choices=range(7),
                            help="Flash Next draft tokens per round (0 for greedy)")
         if cmd == "serve":
@@ -235,6 +245,13 @@ def main():
         elif cmd == "verify":
             from .engine import verify
 
+            if args.optimize:
+                from .optimization import describe, select
+                if s.family == "qwen4_exp":
+                    raise ValueError("Flash Next uses its own mapped worker. Use plan and run.")
+                s.policy = select(s, "hybrid", args.optimize)
+                for line in describe(s, s.policy):
+                    print(line, file=sys.stderr)
             verify(s)
         else:
             from .planning import choose
@@ -242,21 +259,29 @@ def main():
             ram = args.ram_gb if args.ram_gb is not None else p["ram_gb"]
             validate_profiles({alias: dict(p, ram_gb=ram)})
             requested = args.mode or p.get("mode", "auto")
+            if getattr(args, "estimate_q4", False):
+                if args.probe_io or args.optimize == "off" or args.mtp_depth is not None or args.muse_draft is not None:
+                    raise ValueError("Q4 estimation accepts only placement and automatic optimization flags")
+                from .planning import forecast_q4
+                for line in forecast_q4(s, p, requested, ram):
+                    print(line)
+                return
             swift = getattr(args, "swift", False)
             lookup = getattr(args, "lookup", 0)
-            if not 0 <= lookup <= 256 or (lookup and not swift):
-                raise ValueError("--lookup requires --swift and an integer from 0 to 256")
             pattern = getattr(args, "pattern", 0)
-            if not 0 <= pattern <= 256 or (pattern and not swift):
-                raise ValueError("--pattern requires --swift and an integer from 0 to 256")
             compact = getattr(args, "compact_agent", False)
             if compact and s.family != "qwen3_next":
                 raise ValueError("--compact-agent requires Qwen3-Next")
+            s.draft = args.muse_draft or 0
+            if s.draft and s.family != "muse_spark":
+                raise ValueError("--muse-draft requires Muse Spark")
             depth = getattr(args, "mtp_depth", None)
             if s.family == "qwen4_exp":
                 if lookup or pattern:
                     raise ValueError("Flash Next uses --mtp-depth instead of lookup or pattern")
-                s.mtp_depth = 4 if depth is None else depth
+                if depth and args.optimize == "off":
+                    raise ValueError("--mtp-depth conflicts with --optimize off")
+                s.mtp_depth = (0 if args.optimize == "off" else 4) if depth is None else depth
                 swift = True
             elif depth is not None:
                 raise ValueError("--mtp-depth requires Flash Next")
@@ -264,7 +289,25 @@ def main():
                 if s.family != "qwen3_next" or requested == "hybrid":
                     raise ValueError("--swift requires resident Qwen3-Next 4-bit or 8-bit")
                 requested = "resident"
-            plan = choose(s, p, requested, ram)
+            if swift and s.family == "qwen3_next" and args.optimize == "off":
+                raise ValueError("--swift conflicts with --optimize off")
+            plan = choose(s, p, requested, ram, optimize=args.optimize == "auto")
+            if args.optimize:
+                from .optimization import describe, select
+                s.policy = select(s, plan.mode, args.optimize, args.muse_draft, swift)
+                swift = s.policy.path.startswith("Swift ")
+                s.draft = s.policy.draft
+                for line in describe(s, s.policy, plan):
+                    print(line, file=sys.stderr)
+            for flag, value in (("lookup", lookup), ("pattern", pattern)):
+                if not 0 <= value <= 256 or (value and not swift):
+                    raise ValueError(f"--{flag} requires Swift decode and an integer from 0 to 256")
+            if getattr(args, "probe_io", False):
+                if args.optimize != "auto" or not s.policy.reader:
+                    raise ValueError("--probe-io requires --optimize auto with a native hybrid reader")
+                from .muse_io import load_reader
+                from .optimization import tune_io
+                tune_io(s, load_reader(), lambda msg: print(msg, file=sys.stderr))
             print(
                 f"{alias} | weights {s.total / 1e9:.2f} GB | base {s.base / 1e9:.2f} GB | target {ram} GB | usable {plan.usable / 1e9:.2f} GB",
                 file=sys.stderr,

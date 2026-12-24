@@ -1,6 +1,26 @@
 # Flash Next benchmark
 
-## Flash Next throughput on 24 December 2026
+## Strict verification follow-up on 24 December
+
+The four changes cover paired Q8 shared-expert input loads, sparse KV block traversal, adaptive MTP and asynchronous submission during CPU embedding work. The worker used all ten experts, strict verification, the draft shortlist, a maximum depth of four and no prefix reuse. Each worker ran an arithmetic warmup, one rotation of the three standard 384-token prompts, an 11,299-token prompt with a 192-token output, then the same rotation again.
+
+| Build | Six short streams, pooled t/s | Short median | Long prompt decode t/s |
+|---|---:|---:|---:|
+| Before | 122.02 | 122.94 | 80.66 |
+| First GPU scheduling trial | 121.24 | 121.18 | 84.84 |
+| Revised schedule, fixed depth | 122.64 | 123.91 | 91.88 |
+| Revised schedule, adaptive | 120.46 | 125.70 | 94.78 |
+
+The long prompt repeated “Widget has a green background and a clear purpose.” 1,024 times between an instruction to read application records and a standalone HTML todo request. Rates count emitted tokens after the first. Long-context draft time includes preparing the draft head on the initial prefix. Each long row represents a single sample. These are whole-build comparisons influenced by file-cache warmth and timing variance. They cannot isolate a speedup for any single change.
+
+All 2,496 token IDs matched the baseline in each trial. For the adaptive long request the worker ran 22 rounds at depth two, seven at depth three and 33 at depth four. Keep fixed depth by default given the short-task pooled result. The updated expert outputs matched the previous kernel on 1,523,480 FP16 values and sparse KV partials matched bitwise in 30 comparisons including clipped and masked blocks. See [verification controls](README.md#verification-controls).
+
+
+### Ten-expert VS Code validation
+
+In a new empty workspace, a fresh worker with adaptive depth and prefix reuse enabled completed the three-file Agent prompt in **37 seconds**. The editor sent 27 tools and 22,456 input tokens. Initial prefill took 20.36 seconds. On the second request, the worker reused 22,652 IDs and processed 101 fresh IDs in 0.285 seconds. Across four requests, 1,602 post-first tokens including tool syntax took 364 rounds at 108.54 worker tokens/s. The target verifier used 82.2% of round time. The controller used depths three and four. The JavaScript passed a syntax check and a simulated DOM test for adding, reloading, toggling and deleting. This single cold run has no paired stock measurement.
+
+## Earlier Flash Next throughput on 24 December 2026
 
 The installed worker reached **150.53 visible tokens/s pooled** over 27 short coding streams in experimental fast mode. Median throughput was **149.63 tokens/s**. Twelve streams reached 150, including all nine after the final restart. The rate varied with the run and the prompt. The final build's strict mode pooled 107.61 tokens/s across nine streams. The two final VS Code Agent tasks pooled 126.58 worker tokens/s.
 

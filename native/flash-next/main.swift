@@ -137,6 +137,33 @@ private final class FlashPrefix {
   }
 }
 
+// Back off only after successive early rejections. Require two full
+// acceptances to grow again. Never learn from a short final block.
+struct FlashDepth {
+  let maximum: Int
+  private(set) var current: Int
+  private var misses = 0
+  private var hits = 0
+
+  init(maximum: Int) {
+    self.maximum = maximum
+    current = maximum
+  }
+
+  mutating func observe(proposed: Int, accepted: Int) {
+    guard proposed == current, maximum > 2 else { return }
+    hits = accepted == proposed ? hits + 1 : 0
+    misses = accepted * 2 < proposed ? misses + 1 : 0
+    if misses >= 2 || hits >= 2 {
+      current = misses >= 2 ? max(2, current - 1) : min(maximum, current + 1)
+      hits = 0
+      misses = 0
+    }
+  }
+}
+
+private let adaptive = ProcessInfo.processInfo.environment["BADGER_ADAPTIVE_MTP"] == "1"
+
 // At round start, current is the target's next token. The draft cache
 // ends immediately before the shifted tokens in pending.
 private func speculate(
@@ -182,6 +209,8 @@ private func speculate(
   var lastSaved = req.prompt.count
   var fd = pollfd(fd: STDIN_FILENO, events: Int16(POLLIN), revents: 0)
   let profile = ProcessInfo.processInfo.environment["BADGER_PROFILE"] == "1"
+  var plan = FlashDepth(maximum: req.depth)
+  var widths = [Int](repeating: 0, count: req.depth + 1)
   var acceptedBins = [Int](repeating: 0, count: req.depth + 1)
   let started = ProcessInfo.processInfo.systemUptime
   var draftTime = 0.0
@@ -189,6 +218,7 @@ private func speculate(
   defer {
     let elapsed = ProcessInfo.processInfo.systemUptime - started
     if profile && rounds > 0 {
+      log("Flash depth counts \(widths)")
       let ms = 1000 / Double(rounds)
       // Count tokens actually emitted after the initial token. The last
       // verified prefix can extend beyond EOS or the requested length.
@@ -207,7 +237,8 @@ private func speculate(
       break
     }
     let begin = ProcessInfo.processInfo.systemUptime
-    let depth = min(req.depth, req.count - count)
+    let depth = min(plan.current, req.count - count)
+    if profile { widths[depth] += 1 }
     var guesses = [MLXArray(current).reshaped(1, 1)]
     // Teacher-force the accepted prefix on the MTP head, then chain
     // its own hidden streams only for the speculative suffix.
@@ -222,17 +253,20 @@ private func speculate(
       guesses.append(token.reshaped(1, 1))
       if i + 1 < depth { (token, h) = head.badgerPredict(model, token.reshaped(1, 1), h, draft) }
     }
-    let block = concatenated(guesses, axis: 1).asArray(Int32.self)
-    if depth > 1 {
-      for layer in draft where layer.trim(depth - 1) != depth - 1 { throw AdapterError.request }
-    }
-    // The draft has now consumed the committed target prefix. Checkpoints
-    // never contain unverified tokens, even if the client cancels on XML.
+    let proposals = concatenated(guesses, axis: 1)
+    let snapshot = rounds == 0 || prefix.tokens.count - lastSaved >= 192
+    // The draft graph has captured its cache inputs. On checkpoint rounds
+    // let the GPU finish it while the CPU snapshots committed target state.
+    if snapshot && prefix.enabled { asyncEval(proposals) }
     if rounds == 0 {
       prefix.save(.prompt, at: req.prompt.count, streams: hidden, next: current)
     } else if prefix.tokens.count - lastSaved >= 192 {
       lastSaved = prefix.tokens.count
       prefix.save(.generated, at: lastSaved, streams: hidden, next: current)
+    }
+    let block = proposals.asArray(Int32.self)
+    if depth > 1 {
+      for layer in draft where layer.trim(depth - 1) != depth - 1 { throw AdapterError.request }
     }
     let verify = ProcessInfo.processInfo.systemUptime
     let (winners, streams, gaps) = try model.badgerForward(
@@ -262,6 +296,7 @@ private func speculate(
     if profile { acceptedBins[kept - 1] += 1 }
     accepted += kept - 1
     proposed += depth
+    if adaptive { plan.observe(proposed: depth, accepted: kept - 1) }
     for layer in target {
       if let rec = layer as? MambaCache {
         guard rec.badgerCommit(kept, width: block.count) else { throw AdapterError.checkpoint }
@@ -285,6 +320,13 @@ private let fastVerification = ProcessInfo.processInfo.environment["BADGER_FLASH
 private let draftMargin: Float = 1.5
 
 private func serve(_ root: URL) throws {
+  for key in ["BADGER_ADAPTIVE_MTP", "BADGER_OVERLAP_ROWS"] {
+    if let setting = ProcessInfo.processInfo.environment[key], !["0", "1"].contains(setting) {
+      log("\(key) must be 0 or 1")
+      throw AdapterError.request
+    }
+  }
+  log("Flash adaptive MTP enabled=\(adaptive)")
   let configuredStep = ProcessInfo.processInfo.environment["BADGER_PREFILL_STEP"] ?? "2048"
   guard let step = Int(configuredStep), (512...2048).contains(step) else {
     log("BADGER_PREFILL_STEP must be an integer from 512 to 2048")

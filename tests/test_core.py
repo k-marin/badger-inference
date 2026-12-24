@@ -117,3 +117,19 @@ class Core(unittest.TestCase):
             pressure.return_value = 4
             b.tick(force=True)
             self.assertLess(b.pages[0].cap, cap)
+
+    def test_metal_reserved_capacity_counts_once(self):
+        with (
+            patch.object(budget, "profiles", return_value={"demo": self.profile}),
+            patch.object(budget, "pressure", return_value=1),
+            patch.object(budget.psutil, "virtual_memory",
+                         return_value=SimpleNamespace(available=80 * budget.G)),
+            patch.object(budget.psutil, "swap_memory", return_value=SimpleNamespace(used=0)),
+        ):
+            b = budget.Budget("demo", 40, budget.GB, 64, 10 * budget.GB, False)
+            b.pages = [SimpleNamespace(row_size=budget.GB, cache={}, capacity=20)]
+            b.metal_rows = True
+            b.tick(active=30 * budget.GB, force=True)
+            self.assertEqual(b.pages[0].cap, 28)
+            b.tick(active=32 * budget.GB, force=True)
+            self.assertEqual(b.pages[0].cap, 26)

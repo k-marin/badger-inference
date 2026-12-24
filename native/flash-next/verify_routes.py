@@ -74,7 +74,7 @@ def check_routes(patch, k):
     print(f"Passed {rows} top-{k} router rows in 126 blocks with 2 through 8 positions")
 
 
-def check_activations(filename, k):
+def check_activations(filename, k, baseline=None):
     text = Path(filename).read_text()
 
     def extract(key):
@@ -91,32 +91,39 @@ def check_activations(filename, k):
         output_names=["ids", "scores", "order"],
         source=route,
     )
-    kernel = mx.fast.metal_kernel(
-        name="up_test",
-        input_names=[
-            "x",
-            "idx",
-            "gw",
-            "gs",
-            "gb",
-            "uw",
-            "us",
-            "ub",
-            "shw",
-            "shs",
-            "shb",
-            "suw",
-            "sus",
-            "sub",
-            "sgw",
-            "sgs",
-            "sgb",
-            "order",
-        ],
-        output_names=["act", "shared_gate"],
-        source=up,
-        header=header,
-    )
+    def build(name, up):
+        return mx.fast.metal_kernel(
+            name=name,
+            input_names=[
+                "x",
+                "idx",
+                "gw",
+                "gs",
+                "gb",
+                "uw",
+                "us",
+                "ub",
+                "shw",
+                "shs",
+                "shb",
+                "suw",
+                "sus",
+                "sub",
+                "sgw",
+                "sgs",
+                "sgb",
+                "order",
+            ],
+            output_names=["act", "shared_gate"],
+            source=up,
+            header=header,
+        )
+
+    kernel = build("up_test", up)
+    original = kernel
+    if baseline:
+        text = Path(baseline).read_text()
+        original = build("up_reference", extract("moeExpertsUpSource"))
     mx.random.seed(5312)
     # Limit the test bank to 80 experts. The selector still sees 512 logits.
     random.seed(532)
@@ -167,7 +174,7 @@ def check_activations(filename, k):
             )
             x = mx.random.uniform(-1, 1, (n * dim,), dtype=mx.float16)
 
-            def run(flag, x=x, ids=ids, order=order, n=n):
+            def run(flag, kernel=kernel, x=x, ids=ids, order=order, n=n):
                 return kernel(
                     inputs=[x, ids.flatten(), *w, order],
                     template=[
@@ -185,7 +192,7 @@ def check_activations(filename, k):
                     output_dtypes=[mx.float16, mx.float16],
                 )
 
-            for orig, new in zip(run(0), run(1)):
+            for orig, new in zip(run(0, original), run(1)):
                 assert mx.array_equal(
                     orig.view(mx.uint16), new.view(mx.uint16)
                 ).item(), (variant, n)
@@ -200,7 +207,10 @@ if __name__ == "__main__":
         type=Path,
         help="also compare gate/up outputs using a patched Qwen4ExpKernels.swift",
     )
+    parser.add_argument("--baseline", type=Path, help="compare against an earlier kernel source")
     args = parser.parse_args()
+    if args.baseline and not args.kernels:
+        parser.error("--baseline requires --kernels")
     if not mx.metal.is_available():
         parser.error("This check requires MLX with Metal support")
     if not __debug__:
@@ -208,4 +218,4 @@ if __name__ == "__main__":
     for k in (10, 5):
         check_routes(Path(__file__).with_name("flash.patch"), k)
         if args.kernels:
-            check_activations(args.kernels, k)
+            check_activations(args.kernels, k, args.baseline)
