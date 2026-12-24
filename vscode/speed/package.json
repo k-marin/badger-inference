@@ -1,0 +1,36 @@
+{
+  "name": "badger-token-speed",
+  "displayName": "Badger Token Speed",
+  "description": "Live local generation speed, time to first token and recent Badger timings in the status bar.",
+  "version": "0.1.0",
+  "publisher": "obadger",
+  "engines": {
+    "vscode": "^1.85.0"
+  },
+  "categories": [
+    "Other"
+  ],
+  "extensionKind": [
+    "ui"
+  ],
+  "activationEvents": [
+    "onStartupFinished"
+  ],
+  "main": "./extension.js",
+  "contributes": {
+    "commands": [
+      {
+        "command": "badgerSpeed.history",
+        "title": "Badger: Show Token Speed"
+      }
+    ]
+  },
+  "capabilities": {
+    "untrustedWorkspaces": {
+      "supported": true
+    },
+    "virtualWorkspaces": {
+      "supported": true
+    }
+  }
+}

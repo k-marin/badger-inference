@@ -87,6 +87,9 @@ class Store:
         )
 
     def close(self):
+        if getattr(self, "vendor", None) is not None:
+            self.vendor.close()
+            self.vendor = None
         for f in self.files.values():
             f.close()
 
@@ -119,6 +122,10 @@ class Store:
         if self.family not in ADAPTERS:
             raise ValueError(f"No registered adapter for {self.family}")
         self.adapter = ADAPTERS[self.family]
+        if self.family == "deepseek_v41":
+            from .adapters.deepseek_v41 import validate
+
+            return validate(self)
         if not self.prefixes:
             raise ValueError("Expected stacked switch_mlp tensors")
         if not (self.root / "tokenizer.json").exists():

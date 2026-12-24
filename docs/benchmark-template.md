@@ -1,0 +1,161 @@
+# Benchmark report for a Badger checkpoint
+
+Copy this file into `docs/` for a new checkpoint. Fill in the tables, keep the commands actually used and link sanitized per-run data. The [optimization playbook](optimization-playbook.md) helps select the next experiment. The [existing DeepSeek data](deepseek-overlap.csv) is a worked example with one file response per row. The more detailed record below also covers retries and multi-call tasks.
+
+## Decision before testing
+
+| Field | Value to record |
+|---|---|
+| Goal | User task, primary metric and improvement required |
+| Guardrails | Correctness checks, maximum memory, acceptable first-token latency and quality policy |
+| Reference A | Exact engine build, command, environment switches, rollback command |
+| Candidate B | One change, why it should help and what result would disprove the hypothesis |
+| Model identity | Publisher/checkpoint, local alias, revision or index digest, tokenizer, template, source of any conversion |
+| Layout | Layer geometry, routing width, group sizes, per-projection packing, compute and accumulation types, mapped tables and draft model |
+| Machine | Chip, unified memory, OS, power state, storage, free space, pressure and swap before/after |
+| Software | Badger revision and local changes, MLX, oMLX, Python, Swift package pins, build mode, editor and extension versions |
+| Limits | RAM target, actual plan and fallback, slot count by layer, batch, context, output cap, draft depth, temperature, stop rules |
+| Workload | Exact public prompts or private fixture IDs, order, seed where supported, workspace fixture, tool schemas, permissions, guidance, attachments |
+
+## Run one engine at a time
+
+Run from the repository root. The example uses a downloaded model directory. Replace the directory and budget. If the profile already exists, use its **ALIAS** from the configured list and skip registration.
+
+```sh
+cd ~/dev/badger-inference
+./badger list --by-size
+./badger list --configured
+MODEL="$HOME/.omlx/models/Publisher/Model-4bit"
+RAM=100
+./badger inspect "$MODEL"
+./badger auto-add "$MODEL" --ram-gb "$RAM" --dry-run
+```
+
+For a supported new model, save the previewed profile once. Set `ALIAS` to the actual name printed by Badger. Preserve publisher and quantization in new aliases. The [configuration guide](configuration.md#model-naming-and-provenance) covers existing short aliases and local conversions.
+
+```sh
+./badger auto-add "$MODEL" --ram-gb "$RAM"
+ALIAS=Publisher-Model-4bit
+./badger profiles
+```
+
+Stop previously loaded engines once idle before planning for a clean load, running offline verifiers or starting the next engine. An existing server changes available headroom. Record startup time separately. The commands below are a sequence of separate processes. `serve` stays in the foreground.
+
+```sh
+ALIAS=Publisher-Model-4bit
+RAM=100
+./badger plan "$ALIAS" --ram-gb "$RAM" --mode auto --optimize auto
+./badger verify "$ALIAS"
+./badger run "$ALIAS" 'What is 6 times 7? Reply in digits.' --tokens 24 --ram-gb "$RAM" --optimize auto
+BADGER_PROFILE=1 ./badger serve "$ALIAS" --ram-gb "$RAM" --mode auto --optimize auto --vscode
+```
+
+- For the generic affine pager, `verify --optimize auto` with the alias checks a selected hybrid implementation. The generic verifier compares one bank per distinct projection signature and exercises slot resizing on the Metal path. V4.1 checks first and last banks using its own reader. Follow the [Flash Next guide](../native/flash-next/README.md) for the dedicated worker. A passing check still needs generation and tool tests.
+- For a **generic** reference run change `--optimize auto` to `--optimize off` while holding placement constant. For dedicated workers use their reference commands in the [playbook](optimization-playbook.md#what-transferred-between-models). Check the startup banner. Changing placement, precision and drafting together measures a whole configuration.
+- For an eligible generic hybrid model, `./badger plan "$ALIAS" --ram-gb "$RAM" --optimize auto --probe-io` samples reads. Record sample order. This warms file pages. Keep it out of a cold-start timing.
+- Use `--vscode` only for editor registration or refresh. It updates the local provider configuration. The [client guide](vscode.md) explains preview, backups and removal.
+
+### Stream a fixed workload
+
+After **Badger ready**, open a second terminal. Substitute the same alias. These calls use the running server. They change its caches, so start a fresh server for the cold editor trial. The bundled Python on this Mac provides `tokenizers`.
+
+```sh
+cd ~/dev/badger-inference
+ALIAS=Publisher-Model-4bit
+./badger status "$ALIAS"
+PY=/Applications/oMLX.app/Contents/Resources/Python
+export PYTHONPATH="$PY/framework-mlx-base/lib/python3.11/site-packages"
+"$PY/cpython-3.11/bin/python3.11" -B examples/benchmark_stream.py "$ALIAS" \
+    --tokens 384 --repeats 3 \
+    --prompt 'create me an html js todo app' \
+    --prompt 'Write a Swift LRU cache with get and put. Return only code.' \
+    --prompt 'Write a Python CSV reader that groups amounts by month. Return only code.'
+```
+
+This is a proposed cross-model workload. Use the original fixtures for historical comparisons. The [stream client](../examples/benchmark_stream.py) prints JSON rows, a pooled rate and a median. It measures visible content. `reason=length` means a capped excerpt. Record early stops, failures and missing completions even when the script exits before printing its summary. Check full artifacts separately.
+
+### Exercise the actual editor
+
+1. Launch VS Code in a disposable workspace. Select the exact **(Badger)** entry in Agent mode for a tool-capable checkpoint. Record the picker, mode, registered context, enabled tool count, workspace state and permissions. For a text-only adapter, use Ask and mark tool tests unavailable. A simulated [tool round trip](../examples/tool_roundtrip.py) checks the protocol only.
+2. Submit `create me an html js todo app` once after a fresh server launch. Record the first request even if the client retries. Use a new chat in the **same** workspace for at least three warm trials. Archive the test output and restore the empty fixture between trials. A fresh server resets Badger caches while OS file pages can persist.
+3. Run separate trials for an identical repeat, a changed suffix, a changed workspace or tool header, an unrelated task and a repeat after a recorded idle interval. Add one open-ended task and one small edit of supplied code. Keep the prompts, output budget and order identical between builds.
+4. Time from the submitted message to the successful file tool result, then to the final turn event. Preserve approval wait and retry time in user elapsed time. If reporting time without human waits, show both values. Count calls and validate tool names, IDs, arguments and returned results. Inspect the actual output in the fixture after timing ends.
+5. Check syntax and run the finished app in an isolated test environment. Add a task with literal markup, toggle completion, reload, delete and reload again. Verify any file-count or naming requirements. A printed tag, unexecuted code, partial stream or promise to write files cannot count as success.
+6. Repeat for A and B in alternating order, e.g. A–B then B–A on fresh launches. Split cold and warm data. Use per-pair deltas where workloads match. For changing outputs report token counts and quality alongside wall time. With only a few observations publish every value and avoid tail-latency claims.
+
+## Record the trials
+
+Use a unique task key for each user submission. One task can have multiple model calls and one call can have several attempts. Store relative seconds from a common origin where available. Use blank fields for unavailable measurements and zero for known zero counts. Keep prompts, keys, private paths, generated code and raw editor logs out of shared artifacts.
+
+**Tasks CSV** — one row per submission.
+
+```csv
+task_id,variant,trial,fixture,workspace_state,idle_s,tool_count,call_count,attempt_count,approval_wait_s,file_ready_s,complete_s,outcome,checks_passed
+```
+
+**Calls CSV** — one row per attempt, including disconnects and empty generations.
+
+```csv
+task_id,call,attempt,input_tokens,common_ids,reused_ids,restore_s,prefill_s,worker_first_s,output_ids,decode_after_first_s,visible_tokens,visible_after_first,visible_ttft_s,stream_s,request_s,tool_calls,finish_reason,error
+```
+
+**Profile CSV** — a separate diagnostic run can perturb timings. Record counter deltas over a named interval.
+
+```csv
+task_id,call,attempt,phase,slots,misses,hits,logical_read_bytes,unused_prefetch_bytes,bank_ms,route_wait_ms,resize_ms,blocks,proposed,accepted,emitted,draft_ms,verify_ms,repair_ms,peak_mlx_GB,rss_GB,swap_delta_GB
+```
+
+| Metric | Calculation and boundary |
+|---|---|
+| Worker decode | When the worker reports after-first time, use `(output IDs − 1) / (last − first token time)`. Count committed tool syntax, exclude rejected drafts and stops. Retain the original denominator for older workers that timed from decode start |
+| Visible stream | Retokenize concatenated text, subtract token count of the first visible chunk, divide by time from first to last visible chunk. Skip role-only, heartbeat and usage events. A chunk can contain several IDs |
+| Full request | All output tokens divided by elapsed time including prompt processing, with worker or HTTP boundary identified. Agent's [progress readout](vscode.md#token-speed-in-agent-chat) can show the previous completed call |
+| Whole task | User message to successful file result and to final turn. Keep failed attempts in elapsed time. Report success count over all tasks |
+| Draft efficiency | Accepted / proposed, committed tokens / round, wall ms / committed token. A correction contributes to emitted count even on rejection |
+| Memory and I/O | Keep allocated, filled, active, peak, RSS, swap and physical device reads distinct. Report misses and useful bytes per emitted token for the same phase |
+
+With fewer than two observed tokens or a nonpositive interval, after-first speed is undefined. Pool valid token counts over the sum of corresponding durations. Report a separate median of per-task durations. Keep failed tasks in the reliability report even when their speed is undefined. Component timers can overlap.
+
+## Recompute the DeepSeek comparison
+
+Run from the checkout. This reads [17 saved observations](deepseek-overlap.csv) without loading a model. Each selected warm file call reused 20,000 IDs. Other settings and cold calls remain in the CSV. The file measures the controlled series only. It excludes unrelated chats such as the [disconnect case](deepseek-glm.md#why-a-23-ts-file-call-took-nearly-three-minutes).
+
+```sh
+python3 - <<'PY'
+import csv
+from statistics import median
+
+with open("docs/deepseek-overlap.csv", newline="") as f:
+    rows = list(csv.DictReader(f))
+for config in ("DSpark", "staged_100", "warm_staging"):
+    sample = [r for r in rows if r["config"] == config and r["run"] != "cold"]
+    assert sample and all(int(r["prefix_tokens"]) == 20000 for r in sample)
+    tokens = sum(int(r["file_tokens"]) - 1 for r in sample)
+    seconds = sum(float(r["decode_after_first_s"]) for r in sample)
+    chat = median(float(r["complete_s"]) for r in sample)
+    misses = median(float(r["misses_per_token"]) for r in sample)
+    print(config, len(sample), tokens, round(seconds, 4),
+          round(tokens / seconds, 2), round(misses, 2), round(chat, 2))
+PY
+```
+
+| Warm file profile | Trials | After-first tokens | Seconds | Pooled t/s | Median misses/token | Median chat |
+|---|---:|---:|---:|---:|---:|---:|
+| DSpark | 2 | 761 | 52.1921 | 14.58 | 27.80 | 64.23 s |
+| Staged, fixed capacity | 3 | 1,047 | 55.2799 | 18.94 | 20.63 | 45.37 s |
+| Staged, expanded capacity | 3 | 1,062 | 52.2232 | 20.34 | 16.71 | 61.80 s |
+
+## Fill in the decision
+
+| Workload and cache state | A trials / successes | B trials / successes | Median first token A / B | Pooled decode A / B | File ready A / B | Median chat A / B | Peak GB A / B |
+|---|---|---|---|---|---|---|---|
+| Fresh server | | | | | | | |
+| Warm new chat | | | | | | | |
+| Changed suffix | | | | | | | |
+| New header after idle | | | | | | | |
+| Unrelated task | | | | | | | |
+
+- **Keep, restrict or revert** — state the task and the measured effect, including regressions.
+- **Correctness** — link reference checks, first divergence if any, tool results and artifact tests.
+- **Reproduction** — include exact launch, baseline, rollback, public fixture and raw rows.
+- **Uncertainty** — note uncontrolled variables, missing data and the smallest next test that would settle the remaining question.

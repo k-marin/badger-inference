@@ -4,6 +4,8 @@ Run large mixture-of-experts language models on Apple Silicon with all weights i
 
 **Built with Muse Spark Open.** The Muse adapter derives from the staccs lecore text tower. See [license](licenses/Muse.md) and [usage policy](licenses/Muse-Usage.md).
 
+**Optimizing another model?** Start with the [optimization playbook](docs/optimization-playbook.md), copy the [benchmark template](docs/benchmark-template.md) and check the [evidence review](docs/optimization-validation.md) for published sources, local measurements and limits.
+
 For the model-specific tuning and test procedure, see the [architecture guide](architecture.md), [Flash Next measurements](native/flash-next/RESULTS.md) and [Muse Spark runbook](docs/muse-spark.md). The [stream benchmark](examples/benchmark_stream.py) works across local Badger text aliases.
 
 For large Muse checkpoints, the [native reader and verified edit guide](native/muse/README.md) covers the optional build, `--muse-draft 6`, fallback switches and measured rates for new code and small edits.
@@ -32,6 +34,15 @@ Select **muse-spark (Badger)**. Use Ask for chat or Agent for a tool-assisted ta
 
 ## Choosing a loading mode
 
+Use [automatic optimization](docs/automatic-optimization.md) to select compatible paging and compute paths. Preview the actual alias, then launch it. These options apply only to this process.
+
+```sh
+./badger plan muse-spark --ram-gb 100 --optimize auto
+./badger serve muse-spark --ram-gb 100 --optimize auto --vscode
+```
+
+For a capacity estimate with the same architecture and Q4 routed experts, use `./badger plan muse-spark --ram-gb 100 --estimate-q4`. It reads metadata only and leaves the original weights unchanged.
+
 `auto` is the default. It chooses resident when the full weights and estimated runtime fit the target and available memory. Otherwise it chooses hybrid if the base model and working space fit. A failed safety check stops startup. Run one server at a time on this Mac.
 
 ```sh
@@ -52,21 +63,26 @@ Use `--mode resident` to require a full load. Check the running mode with `./bad
 
 ## Which name do I type?
 
+For new profiles, use **`Publisher-Checkpoint`** for oMLX downloads and **`OBadger-Model-4bit`** for our own 4-bit conversions. For example, `NexVeridian-Qwen3-Coder-Next-8bit` identifies the original and `OBadger-Qwen3-Coder-Next-4bit` identifies the local conversion. Preview a new name with `./badger auto-add /path/to/checkpoint --dry-run`. See [model naming and provenance](docs/configuration.md#model-naming-and-provenance) for the rules and existing aliases.
+
 Run `./badger list --configured` and copy the **ALIAS** column. For instance, the checkpoint `Qwen3-Coder-Next-8bit` has alias `qwen-coder`. Use `./badger status qwen-coder` in Terminal and select **qwen-coder (Badger)** in VS Code. If the server is already running, do not launch a second copy. Refresh the provider with `./badger vscode qwen-coder` if needed.
 
 `./badger list` also shows unconfigured downloads. **can add** means the layout passed inspection and still needs an alias. **inspect only** means there is no registered adapter. **incomplete** shows a specific validation error. The size column uses indexed weight bytes for supported models and safetensors file sizes otherwise. BITS shows configured precisions including mixed-bit projections.
 
 ## DeepSeek and GLM
 
-See [DeepSeek V4 and GLM 5.3 setup](docs/deepseek-glm.md) for the three tested text checkpoints and VS Code Ask. For another compatible download run `./badger auto-add /path/to/checkpoint --dry-run` first. Remove `--dry-run` to save the suggested alias and free port. Check the new profile with `./badger verify ALIAS` and `./badger plan ALIAS`.
+See [DeepSeek and GLM setup](docs/deepseek-glm.md) for DeepSeek V4.1 Flash 1214 with VS Code Agent and the earlier V4 and GLM 5.3 Ask profiles. For another compatible download run `./badger auto-add /path/to/checkpoint --dry-run` first. Remove `--dry-run` to save the suggested alias and free port. Check the new profile with `./badger verify ALIAS` and `./badger plan ALIAS`.
 
 ## What works
 
 | Profile | Checkpoint | Indexed weights | Base weights | Example RAM target | Port | Client |
 |---|---|---:|---:|---:|---:|---|
+| [`mlx-community-DeepSeek-V4.1-Flash-1214-oQ4e-ngram-mtp`](docs/deepseek-glm.md#overlapping-ssd-reads-with-metal) | mlx-community DeepSeek V4.1 Flash 1214 oQ4e | 511.91 GB | 12.32 GB including vision | 110 GB | 18108 | Ask and Agent with optional DSpark |
 | [`flash-next`](native/flash-next/README.md) | Jundot Qwen3.8-Flash-Next-oQ4e-mtp | 107.67 GB | 38.82 GB including 32 GB mapped PLE | 100 GB | 18107 | Ask or Agent with Swift Metal and MTP |
 | `qwen-coder` | NexVeridian Qwen3-Coder-Next-8bit | 84.66 GB | 2.51 GB | 100 GB | 18102 | Ask and Qwen3-Coder function calls |
 | `muse-spark` | staccs Muse Spark Open 816B A42B lecore | 260.26 GB | 10.62 GB | 100 GB | 18101 | Ask and function calls |
+
+For the [DeepSeek V4.1 breakdown](docs/deepseek-glm.md#checkpoint-specifications-and-memory), treat mapped Engram, routed experts and optional draft weights separately. The 110 GB target is shared between the expert cache and the rest of the runtime.
 
 These exact checkpoints passed live inference tests. Qwen3 MoE, Mixtral and GLM4 MoE have experimental MLX-LM adapter entries and still require checkpoint-level validation. A shared family name alone cannot establish compatibility.
 

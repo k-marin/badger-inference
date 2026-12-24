@@ -4,7 +4,13 @@ Badger runs one local mixture-of-experts (MoE) checkpoint per server on Apple Si
 
 This guide covers the design choices and the evidence behind them. For the exact tensor read path, see [loader internals](docs/architecture.md). For runnable settings, see [configuration](docs/configuration.md) and [VS Code setup](docs/vscode.md).
 
+For a new port, follow the [optimization playbook](docs/optimization-playbook.md) and save the [test record](docs/benchmark-template.md). The [evidence review](docs/optimization-validation.md) checks the reported rates against local measurements and published work.
+
 ## 1. Choose a path before optimizing
+
+[Automatic path selection and Q4 measurements](docs/automatic-optimization.md) describe the implemented decision tree. Placement uses current headroom and the RAM target. Optimization uses validated expert dimensions, per-projection packing, routing width, available kernels and a bounded read sample. Separate these decisions when testing another model. A wide Q4 bank showed that cache hits can still be slow. Time the GPU operation on the full bank and on a compact gather of just the routed rows. Compare both with the reference bank and a fixed sequence of complete responses.
+
+For mixed recurrent and full-attention towers, trimming KV alone cannot rewind the recurrent state. The optimized Qwen3-Next pager saves one recurrent snapshot on a completed prompt-batch boundary. Resume only when the token prefix through that boundary matches exactly and every attention layer can return to the same offset. Test a changed suffix against a fresh pass and confirm an earlier mismatch invalidates the snapshot. See [the 48-layer integration check](examples/verify_recurrent.py).
 
 | Checkpoint or symptom | Start here | What must be true |
 |---|---|---|
@@ -21,10 +27,68 @@ This guide covers the design choices and the evidence behind them. For the exact
 |---|---|---|
 | Muse Spark Open 816B A42B | Custom text tower, grouped hybrid prefill, Ask and tools | Mixed precision, 62 layers, 8 of 256 experts selected per layer, Muse recipient format |
 | Qwen3-Coder-Next 8-bit | Python resident and hybrid, optional resident Swift + Metal, Ask and tools | Interleaved attention and recurrent layers, shared expert, native XML tool protocol |
+| DeepSeek V4.1 Flash 1214 | oMLX loader, hybrid Ask and Agent | SSD Engram, MXFP4 experts, native DSML and complete cache snapshots |
 | DeepSeek V4 Flash | MLX-VLM text bridge, hybrid Ask and streaming | Family prompt encoder, limited SwiGLU and MXFP8 base projections |
 | GLM 5.3 Flash | MLX-VLM text bridge, hybrid Ask and streaming | Mixed 2/3-bit expert layouts and family-specific thinking delimiters |
 
-The tested DeepSeek and GLM paths reset request state and omit vision, MTP and tools. A filename containing `mtp` does not enable speculative decoding. Qwen3 MoE, Mixtral and GLM4 MoE have experimental registry entries. Validate each checkpoint separately. See [DeepSeek and GLM checks](docs/deepseek-glm.md) for the exact downloads and observed errors.
+The earlier DeepSeek V4 Flash and GLM 5.3 profiles reset request state and omit vision, MTP and tools. V4.1 Flash supports tool calls with text inputs. Vision remains disabled. DSpark MTP is opt-in. A filename containing `mtp` does not enable speculative decoding. Qwen3 MoE, Mixtral and GLM4 MoE have experimental registry entries. Validate each checkpoint separately. See [DeepSeek and GLM checks](docs/deepseek-glm.md) for the exact downloads and observed errors.
+
+### DeepSeek V4.1 tool turns
+
+The [V4.1 adapter](badger_inference/adapters/dsml.py) passes the available function schemas, previous calls and matching results to the installed oMLX processor. It buffers DeepSeek's DSML block, parses it with the vendor parser and validates every call against the current request before returning any calls to the editor. VS Code controls permissions, execution and tool results. A literal shell tag is never translated into a command.
+
+In `--optimize auto`, Badger [balances V4.1 prompt batches](badger_inference/adapters/deepseek_prefill.py) to reduce repeated expert reads. The oMLX processor prefetches the next batch's Engram rows while the current batch runs. When the loader confirms a compatible CED layout, it builds the global keys and values from the encoder and defers decoder work until the bounded tail needed for the next token. The scheduler passes the actual next batch length, materializes intermediate cache state and projects only the final hidden row to the vocabulary. A heartbeat keeps streamed requests alive during large batches.
+
+For follow-ups, automatic mode can continue a live cache if every processed token matches. Otherwise it can restore one complete prompt-end snapshot, including after short tool responses. The reference path saves a full batch boundary. It checks the token prefix before restoring the snapshot. The snapshot includes the compressed attention state, compressor tails and Engram history. Badger skips padded or pending states and snapshots above 256 MiB. If these checks miss, the optional system snapshot can supply an earlier complete prefix. Set `BADGER_DEEPSEEK_REUSE=0` before starting the server to compare with fresh processing.
+
+#### Offloaded Metal decode
+
+A fused kernel built for resident weights cannot use a global expert number as a cache index. The [V4.1 Metal adapter](badger_inference/adapters/deepseek_metal.py) checks the installed oMLX runtime, layer geometry and quantization before specializing the loaded text tower. For one decode token it fuses attention and residual mixing, computes the gate and routing weights, then calls the existing expert bank. The bank fills missing rows and maps the six selected global IDs to local slots. Both projection kernels use those same slots. The gate scores still cover the full 384 experts. Prefill, the initial token and unsupported layouts retain the upstream block. The installed application and checkpoint files stay unchanged.
+
+This adapter uses private oMLX kernel interfaces. After updating oMLX, check the startup count, exercise real tool calls and repeat the fixed-token comparison. Omit `--lookup` and use `BADGER_DEEPSEEK_METAL=0` for the reference decoder with the same prefill scheduler. An exact slot test used global experts 379, 3, 77, 0, 291 and 205 in slots 106 through 101. With identical inputs and weights on layers 1, 20 and 40, the resulting BF16 outputs matched the resident kernel exactly. End-to-end floating-point operation order can still affect greedy decoding.
+
+**Profile the waiting time separately.** For the [measured run](docs/deepseek-glm.md), a wrapper timed each bank's synchronous `ensure_ids` call. This includes cache management, synchronization and reads. The remaining wall time includes the router wait, attention, projections, Python and other runtime operations. Subtracting the bank time cannot tell us the GPU utilization. A native C reader changed little, while fused Metal reduced time outside the bank. Replacing Python bookkeeping with assembly would still leave the dependent GPU operations and the storage traffic. Record the token stream, exclude warm-up consistently, and measure final editor latency separately from decode throughput.
+
+**Reuse exact system tokens across chats.** The compact Agent path finishes a separate prefill at the earlier of the first user marker or 12,288 tokens when the prefix spans at least 4,096 tokens. A fresh chat may restore a copy only when every prefix ID matches and at least one token remains. A tool result preferentially reuses the live state or the longer prompt-end snapshot. Each complete snapshot has a 256 MiB limit. Never trim partial compressor state. The additional snapshot lives only in this server process. No model response or editor action is replayed. Splitting the prompt can add a full expert sweep on the first turn. Measure that cost when evaluating one-off requests.
+
+#### Prompt lookup for code edits
+
+The [cache policy](badger_inference/adapters/deepseek_cache.py) visits hits first and schedules the busiest missing experts last in ascending file order. A whole bank of newly protected experts forces every hit out. With an admitted average of 96–128 rows per layer (90–128 with a resident DSpark head), the policy reduces group width by the number of hits among the most requested experts, capped at half the bank. This gives the runtime's decayed-frequency scorer a chance to retain popular hits without flooding the SSD queue with tiny groups. No route is dropped. The separate opt-in layer allocation redistributes equal-cost slots before any are populated. Allocate shrinking banks first, keep the sum fixed and test on a held-out workload. The [measurements and rollback flags](docs/deepseek-glm.md#expert-loading-and-vs-code) apply to the 40-layer V4.1 Flash conversion.
+
+Measure three parts separately. Materializing router IDs can wait for previous GPU work. The bank then scores and installs rows, including its explicit synchronization call. Projection uses the resulting local IDs. Moving a read into projection can reduce measured bank time while increasing wall time. In the V4.1 experiment, splitting off the down-projection read did exactly that. Always compare full-step time and predictions as well as bank time. To test prompt eviction, retain the banks, rebuild the KV cache and replay the same prefix and suffix. Record prefill time and early decode misses together.
+
+With `serve --optimize auto --lookup 15`, [prompt lookup](badger_inference/adapters/deepseek_lookup.py) indexes five-token sequences after the last user marker. At most eight recent matches compete on up to 32 tokens of context. After a match Badger proposes up to 15 following tokens, excluding the stop token. A poor match pauses speculation. Without a match, Badger takes the normal one-token path unless DSpark is enabled. The prompt index is discarded when the request ends. No second model runs.
+
+The [Metal verifier](badger_inference/adapters/deepseek_metal.py) processes one known token and its proposals together. It computes the real router choices for every row and uses the bank's mapped indices. If the union of routes exceeds a bank's capacity, finish a smaller projection before recycling any slots. Each output token must match DeepSeek's greedy choice. The installed runtime's rollback restores causal attention, compressed state and Engram history at the accepted boundary. If rollback fails, invalidate the session cache and fail the request. DSML validation remains downstream of verification.
+
+When porting to another model, establish scalar predictions first. Test supplied blocks, then an edit with rejections, then a fresh task with no source. Compare actual outputs, count only accepted tokens and time prompt processing separately. A verifier can exceed 20 tokens/s while an unrelated Agent task runs near 10. See the [edit comparison and launch command](docs/deepseek-glm.md#verified-prompt-lookup-for-edits).
+
+#### DSpark for newly generated code
+
+The [V4.1 loader](badger_inference/adapters/deepseek_v41.py) reserves the checkpoint's 8.05 GB draft head before the offload planner assigns expert slots. It enables MTP only during loading, restores the runtime flag even on failure and leaves scheduling to Badger. The trigger is an explicit `--mtp-depth 1` through `5` with `--optimize auto`. Prompt lookup can run independently.
+
+The last bounded prefill chunk captures up to 128 positions from the checkpoint's target layers. A new [draft state](badger_inference/adapters/deepseek_dspark.py) starts at the absolute position of the captured suffix, even when the server restores a longer cached prefix. Each step prefers an available lookup proposal. Otherwise it queues the DSpark forward and Markov predictions together, reads the IDs and probabilities once and trims the proposal to its confidence and output budgets. The target checks the block, rolls back rejected rows and appends only committed features to the draft state. The server discards that state after each request.
+
+Measure the time until route IDs become available separately from the top-six selection kernel. Blocking to read IDs also waits for earlier attention and projection work. On the M5 Max the isolated routing kernel took about 3 microseconds for small batches. The experimental [SIMD implementation](badger_inference/adapters/deepseek_router.py) matched the original IDs and weights on random, tied and zero scores, with no measurable end-to-end gain in a 160-token test. It defaults off. Extra synchronization changes the timings, so use separate runs for attribution and throughput.
+
+Count misses, bank time and verified tokens per block. In one diagnostic forward with a known token and five proposals, the bank took 228 ms of 405 ms, expert projections took 78 ms and preceding GPU work took 65 ms. Rejections increase the cost per emitted token. Compare matched output IDs before drawing conclusions from throughput, then measure time to a successful editor write and full turn separately. See the [DSpark command and results](docs/deepseek-glm.md#dspark-verified-drafting).
+
+#### Doing useful GPU work during SSD reads
+
+On V4.1, routing must resolve before we know which expert rows can be reused. Once the six IDs for each row are known, [split the verification projection](badger_inference/adapters/deepseek_overlap.py) into resident and missing branches.
+
+1. Deduplicate expert IDs for loading and protect the entire working set before choosing victims. Preserve duplicates and the original order for computation. Drain prior GPU consumers before reassigning a slot.
+2. Use a signed map. Nonnegative values name resident slots. A negative value is the bitwise complement of a pending destination, including slot zero. The first Metal dispatch skips pending slots and queues resident gate/up/down and shared work. Positional reads fill only the disjoint destinations on the native dispatch queue. The loader rechecks buffer ownership, storage layout, source bounds and destination strides.
+3. Publish new slot mappings only when every read succeeds. On failure drain the GPU, unmap unfinished destinations and return them to the free list. On success compute the missing projections. Reduce routed terms in the original order and add the shared term last to preserve rounding. The complete target still chooses every committed token.
+4. Use the regular path for all hits, prefetched data, changed buffer layouts or more than 24 misses. Keep the scalar path intact. Treat the time inside the bank as elapsed time that may already include GPU work.
+
+The [cache policy](badger_inference/adapters/deepseek_cache.py) can keep decode frequencies through a subsequent prefill. The sorted prefill reads hits first and limits missing groups to 12. The scorer resumes even after a failed prompt. For warm prompts of 32–4,096 tokens, [prompt staging](badger_inference/adapters/deepseek_prompt.py) can hold all misses outside the resident cache. One temporary bank is shared across layers. While the GPU consumes one half, the native reader fills the other. Finish each consumer before overwriting its half and reconstruct the original row order, including duplicates. Wider prompts bypass the allocation. No generated text or token sequence is stored in this policy. It benefits similar workloads and can delay adaptation to a different task.
+
+The optional capacity adjustment uses the measured MLX allocation after loading, with the runtime reserve subtracted from the available target. Balance only empty banks at startup. Testing the editor with 20,000 prefix tokens exposed a 13.49 GB temporary increase. The growth policy therefore reserves 15 GB for prefill widths above 16,384. Check peak memory on other hardware.
+
+The optional decode expansion waits for the prompt logits and DSpark context to finish. It checks active memory again and leaves at least 6 GB for runtime and temporary allocations when requesting extra rows. Drain the GPU and refuse to resize with outstanding reads. Grow the largest banks first, shrink the smallest first, and rebuild the host views. An already warm 32–2,304 token suffix may reuse the larger banks if all layers have at least 32 verified blocks, the base slots are populated, there are no pending reads and at least 6.5 GB remains. Otherwise shrink before deciding which layers to protect. The saved system prefix still requires exact input equality. For a batch of one, queue independent device gathers for all seven state arrays per layer and evaluate them together. Keep missing, scalar and empty states intact. Never restore a partial state or share a mutable growth registry. When a cancelled decode leaves a contiguous occupied prefix exactly the size of the smaller bank, a slice may retain the entire old allocation. Explicitly gather those rows into new buffers. Validate with actual active memory as well as slot counts. Compare prompt scores using identical slot mappings, then compare complete generated token IDs. Track time to first token and end-to-end time separately because resizing is outside decode timing.
+
+See the [launch command, fallback and measurements](docs/deepseek-glm.md#overlapping-ssd-reads-with-metal).
 
 ## 2. Follow one request
 
@@ -100,6 +164,8 @@ The [stream benchmark](examples/benchmark_stream.py) sends requests to the confi
 ## 4. Port a checkpoint in stages
 
 ### Discover and validate
+
+Follow the [model naming convention](docs/configuration.md#model-naming-and-provenance) for every new profile and benchmark. Use `Publisher-Checkpoint` for an oMLX download. Use `OBadger-Model-4bit` for a new 4-bit conversion and record the upstream publisher and exact source checkpoint. Include the source in comparisons even when two downloads have the same size.
 
 Run from the repository root. Replace the path with a local checkpoint. The dry run proposes a profile for a recognized layout.
 
@@ -264,3 +330,20 @@ For a separate file-writing task, [Agent measurements](native/Agent-Q8.md) recor
 | Memory refusal | Re-plan with competing engines unloaded. Reduce context or select hybrid when supported. A lower target cannot make an oversized base fit |
 
 The [client guide](docs/vscode.md) covers provider backups and removal. Badger binds to loopback. VS Code controls tool permissions and execution. Never execute a Markdown code block as a tool call.
+
+## 8. Convert the throughput target to a time budget
+
+A single-client target of 20 t/s allows **50 ms per committed output token** after the first. At 150 t/s the budget is **6.67 ms**. If a speculative round emits 4.4 tokens on average, the entire round must fit in about 29.3 ms at 150 t/s. Count the draft, verification, rejection repair, residual scheduling and final synchronization. The longest overlapping path determines wall time. Summing nested timers can overstate the cost.
+
+For a fixed response of `N` tokens with after-first rate `r`, estimate call time as `time to first token + (N − 1) / r + finish overhead`. For a 350-token file, raising the rate from 18.94 to 20.34 saves roughly **1.27 s**. An added 15 s of snapshot restore overwhelms that saving. With the same assumptions, the longer restore breaks even only at about 4,130 tokens. This calculation holds prompt, quality and output size constant. Repeated tools, early stops and changed outputs require a real task measurement.
+
+| Trace | First optimization to test |
+|---|---|
+| First token dominates a cold turn | Batch prefill, reduce redundant prompt work and measure the cost of any system snapshot |
+| Most of the prefix matches but zero tokens restore | Inspect the earliest mismatch and the nearest complete checkpoint before it |
+| Many tokens restore but first output is late | Separate resize, first submission after idle, state materialization, pressure and suffix processing |
+| Bank waits dominate decode | Measure logical bytes and actual storage traffic, then compare slot retention, staged reads and overlapping resident work |
+| Verification dominates after cache hits | Profile the real proposal widths, target projections and committed tokens per block |
+| Good generation, slow client | Include every failed attempt, tool round, permission wait, file result and final reply |
+
+The [DeepSeek retry trace](docs/deepseek-glm.md#why-a-23-ts-file-call-took-nearly-three-minutes) shows why a 23.34 t/s file call appeared in a 174.7-second turn. Use the [benchmark report](docs/benchmark-template.md) to record both outcomes before changing the model.

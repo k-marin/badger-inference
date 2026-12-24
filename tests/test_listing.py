@@ -25,6 +25,7 @@ class ListingTest(unittest.TestCase):
             listing.show(root)
             self.assertIn("./badger serve coder --vscode", output.getvalue())
             self.assertIn("publisher/Small", output.getvalue())
+            self.assertIn("publisher/Large-Coder", output.getvalue())
             self.assertEqual(output.getvalue().count("Large-Coder"), 1)
             self.assertIn("alias: coder", listing.unknown("Large-Coder", data))
 

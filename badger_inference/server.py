@@ -12,11 +12,13 @@ import psutil
 from mlx_lm.models.cache import make_prompt_cache
 from tokenizers import Tokenizer
 
-from .adapters import protocol, qwen
+from .adapters import dsml, protocol, qwen
 from .budget import status_file
 from .engine import G, load, log
+from .speed import SpeedMeter
 
 worker = None
+meter = None
 
 
 def tokens(s):
@@ -27,8 +29,105 @@ class Prefix:
     def reset(self):
         self.ids = []
         self.kv = make_prompt_cache(model)
+        self.boundary = 0
+        self.recurrent = {}
+        self.deepseek_anchor = None
+        self.deepseek_snapshot = None
+        self.save_batches = (
+            store.family == "qwen3_next" and getattr(store, "metal_rows", False)
+            and getattr(store, "policy", None) is not None and BATCH > 1
+            and os.getenv("BADGER_RECURRENT_REUSE", "1") == "1"
+        )
 
-    def start(self, ids):
+    @staticmethod
+    def copy_deepseek(kv):
+        # V4.1 cannot trim compressor tails or Engram history. Capture one
+        # complete, unpadded prompt boundary before generating a tool call.
+        # Never share the live layer's in-place growth registry.
+        if any(c.has_pending() for c in kv):
+            return
+        states = [c.state for c in kv]
+        if any(pad is not None or lengths is not None or len(arrays) != 7
+               for arrays, pad, lengths in states):
+            return
+        if sum(v.nbytes for a, _, _ in states for v in a if v is not None) > 256 * 2**20:
+            return
+        snapshot = make_prompt_cache(model)
+        if getattr(store, "decode_slots", None):
+            from .adapters.deepseek_cache import copy_layers
+            copies = copy_layers(mx, states)
+        else:
+            copies = [[mx.array(v) if v is not None else None for v in a] for a, _, _ in states]
+        for layer, arrays in zip(snapshot, copies, strict=True):
+            layer.state = (arrays, None, None)
+        mx.eval(*[v for c in snapshot for v in c.state[0] if v is not None])
+        return snapshot
+
+    def save_deepseek(self):
+        self.deepseek_snapshot = self.copy_deepseek(self.kv)
+        self.boundary = len(self.ids) if self.deepseek_snapshot is not None else 0
+
+    def restore_deepseek(self, ids, same, reuse):
+        if reuse and same and same == len(self.ids) and getattr(store, "prefill_width", None):
+            self.deepseek_snapshot = None
+            return same
+        if reuse and self.deepseek_snapshot is not None and same >= self.boundary:
+            self.kv, self.deepseek_snapshot = self.deepseek_snapshot, None
+            return self.boundary
+        if reuse and self.deepseek_anchor is not None:
+            fixed, saved = self.deepseek_anchor
+            if len(ids) > len(fixed) and ids[:len(fixed)] == fixed:
+                started = time.perf_counter()
+                restored = self.copy_deepseek(saved)
+                if os.getenv("BADGER_PROFILE") == "1":
+                    log(f"V4.1 system prefix copy {time.perf_counter()-started:.3f}s")
+                if restored is not None:
+                    self.kv = restored
+                    self.ids = fixed.copy()
+                    self.boundary = 0
+                    self.deepseek_snapshot = None
+                    log("V4.1 restored system prefix", len(fixed))
+                    return len(fixed)
+        self.reset()
+        return 0
+
+    def save_batch(self):
+        # A recurrent state has no trim operation. Keep one exact full
+        # prompt-batch boundary with the original causal batching.
+        from mlx_lm.models.cache import ArraysCache, KVCache
+
+        states = {}
+        for i, c in enumerate(self.kv):
+            if type(c) is ArraysCache:
+                arrays, padding, lengths = c.state
+                if padding is not None or lengths is not None or any(x is None for x in arrays):
+                    return
+                states[i] = tuple(arrays)
+            elif type(c) is not KVCache or c.offset != len(self.ids):
+                return
+        if states:
+            tensors = [a for pair in states.values() for a in pair]
+            if sum(x.nbytes for x in tensors) > 256 * 2**20:
+                return
+            mx.eval(*tensors)
+            self.recurrent, self.boundary = states, len(self.ids)
+
+    def restore_batch(self, common):
+        if not self.boundary or common < self.boundary:
+            return False
+        for i, c in enumerate(self.kv):
+            if i in self.recurrent:
+                # ArraysCache writes into its list on each forward.
+                c.state = (list(self.recurrent[i]), None, None)
+            elif c.offset < self.boundary:
+                return False
+            else:
+                remove = c.offset - self.boundary
+                if c.trim(remove) != remove or c.offset != self.boundary:
+                    return False
+        return True
+
+    def start(self, ids, *, capture=False):
         if not hasattr(self, "kv"):
             self.reset()
         same = 0
@@ -36,7 +135,18 @@ class Prefix:
             if a != b:
                 break
             same += 1
-        if (
+        if store.family == "deepseek_v41":
+            reuse = os.getenv("BADGER_DEEPSEEK_REUSE", "1") == "1"
+            log("V4.1 exact common tokens", same)
+            same = self.restore_deepseek(ids, same, reuse)
+        elif self.save_batches:
+            log("Qwen common prefix", same, "saved boundary", self.boundary)
+            if self.restore_batch(same):
+                same = self.boundary
+            else:
+                self.reset()
+                same = 0
+        elif (
             store.adapter.vlm
             or same == 0
             or not all(
@@ -50,6 +160,45 @@ class Prefix:
                 c.trim(c.offset - same)
         self.ids = self.ids[:same]
         log("Prefix reuse", same, "of", len(ids))
+        if meter and meter.current is not None and "cached" not in meter.current:
+            meter.current["cached"] = same
+        if store.family == "deepseek_v41" and getattr(store, "prefill_width", None):
+            from .adapters.deepseek_prefill import run
+
+            try:
+                if reuse and not same and getattr(store, "cache_system", False):
+                    # Finish a snapshot before the user text. A chat can only reuse
+                    # this state on exact token equality, including editor tools.
+                    cut = dsml.system_end(
+                        ids, tok.token_to_id("<｜User｜>"), store.system_cap
+                    )
+                    if cut:
+                        run(model, self.kv, ids[:cut], store, log)
+                        self.ids.extend(ids[:cut])
+                        same = cut
+                        saved = self.copy_deepseek(self.kv)
+                        if saved is not None:
+                            self.deepseek_anchor = (ids[:cut], saved)
+                            log("V4.1 saved system prefix", cut)
+                        else:
+                            log("V4.1 skipped system snapshot", cut)
+                suffix = ids[same:]
+                if capture:
+                    scores = run(model, self.kv, suffix, store, log, capture=True)
+                    self.ids.extend(suffix)
+                elif len(suffix) == 1:
+                    scores = self.feed(suffix)
+                else:
+                    scores = run(model, self.kv, suffix, store, log)
+                    self.ids.extend(suffix)
+                # Save at the exact prompt end even for short tool results.
+                # Never publish incomplete CED state as a reusable snapshot.
+                if os.getenv("BADGER_DEEPSEEK_REUSE", "1") == "1":
+                    self.save_deepseek()
+                return scores
+            except BaseException:
+                self.reset()
+                raise
         # A small suffix can evict experts needed by a nearly identical answer.
         # Use an isolated bank for this pass, subject to the per-layer size check.
         if (getattr(store, "history_enabled", False) and getattr(store, "draft", 0)
@@ -61,6 +210,12 @@ class Prefix:
                 store.preserve = False
         return self.feed(ids[same:])
 
+    def heartbeat(self):
+        store.budget.tick(mx.get_active_memory())
+        if getattr(store, "pulse", None) and time.monotonic() - getattr(store, "last", 0) > 5:
+            store.pulse()
+            store.last = time.monotonic()
+
     def feed(self, ids):
         for n in range(0, len(ids), BATCH):
             chunk = ids[n : n + BATCH]
@@ -70,18 +225,18 @@ class Prefix:
                 else "generating"
             )
             try:
-                if store.budget.mode == "resident":
-                    store.budget.tick(mx.get_active_memory())
-                    if (
-                        getattr(store, "pulse", None)
-                        and time.monotonic() - getattr(store, "last", 0) > 5
-                    ):
-                        store.pulse()
-                        store.last = time.monotonic()
+                if store.budget.mode in ("resident", "deepseek_v41"):
+                    self.heartbeat()
                 result = model(mx.array([chunk]), cache=self.kv)
                 scores = (result.logits if store.adapter.vlm else result)[0, -1]
                 mx.eval(scores)
                 self.ids.extend(chunk)
+                if (store.family == "deepseek_v41" and len(chunk) == BATCH
+                        and len(ids) - n < 2 * BATCH
+                        and os.getenv("BADGER_DEEPSEEK_REUSE", "1") == "1"):
+                    self.save_deepseek()
+                if self.save_batches and len(chunk) == BATCH and len(self.ids) % BATCH == 0:
+                    self.save_batch()
             except BaseException:
                 try:
                     if getattr(store, "pipeline", False):
@@ -95,7 +250,7 @@ class Prefix:
 prefix = Prefix()
 
 
-def generate(ids, limit, recipients=("user",), tools=None, lookup=0, pattern=0):
+def generate(ids, limit, recipients=("user",), tools=None, lookup=0, pattern=0, file_path="", mtp_depth=None):
     started = time.monotonic()
     old = store.reads, store.hits
     track = getattr(store, "history_enabled", False)
@@ -103,7 +258,8 @@ def generate(ids, limit, recipients=("user",), tools=None, lookup=0, pattern=0):
         store.tracking = False
         for p in store.budget.pages:
             p.slots.predict()
-    profile = store.budget.mode == "hybrid" and os.getenv("BADGER_PROFILE") == "1"
+    profile = store.budget.mode in ("hybrid", "deepseek_v41") and os.getenv("BADGER_PROFILE") == "1"
+    experts = getattr(store, "expert_profile", None) if profile else None
     first = None
     stages = getattr(store, "stages", 0)
     ahead = getattr(store, "ahead", None)
@@ -117,16 +273,65 @@ def generate(ids, limit, recipients=("user",), tools=None, lookup=0, pattern=0):
     required = native and recipients == ("required",)
     pending = required
     stream = None
+    failed = False
+    if meter:
+        meter.begin(started, len(ids))
     try:
         if worker is not None:
             stream = worker.tokens(ids, limit, stops, lookup, pattern)
             target = "user"
         elif store.family != "muse_spark":
-            scores = prefix.start(ids)
+            neural = None
+            if mtp_depth is None and store.family == "deepseek_v41":
+                mtp_depth = getattr(store, "mtp_depth", 0)
+            if mtp_depth and store.family == "deepseek_v41":
+                from .adapters.deepseek_dspark import Draft
+
+                scores, taps = prefix.start(ids, capture=True)
+                neural = Draft(mx, model, taps, len(prefix.ids), mtp_depth)
+                store.budget.phase = "generating"
+            else:
+                scores = prefix.start(ids)
+            if (lookup or neural) and store.family == "deepseek_v41":
+                from .adapters import deepseek_lookup
+
+                marker = tok.token_to_id("<｜User｜>")
+                # Exclude the system prompt, tool definitions and older turns.
+                start = next((i+1 for i in reversed(range(len(ids))) if ids[i] == marker), len(ids))
+                if neural or len(ids) - start > deepseek_lookup.WIDTH:
+                    stream = deepseek_lookup.tokens(mx, model, prefix, scores, ids[start:],
+                                                    limit, lookup, stops, log, neural=neural)
             store.tracking = track
             target = "user"
         else:
-            scores, target = route(ids, recipients)
+            # In Muse's template a pre-tool update ends a message, not the
+            # turn. Give it one bounded slot, then require a tool or final reply.
+            progress = tools and "user" in recipients and limit > 1
+            choices = [*recipients, "commentary"] if progress else recipients
+            scores, target = route(ids, choices)
+            if target == "commentary":
+                log("Muse progress update, continuing generation")
+                for _ in range(min(96, limit - 1)):
+                    i = mx.argmax(scores).item()
+                    limit -= 1
+                    if i in stops:
+                        break
+                    scores = prefix.feed([i])
+                # The update is provisional. Don't stream it as a final answer
+                # or interpret its text as instructions to execute.
+                scores, target = route(
+                    prefix.ids + tokens("<|eom|><|start|>assistant to"), recipients
+                )
+            if file_path:
+                # Pre-fill only the trusted destination. Muse supplies the
+                # actual contents. The editor retains filesystem authority.
+                lead = (
+                    f'<atem:parameter name="path">{file_path}</atem:parameter>\n'
+                    '<atem:parameter name="file_text">'
+                )
+                scores = prefix.feed(tokens(lead))
+            if tools:
+                log("Muse recipient", target)
             if getattr(store, "draft", 0) and target == "user":
                 from .muse_draft import tokens as draft_tokens
 
@@ -141,10 +346,12 @@ def generate(ids, limit, recipients=("user",), tools=None, lookup=0, pattern=0):
                     raise ValueError("Incomplete tool request")
                 return
             if profile:
-                last = (time.monotonic(), store.reads, store.hits)
+                last = experts.sample() if experts else (time.monotonic(), store.reads, store.hits)
                 if first is None:
                     first = last
             result.append(i)
+            if meter:
+                meter.token(len(result), last[0] if profile else time.monotonic())
             # Once inside XML there is no text to stream. Decode the entire
             # payload only when the closing marker can be complete. The
             # marker is ASCII, at most one byte per fallback token.
@@ -169,7 +376,17 @@ def generate(ids, limit, recipients=("user",), tools=None, lookup=0, pattern=0):
                     yield parsed
                     return
                 text = visible
-            if target != "user":
+            if file_path:
+                if "</atem:parameter>" in text:
+                    contents = text.split("</atem:parameter>", 1)[0]
+                    if not contents.strip():
+                        raise ValueError("Empty file content")
+                    yield protocol.validated(
+                        "create", dict(path=file_path, file_text=contents),
+                        tools["create"]["parameters"],
+                    )
+                    return
+            elif target != "user":
                 if "</atem:invoke>" in text:
                     yield protocol.parse(
                         target,
@@ -185,7 +402,12 @@ def generate(ids, limit, recipients=("user",), tools=None, lookup=0, pattern=0):
         if target != "user" or pending:
             raise ValueError("Tool request exceeded output budget")
         yield None
+    except Exception:
+        failed = True
+        raise
     finally:
+        if meter:
+            meter.finish(time.monotonic(), failed)
         if track:
             store.tracking = False
         if ahead:
@@ -193,10 +415,16 @@ def generate(ids, limit, recipients=("user",), tools=None, lookup=0, pattern=0):
         if stream is not None:
             stream.close()
         if first is not None:
-            dt, reads, hits = (end - begin for begin, end in zip(first, last))
+            dt, reads, hits, *costs = (end - begin for begin, end in zip(first, last))
             n = len(result) - 1
-            log(f"Hybrid profile | first {first[0]-started:.3f}s | {n} after first "
+            label = "Hybrid" if store.budget.mode == "hybrid" else "V4.1"
+            log(f"{label} profile | first {first[0]-started:.3f}s | {n} after first "
                 f"in {dt:.4f}s | {n/dt if dt else 0:.2f} t/s | {reads} reads | {hits} hits")
+            if costs and n > 0:
+                bank, route = costs
+                log(f"V4.1 experts | {reads/n:.2f} misses/token | "
+                    f"{1000*bank/n:.2f} ms/token in bank | "
+                    f"{1000*(route-bank)/n:.2f} ms/token in route outside bank")
         if profile and getattr(store, "stages", 0) > stages:
             log("Muse staged layers", store.stages - stages)
         if profile and ahead:
@@ -218,19 +446,41 @@ def generate(ids, limit, recipients=("user",), tools=None, lookup=0, pattern=0):
 
 
 def chat_response(body, ids, limit, recipients, tools, compact=False):
+    if store.family == "deepseek_v41":
+        pieces = generate(ids, limit, lookup=body.get("badger_lookup", 0),
+                          mtp_depth=body.get("badger_mtp_depth"))
+        try:
+            yield from dsml.response(
+                pieces, tools, required=recipients == ("required",),
+                parallel=body.get("parallel_tool_calls") is not False,
+            )
+        finally:
+            pieces.close()
+        return
+    step = protocol.file_step(body, tools) if store.family == "muse_spark" and tools else None
+    if step:
+        if step.reply:
+            yield step.reply
+            return
+        recipients = ["create"]
+        log("Muse explicit file list, requesting next file")
     # A client retry would replay the same greedy output. Retry locally with
     # explicit tool guidance only before any assistant content is committed.
     sent = False
     for attempt in range(2):
         try:
-            for piece in generate(
+            pieces = generate(
                 ids,
                 limit,
                 recipients,
                 tools,
                 body.get("badger_lookup", 0),
                 body.get("badger_pattern", 0),
-            ):
+                file_path=step.path if step else "",
+            )
+            if store.family == "muse_spark" and tools:
+                pieces = protocol.checked_reply(body, tools, pieces)
+            for piece in pieces:
                 if piece == "":
                     continue
                 sent = True
@@ -265,7 +515,7 @@ def route(ids, recipients):
         ids = (
             ids
             + routes[target]
-            + (tokens(protocol.opening(target)) if target != "user" else [])
+            + (tokens(protocol.opening(target)) if target not in ("user", "commentary") else [])
         )
         scores = prefix.start(ids)
     else:
@@ -282,13 +532,18 @@ def route(ids, recipients):
             if len(routes) == 1:
                 target = next(iter(routes))
                 extra += routes[target]
-                if target != "user":
+                if target not in ("user", "commentary"):
                     extra += tokens(protocol.opening(target))
             scores = prefix.feed(extra)
     return scores, target
 
 
 def prepare(body, compact=False, *, retry=False):
+    if store.family == "deepseek_v41":
+        ids, recipients, tools = dsml.prepare(chat, body, compact=compact)
+        if recipients == ("required",):
+            ids += tokens("\n\n" + dsml.OPEN + "\n")
+        return ids, recipients, tools
     if store.family in qwen.FAMILIES:
         return qwen.prepare(
             chat, body, compact=compact, retry=retry, flash=store.family == "qwen4_exp"
@@ -383,7 +638,14 @@ class Handler(BaseHTTPRequestHandler):
             if body["model"] != NAME:
                 raise ValueError("Unknown model")
             lookup = body.setdefault("badger_lookup", self.server.lookup)
-            if type(lookup) is not int or not 0 <= lookup <= 256 or (lookup and worker is None):
+            if store.family == "deepseek_v41":
+                ceiling = getattr(store, "mtp_depth", 0)
+                depth = body.get("badger_mtp_depth", ceiling)
+                if type(depth) is not int or not 0 <= depth <= ceiling:
+                    raise ValueError(f"DeepSeek badger_mtp_depth must be 0..{ceiling}")
+                if type(lookup) is not int or not 0 <= lookup <= self.server.lookup:
+                    raise ValueError(f"DeepSeek badger_lookup must be 0..{self.server.lookup}")
+            elif type(lookup) is not int or not 0 <= lookup <= 256 or (lookup and worker is None):
                 raise ValueError("badger_lookup requires Swift and an integer from 0 to 256")
             pattern = body.setdefault("badger_pattern", self.server.pattern)
             if (
@@ -394,8 +656,10 @@ class Handler(BaseHTTPRequestHandler):
                 raise ValueError("badger_pattern requires Swift and an integer from 0 to 256")
             ids, recipients, tools = prepare(body, self.server.compact)
             # VS Code can omit both token fields for text-only Flash Next chats.
-            # Keep the advertised reply budget for these and Swift tool calls.
-            full_budget = store.family == "qwen4_exp" or (worker is not None and tools)
+            # A complete file plus the ATEM envelope may exceed 1024 tokens.
+            full_budget = store.family in ("qwen4_exp", "deepseek_v41") or (
+                tools and (worker is not None or store.family == "muse_spark")
+            )
             default_limit = OUTPUT if full_budget else min(1024, OUTPUT)
             limit = int(
                 body.get("max_completion_tokens") or body.get("max_tokens") or default_limit
@@ -414,6 +678,9 @@ class Handler(BaseHTTPRequestHandler):
             return self.reply(400, dict(error=dict(message=str(e))))
         meta = dict(id="chatcmpl-" + uuid.uuid4().hex, model=NAME, created=int(time.time()))
         stream = body.get("stream", False)
+        options = body.get("stream_options")
+        include_usage = isinstance(options, dict) and options.get("include_usage") is True
+        before = meter.history
 
         def send(delta, reason=None):
             chunk = dict(
@@ -445,23 +712,38 @@ class Handler(BaseHTTPRequestHandler):
                     reason = "length"
                 elif isinstance(piece, dict):
                     reason = "tool_calls"
-                    msg["tool_calls"] = [piece]
+                    if store.family == "muse_spark":
+                        log("Muse validated tool call", piece["function"]["name"])
+                    calls = msg.setdefault("tool_calls", [])
+                    calls.append(piece)
+                    if store.family == "deepseek_v41":
+                        log("DeepSeek validated tool call", piece["function"]["name"])
                     if stream:
-                        send(dict(tool_calls=[dict(index=0, **piece)]))
+                        send(dict(tool_calls=[dict(index=len(calls) - 1, **piece)]))
                 else:
                     if stream:
                         send(dict(content=piece))
                     answer += piece
             msg["content"] = answer or None
+            usage = meter.usage_since(before, len(ids))
             if stream:
                 send({}, reason)
+                if include_usage:
+                    # A separate terminal event carries usage. No user-visible text
+                    # or tool arguments are added to the assistant message.
+                    stats = dict(**meta, object="chat.completion.chunk", choices=[], usage=usage)
+                    self.wfile.write(("data: " + json.dumps(stats) + "\n\n").encode())
                 self.wfile.write(b"data: [DONE]\n\n")
+                if os.getenv("BADGER_PROFILE") == "1":
+                    log("Streaming usage", "sent" if include_usage else "not requested",
+                        usage["prompt_tokens"], "input", usage["completion_tokens"], "output")
             else:
                 self.reply(
                     200,
                     dict(
                         **meta,
                         object="chat.completion",
+                        usage=usage,
                         choices=[dict(index=0, message=msg, finish_reason=reason)],
                     ),
                 )
@@ -505,7 +787,7 @@ def start(
     compact=False,
     pattern=0,
 ):
-    global worker, NAME, INPUT, OUTPUT, BATCH, store, model, tok, stops, chat, auth
+    global worker, meter, NAME, INPUT, OUTPUT, BATCH, store, model, tok, stops, chat, auth
     NAME, INPUT, OUTPUT, BATCH = alias, p["input"], p["output"], p["batch"]
     store = checkpoint
     tok = Tokenizer.from_file(str(store.root / "tokenizer.json"))
@@ -516,7 +798,7 @@ def start(
             tok.token_to_id("<|eom|>"),
             tok.token_to_id("<|start|>"),
         }
-    elif store.family == "deepseek_v4":
+    elif store.family in ("deepseek_v4", "deepseek_v41"):
         stops = {store.cfg["eos_token_id"]}
     else:
         from transformers import AutoTokenizer
@@ -543,6 +825,18 @@ def start(
         if digits[0] is not None and digits == list(range(digits[0], digits[0] + 10)):
             worker.zero = digits[0]
         log("Swift worker ready", worker.proc.pid)
+    elif store.family == "deepseek_v41":
+        from .adapters import deepseek_v41
+
+        store.cache_system = os.getenv(
+            "BADGER_DEEPSEEK_SYSTEM_CACHE", "1" if compact else "0"
+        ) == "1"
+        store.system_cap = int(os.getenv("BADGER_DEEPSEEK_SYSTEM_TOKENS", "12288"))
+        if not 4096 <= store.system_cap <= 22528:
+            raise ValueError("BADGER_DEEPSEEK_SYSTEM_TOKENS must be 4096..22528")
+        store.lookup_depth = lookup
+        model, chat = deepseek_v41.load(store, alias, plan, prompt is None)
+        prefix.reset()
     else:
         model = load(store, alias, plan, prompt is None)
         prefix.reset()
@@ -551,7 +845,7 @@ def start(
             ids, recipients, tools = prepare(dict(messages=[dict(role="user", content=prompt)]))
             if len(ids) > INPUT or not 1 <= limit <= OUTPUT:
                 raise ValueError("Outside profile token limits")
-            for piece in generate(ids, limit, recipients, tools):
+            for piece in generate(ids, limit, recipients, tools, lookup=lookup):
                 print(piece or "", end="", flush=True)
             print()
             return
@@ -562,6 +856,7 @@ def start(
         from .vscode import register
 
         print(register(alias, p, store.adapter.tools))
+    meter = SpeedMeter(alias)
     log(f"Badger ready: http://127.0.0.1:{p['port']}/v1   model={alias}")
     try:
         server.serve_forever()
@@ -570,5 +865,7 @@ def start(
     finally:
         if worker is not None:
             worker.close()
+        meter.close()
+        meter = None
         server.server_close()
         status_file(alias).unlink(missing_ok=True)

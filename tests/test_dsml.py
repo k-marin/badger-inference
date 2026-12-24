@@ -1,0 +1,146 @@
+"""Exercise V4.1 editor framing without loading a checkpoint or executing any tool."""
+
+import json
+import sys
+import unittest
+from types import SimpleNamespace
+from unittest.mock import Mock, patch
+
+from badger_inference.adapters import ADAPTERS, dsml
+
+TOOL = dict(
+    name="create",
+    parameters={
+        "type": "object",
+        "properties": {"path": {"type": "string"}, "file_text": {"type": "string"}},
+        "required": ["path", "file_text"],
+        "additionalProperties": False,
+    },
+)
+TOOLS = {"create": TOOL}
+ARGS = dict(path="/tmp/example/index.html", file_text='<div id="app">✓</div>\n')
+CALL = dict(name="create", arguments=json.dumps(ARGS))
+BLOCK = (
+    '<｜DSML｜ invoke name="create">\n'
+    '<｜DSML｜ parameter name="path" string="true">/tmp/example/index.html</｜DSML｜ parameter>\n'
+    '<｜DSML｜ parameter name="file_text" string="true">'
+    + ARGS["file_text"]
+    + '</｜DSML｜ parameter>\n</｜DSML｜ invoke>'
+)
+REPLY = dsml.OPEN + "\n" + BLOCK + "\n" + dsml.CLOSE
+
+
+class TestDSML(unittest.TestCase):
+    def setUp(self):
+        self.chat = Mock()
+        self.chat.apply_chat_template.return_value = [12, 13]
+        self.body = {
+            "messages": [dict(role="user", content="Create an example")],
+            "tools": [dict(type="function", function=TOOL)],
+        }
+
+    def test_agent_history_and_schema(self):
+        self.assertTrue(ADAPTERS["deepseek_v41"].tools)
+        self.body["messages"].extend([
+            dict(role="assistant", content=None, tool_calls=[dict(id="a", function=CALL)]),
+            dict(role="tool", tool_call_id="a", content="created"),
+        ])
+        ids, choice, tools = dsml.prepare(self.chat, self.body)
+        self.assertEqual((ids, choice), ([12, 13], ("auto",)))
+        args, kwargs = self.chat.apply_chat_template.call_args
+        self.assertFalse(kwargs["enable_thinking"])
+        self.assertEqual(kwargs["tools"][0]["function"], tools["create"])
+        messages = args[0]
+        self.assertEqual(messages[-2]["tool_calls"][0]["function"]["arguments"], ARGS)
+        self.assertEqual(messages[-1]["tool_call_id"], "a")
+        self.assertEqual(messages[-1]["content"], "created")
+        self.body["messages"][-1]["tool_call_id"] = "unknown"
+        with self.assertRaisesRegex(ValueError, "Unmatched"):
+            dsml.prepare(self.chat, self.body)
+
+    def test_compact_keeps_schema_and_client_instructions(self):
+        self.body["messages"].insert(0, dict(role="system", content="Keep every file"))
+        _, _, tools = dsml.prepare(self.chat, self.body, compact=True)
+        messages = self.chat.apply_chat_template.call_args.args[0]
+        self.assertIn("readable code", messages[2]["content"])
+        self.assertEqual([messages[1], messages[3]], self.body["messages"])
+        self.assertEqual(tools["create"]["parameters"], TOOL["parameters"])
+        dsml.prepare(self.chat, self.body)
+        self.assertNotIn("readable code", self.chat.apply_chat_template.call_args.args[0][0]["content"])
+
+    def test_system_boundary(self):
+        prefix = [3] * 4096
+        self.assertEqual(dsml.system_end(prefix + [7, 9, 7], 7), 4097)
+        for ids in (prefix, prefix+[7], [3, 7, 8], [7]+prefix):
+            self.assertEqual(dsml.system_end(ids, 7), 0)
+        self.assertEqual(dsml.system_end(prefix, None), 0)
+        self.assertEqual(dsml.system_end(prefix * 5 + [7, 9], 7), 12288)
+        self.assertEqual(dsml.system_end(prefix * 5 + [7, 9], 7, 22528), 20481)
+
+    def test_slot_source_fails_closed(self):
+        from badger_inference.adapters.deepseek_metal import slot_source
+        body = "float g4[4], u4[4]; uint e = uint(chosen[slot]);"
+        self.assertIn("uint(resident[slot])", slot_source(body))
+        for bad in ("", body + "chosen[1]", body + "scores[0]", body.replace("slot", "id")):
+            with self.assertRaises(ValueError):
+                slot_source(bad)
+
+
+    def test_tool_choice(self):
+        self.body["tool_choice"] = "none"
+        self.assertFalse(dsml.prepare(self.chat, self.body)[2])
+        self.body["tool_choice"] = dict(type="function", function={"name": "create"})
+        self.assertEqual(dsml.prepare(self.chat, self.body)[1], ("required",))
+        self.body["tool_choice"]["function"]["name"] = "shell"
+        with self.assertRaisesRegex(ValueError, "Unknown"):
+            dsml.prepare(self.chat, self.body)
+
+    def test_pseudo_shell_never_executes_or_leaks(self):
+        for tools in ({}, TOOLS, {"bash": {"name": "bash"}}):
+            result = "".join(dsml.response(iter("Checking.\n\n<bash>\nls -la\n</bash>"), tools))
+            self.assertTrue(result.startswith("Checking."))
+            self.assertNotIn("<bash>", result)
+            self.assertNotIn("ls -la", result)
+            self.assertIn("tool", result)
+
+    def test_code_examples_and_plain_text(self):
+        text = "Example\n```xml\n" + REPLY + "\n<bash>ls</bash>\n```\nDone."
+        self.assertEqual("".join(dsml.response(iter(text), TOOLS)), text)
+        self.assertEqual(list(dsml.response(["text", None], {})), ["text", None])
+
+    def test_truncated_and_disabled_calls(self):
+        for pieces, tools in (([dsml.OPEN, BLOCK], TOOLS), ([REPLY], {}),
+                              ([dsml.OPEN, BLOCK, None], TOOLS)):
+            text = "".join(dsml.response(pieces, tools))
+            self.assertNotIn("DSML", text)
+            self.assertIn("tool", text)
+        with self.assertRaises(dsml.InvalidCall):
+            list(dsml.response([BLOCK, None], TOOLS, required=True))
+
+    def test_parser_contract(self):
+        # Isolate the vendor import, which normally also initializes the GPU.
+        parser = Mock(return_value=[CALL])
+        module = SimpleNamespace(parse_tool_call=parser)
+        with patch.dict(sys.modules, {"omlx.patches.deepseek_v41.tool_parser": module}):
+            output = list(dsml.response(iter("Creating.\n\n" + REPLY), TOOLS))
+            self.assertEqual("".join(output[:-1]), "Creating.\n\n")
+            self.assertEqual(parser.call_args.args[0].strip(), BLOCK)
+            self.assertEqual(json.loads(output[-1]["function"]["arguments"]), ARGS)
+            self.assertTrue(output[-1]["id"].startswith("call_"))
+            calls = list(dsml.response([BLOCK, dsml.CLOSE], TOOLS, required=True))
+            self.assertEqual(calls[0]["function"]["name"], "create")
+
+    def test_reject_entire_batch_on_bad_call(self):
+        parser = Mock()
+        module = SimpleNamespace(parse_tool_call=parser)
+        with patch.dict(sys.modules, {"omlx.patches.deepseek_v41.tool_parser": module}):
+            for invalid in (dict(CALL, name="bash"), dict(CALL, arguments="{}"),
+                            dict(CALL, arguments='{"path":1,"file_text":"x"}')):
+                parser.return_value = [CALL, invalid]
+                output = list(dsml.response([REPLY], TOOLS))
+                self.assertTrue(all(isinstance(piece, str) for piece in output))
+            parser.return_value = [CALL, CALL]
+            with self.assertRaises(dsml.InvalidCall):
+                dsml.parse(BLOCK, TOOLS, parallel=False)
+            first, second = dsml.parse(BLOCK, TOOLS)
+            self.assertNotEqual(first["id"], second["id"])

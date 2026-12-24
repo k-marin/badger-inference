@@ -15,64 +15,7 @@ class InvalidCall(ValueError):
 
 
 def prepare(chat, body, *, retry=False, compact=False, flash=False):
-    tools = {}
-    choice = body.get("tool_choice") or "auto"
-    if choice != "none":
-        for item in body.get("tools") or []:
-            f = item["function"]
-            n = protocol.name(f["name"])
-            if n in tools:
-                raise ValueError("Duplicate tool name")
-            tools[n] = dict(
-                name=n,
-                description=f.get("description") or "",
-                parameters=f.get("parameters") or {"type": "object", "properties": {}},
-            )
-    if isinstance(choice, dict):
-        n = choice["function"]["name"]
-        if n not in tools:
-            raise ValueError("Unknown requested function")
-        tools = {n: tools[n]}
-        choice = "required"
-    if choice not in ("auto", "required", "none") or (choice == "required" and not tools):
-        raise ValueError("Invalid tool_choice")
-    messages = []
-    calls = {}
-    for msg in body["messages"]:
-        role = msg["role"]
-        if role == "developer":
-            role = "system"
-        if role not in ("user", "system", "assistant", "tool"):
-            raise ValueError("Unsupported role")
-        entry = dict(role=role, content=protocol.clean(msg.get("content") or ""))
-        if flash and role == "system" and messages:
-            # Flash Next accepts a single system message at the beginning.
-            if len(messages) != 1 or messages[0]["role"] != "system":
-                raise ValueError("Flash Next requires system instructions before the user")
-            messages[0]["content"] += "\n\n" + entry["content"]
-            continue
-        if role == "assistant" and msg.get("tool_calls"):
-            entry["tool_calls"] = []
-            for tc in msg["tool_calls"]:
-                f = tc["function"]
-                name = protocol.name(f["name"])
-                args = f["arguments"]
-                if isinstance(args, str):
-                    args = json.loads(args)
-                if not isinstance(args, dict):
-                    raise ValueError("Expected tool arguments object")
-                calls[tc["id"]] = name
-                entry["tool_calls"].append(
-                    dict(type="function", id=tc["id"], function=dict(name=name, arguments=args))
-                )
-        if role == "tool":
-            cid = msg.get("tool_call_id")
-            if cid not in calls:
-                raise ValueError("Unmatched tool result")
-            entry.update(tool_call_id=cid, name=calls.pop(cid))
-        messages.append(entry)
-    if not messages:
-        raise ValueError("Missing messages")
+    messages, choice, tools = protocol.normalize(body, flash=flash)
     # Preserve the exact template for plain Flash Next prompts and benchmarks.
     if (
         flash

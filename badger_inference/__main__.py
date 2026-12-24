@@ -41,7 +41,8 @@ def parser():
         "auto-add", help="match a supported checkpoint and create a local profile"
     )
     auto.add_argument("path")
-    auto.add_argument("--alias", type=validate_id)
+    auto.add_argument("--alias", type=validate_id,
+                      help="override the default Publisher-Checkpoint or OBadger conversion name")
     auto.add_argument("--ram-gb", type=int, default=100)
     auto.add_argument("--dry-run", action="store_true")
     add = sub.add_parser("add", help="register a supported checkpoint locally")
@@ -71,7 +72,7 @@ def parser():
             q.add_argument("--muse-draft", type=int, choices=range(7),
                            help="Muse n-gram draft tokens verified together (experimental)")
             q.add_argument("--mtp-depth", type=int, choices=range(7),
-                           help="Flash Next draft tokens per round (0 for greedy)")
+                           help="MTP depth for Flash Next (0-6) or DeepSeek V4.1 (0-5 with --optimize auto)")
         if cmd == "serve":
             q.add_argument(
                 "--swift",
@@ -83,12 +84,12 @@ def parser():
                 type=int,
                 default=0,
                 metavar="N",
-                help="verify up to N prompt tokens in Swift for code edits (0 disables, max 256)",
+                help="verify N prompt tokens for edits (Swift max 256, V4.1 auto max 15, default off)",
             )
             q.add_argument(
                 "--compact-agent",
                 action="store_true",
-                help="prefer concise, complete implementations in Qwen tool-enabled chats",
+                help="prefer concise, complete implementations in Qwen3-Next or V4.1 tool chats",
             )
             q.add_argument(
                 "--pattern",
@@ -123,6 +124,13 @@ def inspect(root):
                 f"{s.base / 1e9:.3f} GB base, {(s.total - s.base) / 1e9:.3f} GB stacked experts"
             )
         s.validate()
+        if s.family == "deepseek_v41":
+            print(f"{s.base/1e9:.3f} GB base including vision, "
+                  f"{(s.total - s.base)/1e9:.3f} GB MXFP4 experts, "
+                  f"{s.engram_bytes/1e9:.3f} GB SSD Engram, {s.mtp_bytes/1e9:.3f} GB MTP excluded")
+            print(f"{len(s.layouts)} banks, {s.layouts[s.prefixes[0]][0]} experts/bank")
+            print("V4.1 header checks passed")
+            return
         n, dim, inner, row = next(iter(s.layouts.values()))
         sizes = ", ".join(
             f"{r / 2**20:.3f}" for r in sorted({v[3] for v in s.layouts.values()})
@@ -243,6 +251,10 @@ def main():
         if cmd == "vscode":
             print(register(alias, p, s.adapter.tools, False, args.dry_run))
         elif cmd == "verify":
+            if s.family == "deepseek_v41":
+                from .adapters.deepseek_v41 import verify
+
+                return verify(s)
             from .engine import verify
 
             if args.optimize:
@@ -259,6 +271,9 @@ def main():
             ram = args.ram_gb if args.ram_gb is not None else p["ram_gb"]
             validate_profiles({alias: dict(p, ram_gb=ram)})
             requested = args.mode or p.get("mode", "auto")
+            if s.family == "deepseek_v41":
+                if getattr(args, "estimate_q4", False) or getattr(args, "probe_io", False):
+                    raise ValueError("V4.1 already uses MXFP4 experts with the oMLX reader")
             if getattr(args, "estimate_q4", False):
                 if args.probe_io or args.optimize == "off" or args.mtp_depth is not None or args.muse_draft is not None:
                     raise ValueError("Q4 estimation accepts only placement and automatic optimization flags")
@@ -270,8 +285,8 @@ def main():
             lookup = getattr(args, "lookup", 0)
             pattern = getattr(args, "pattern", 0)
             compact = getattr(args, "compact_agent", False)
-            if compact and s.family != "qwen3_next":
-                raise ValueError("--compact-agent requires Qwen3-Next")
+            if compact and s.family not in ("qwen3_next", "deepseek_v41"):
+                raise ValueError("--compact-agent requires Qwen3-Next or DeepSeek V4.1")
             s.draft = args.muse_draft or 0
             if s.draft and s.family != "muse_spark":
                 raise ValueError("--muse-draft requires Muse Spark")
@@ -283,8 +298,17 @@ def main():
                     raise ValueError("--mtp-depth conflicts with --optimize off")
                 s.mtp_depth = (0 if args.optimize == "off" else 4) if depth is None else depth
                 swift = True
+            elif s.family == "deepseek_v41" and depth is not None:
+                from .adapters.deepseek_v41 import check_depth
+
+                if swift:
+                    raise ValueError("DeepSeek DSpark uses the offloaded Metal adapter without --swift")
+                if depth and args.optimize != "auto":
+                    raise ValueError("DeepSeek DSpark requires --optimize auto")
+                check_depth(s, depth)
+                s.mtp_depth = depth
             elif depth is not None:
-                raise ValueError("--mtp-depth requires Flash Next")
+                raise ValueError("--mtp-depth requires Flash Next or DeepSeek V4.1")
             elif swift:
                 if s.family != "qwen3_next" or requested == "hybrid":
                     raise ValueError("--swift requires resident Qwen3-Next 4-bit or 8-bit")
@@ -292,7 +316,12 @@ def main():
             if swift and s.family == "qwen3_next" and args.optimize == "off":
                 raise ValueError("--swift conflicts with --optimize off")
             plan = choose(s, p, requested, ram, optimize=args.optimize == "auto")
-            if args.optimize:
+            if s.family == "deepseek_v41" and args.optimize == "auto":
+                from .adapters.deepseek_prefill import width
+
+                s.prefill_width = width(plan.usable, p["batch"])
+                print(f"V4.1 auto prefill up to {s.prefill_width} tokens", file=sys.stderr)
+            if args.optimize and s.family != "deepseek_v41":
                 from .optimization import describe, select
                 s.policy = select(s, plan.mode, args.optimize, args.muse_draft, swift)
                 swift = s.policy.path.startswith("Swift ")
@@ -300,6 +329,10 @@ def main():
                 for line in describe(s, s.policy, plan):
                     print(line, file=sys.stderr)
             for flag, value in (("lookup", lookup), ("pattern", pattern)):
+                if flag == "lookup" and s.family == "deepseek_v41":
+                    if not 0 <= value <= 15 or (value and args.optimize != "auto"):
+                        raise ValueError("DeepSeek --lookup requires --optimize auto and 0..15")
+                    continue
                 if not 0 <= value <= 256 or (value and not swift):
                     raise ValueError(f"--{flag} requires Swift decode and an integer from 0 to 256")
             if getattr(args, "probe_io", False):

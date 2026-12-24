@@ -75,6 +75,8 @@ Start this profile from the repository root after building. Keep just one Qwen s
 
 Select **qwen-coder-fast (Badger)**. Use Ctrl-C in the serving terminal to release the model before starting `./badger serve qwen-coder --swift --vscode` for the original 8-bit version. The 4-bit profile uses a 64 GB planning target. The 44.84 GB checkpoint needs an estimated 52.19 GB at startup.
 
+For new conversions, use the [Badger naming convention](../docs/configuration.md#model-naming-and-provenance). Our original source was `NexVeridian/Qwen3-Coder-Next-8bit`. The new folder and alias are both `OBadger-Qwen3-Coder-Next-4bit`. The existing local alias remains `qwen-coder-fast`.
+
 To reproduce the conversion on a fresh install, use the commands below once. The converter expects the NexVeridian 8-bit shard layout with each quantized tensor and its parameters in the same shard. It requires a new output directory and about 45 GB of free space. The source and the destination can coexist on disk.
 
 ```sh
@@ -82,16 +84,18 @@ cd ~/dev/badger-inference
 R=/Applications/oMLX.app/Contents/Resources/Python
 export PYTHONPATH="$R/framework-mlx-base/lib/python3.11/site-packages"
 PY="$R/cpython-3.11/bin/python3.11"
-DEST="$HOME/.config/badger-inference/models/Qwen3-Coder-Next-Badger-4bit"
+ALIAS="OBadger-Qwen3-Coder-Next-4bit"
+DEST="$HOME/.config/badger-inference/models/$ALIAS"
 "$PY" native/pack4.py "$HOME/.omlx/models/NexVeridian/Qwen3-Coder-Next-8bit" "$DEST"
-./badger add qwen-coder-fast "$DEST" --port 18106 --ram-gb 64 --batch 2048
+./badger add "$ALIAS" "$DEST" --port 18106 --ram-gb 64 --batch 2048
+./badger serve "$ALIAS" --optimize auto --vscode
 ```
 
-To measure the live server from another terminal, use the bundled Python and PYTHONPATH above. The script writes synthetic prompts, model text and timings to the specified file.
+To measure the live server from another terminal, use the bundled Python and PYTHONPATH above. Set `ALIAS=OBadger-Qwen3-Coder-Next-4bit` for a fresh conversion or `ALIAS=qwen-coder-fast` for the existing local profile. The script writes synthetic prompts, model text and timings to the specified file.
 
 ```sh
-"$PY" native/compare_chat.py swift /tmp/qwen-fast.json --alias qwen-coder-fast
-"$PY" native/compare_chat.py swift /tmp/qwen-long.json --alias qwen-coder-fast --long
+"$PY" native/compare_chat.py swift /tmp/qwen-fast.json --alias "$ALIAS"
+"$PY" native/compare_chat.py swift /tmp/qwen-long.json --alias "$ALIAS" --long
 ```
 
 ### Local measurements

@@ -1,5 +1,7 @@
 # How Badger runs a model larger than RAM
 
+See the [model porting guide](../architecture.md) for adapter choices and the [optimization playbook](optimization-playbook.md) for sizing, profiling and correctness tests.
+
 Badger uses MLX for numerical operations and Metal for acceleration. The operating system and other programs share the same physical memory with the GPU. The original checkpoint stays on the SSD. [The planner](../badger_inference/planning.py) selects one mode before loading. Resident mode restores complete quantized SwitchGLU banks and uses original expert IDs on the GPU. Hybrid mode reads selected expert rows into a bounded cache as shown below. Nothing is requantized or pruned.
 
 ```text
@@ -71,7 +73,7 @@ For the full model porting workflow, resident Swift path, speculative decoding a
 
 ## Native Flash Next
 
-The [Flash Next adapter](../native/flash-next/README.md) keeps its experts resident. Its disk-backed component is the 32 GB n-gram embedding table. The text worker maps the checkpoint shards and gathers only the packed rows selected by the recent token history. The model's own MTP head supplies draft tokens. Each block is verified against the target model over the full vocabulary. A rejection restores the attention cache, recurrent states, convolution history and n-gram window at the same accepted prefix.
+The [Flash Next adapter](../native/flash-next/README.md) keeps its experts resident. Its disk-backed component is the 32 GB n-gram embedding table. The text worker maps the checkpoint shards and gathers only the packed rows selected by the recent token history. The model's own MTP head supplies draft tokens. Strict mode checks proposals against the full target. The [experimental fast path](../native/flash-next/RESULTS.md#earlier-flash-next-throughput-on-24-december-2026) reduces the routed count and relaxes acceptance, which can change the answer. A rejection restores the attention cache, recurrent states, convolution history and n-gram window at the same accepted prefix.
 
 ### Reusing a prefix between requests
 

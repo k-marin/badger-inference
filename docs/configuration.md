@@ -21,6 +21,25 @@ The independent environment is a fallback. It has not been validated against eve
 
 `./badger init` copies [the example profiles](../examples/models.json) once to `~/.config/badger-inference/models.json`. An existing file is preserved. Set `BADGER_HOME` to an absolute directory to isolate settings, keys, status, and backups. Use the same value for all commands and clients. The VS Code user file is independent of this variable.
 
+### Model naming and provenance
+
+Choose the alias by who supplied the weights. Use the same spelling in the CLI, the local API, VS Code and benchmark reports. VS Code adds ` (Badger)` to the alias. That suffix identifies the server. The `OBadger-` prefix identifies weights we produced.
+
+| Source | Alias for new profiles |
+|---|---|
+| `NexVeridian/Qwen3-Coder-Next-8bit` | `NexVeridian-Qwen3-Coder-Next-8bit` |
+| `lmstudio-community/Qwen3-Coder-Next-MLX-8bit` | `lmstudio-community-Qwen3-Coder-Next-MLX-8bit` |
+| Badger 4-bit conversion of the NexVeridian download | `OBadger-Qwen3-Coder-Next-4bit` |
+| `Jundot/GLM-5.3-Flash-oQ2.5e-mtp` | `Jundot-GLM-5.3-Flash-oQ2.5e-mtp` |
+
+- **oMLX downloads** use `<publisher>-<checkpoint-folder>`. Preserve the publisher's capitalization, model version, precision and variant tags. For a model under `~/.omlx/models/`, `auto-add` joins the relative path components with hyphens. A unique folder name works too. If two publishers use the same folder name, pass the full path.
+- **Badger conversions** use `OBadger-<model>-<precision>` for both the new folder and alias. Write `4bit` to match `8bit` and the existing MLX folder convention. Q4 is fine in prose. Keep any meaningful variant tags and replace the source precision. Record the source publisher, original checkpoint, conversion command and any mixed-precision exceptions alongside the results. Using Badger to serve or offload an unchanged download keeps the original publisher.
+- **Other locations** use `--alias Publisher-Checkpoint` when the publisher cannot be inferred. An `OBadger-` folder outside the oMLX library keeps its name. Other standalone folders retain the previous lowercase fallback. Preview the result with `--dry-run` and use `--alias` to resolve a collision or shorten a name over 96 characters while keeping the publisher and precision.
+
+Existing profiles, starter examples and historical benchmark names remain valid. The original `qwen-coder` profile points to `NexVeridian/Qwen3-Coder-Next-8bit`. The original `qwen-coder-fast` profile points to our 4-bit conversion of those weights. The two 78.9 GiB downloads have different publishers. The [Q8 comparison](../native/Badger-vs-oMLX.md) used NexVeridian on both engines. See the [conversion procedure](../native/README.md#fast-4-bit-profile) for the 4-bit variant.
+
+Use `./badger list --configured` to see the registered alias beside the source. Use `./badger profiles` for the full path. Avoid registering the same folder again.
+
 ### Add an existing local model
 
 1. Run `./badger list`. It looks for publisher/model/config.json under `~/.omlx/models`. To scan another library, use `./badger list --root /absolute/library`.
@@ -30,13 +49,15 @@ The independent environment is a fallback. It has not been validated against eve
 ```sh
 MODEL="$HOME/.omlx/models/lmstudio-community/Qwen3-Coder-Next-MLX-8bit"
 ./badger inspect "$MODEL"
-./badger add qwen-alt "$MODEL" --port 18103 --ram-gb 48 --input 32768 --output 4096 --batch 2048
-./badger verify qwen-alt
-./badger run qwen-alt "Reply with OK." --tokens 8
-./badger serve qwen-alt --vscode
+./badger auto-add "$MODEL" --ram-gb 48 --dry-run
+./badger auto-add "$MODEL" --ram-gb 48
+ALIAS="lmstudio-community-Qwen3-Coder-Next-MLX-8bit"
+./badger verify "$ALIAS"
+./badger run "$ALIAS" "Reply with OK." --tokens 8
+./badger serve "$ALIAS" --vscode
 ```
 
-A successful inspection means the shape and packing checks passed. Native class compatibility, tokenizer support and model quality still need a live test. To remove the profile, first run `./badger vscode qwen-alt --remove`, stop the server, and remove the corresponding object from models.json. Keep the rest of the JSON valid. This leaves the weights untouched.
+A successful inspection means the shape and packing checks passed. Native class compatibility, tokenizer support and model quality still need a live test. To remove the profile, first run `./badger vscode "$ALIAS" --remove`, stop the server, and remove the corresponding object from models.json. Keep the rest of the JSON valid. This leaves the weights untouched.
 
 ### Finding large downloads
 
@@ -58,6 +79,8 @@ Edit models.json to change paths, ports or token settings. Restart the affected 
 
 ## Loading modes
 
+`--mode auto` controls placement. The optional [`--optimize auto`](automatic-optimization.md) additionally selects the compute path, reserves prompt staging space for hybrid startup, and tunes supported pagers. Use `--optimize off` for a reference comparison. Omitting the flag preserves the existing family defaults.
+
 ```sh
 ./badger plan qwen-coder
 ./badger plan qwen-coder --mode resident --ram-gb 100
@@ -65,7 +88,7 @@ Edit models.json to change paths, ports or token settings. Restart the affected 
 ./badger run qwen-coder "What is 6 times 7?" --mode auto --ram-gb 24 --tokens 16
 ```
 
-`plan` reads headers without loading weights. `plan`, `run` and `serve` accept the same mode and RAM overrides. Command flags take precedence over the profile for one invocation. The mode stays fixed until restart. `./badger set-ram muse-spark 80` saves a new target. A running hybrid server picks up a changed value and adjusts its cache. Resident servers apply it on restart.
+`plan` reads headers by default. Adding `--probe-io` to an optimized hybrid plan also reads a bounded sample of expert rows. `plan`, `run` and `serve` accept the same mode and RAM overrides. Command flags take precedence over the profile for one invocation. The mode stays fixed until restart. `./badger set-ram muse-spark 80` saves a new target. A running hybrid server picks up a changed value and adjusts its cache. Resident servers apply it on restart.
 
 | Mode | Startup behavior |
 |---|---|
@@ -77,7 +100,7 @@ Usable memory is the smallest of the decimal GB target, current available memory
 
 - Resident requires indexed weights plus estimated KV cache plus 6 GiB.
 - Hybrid requires base weights plus the largest of 12 GiB, 4% of indexed weights or estimated KV cache plus 4 GiB.
-- At the example context limits Qwen needs approximately 92 GB resident or 15.40 GB hybrid. Muse needs approximately 279.18 GB resident or 27.39 GB hybrid.
+- At the example context limits Qwen needs approximately 92 GB resident or 15.40 GB hybrid. Muse needs approximately 279.18 GB resident or 27.39 GB hybrid with the original defaults. With `--optimize auto`, hybrid planning also allows for two active expert banks plus the KV estimate and 4 GiB above the base. This raises the Muse hybrid estimate to 35.45 GB.
 
 These estimates cannot guarantee peak memory or speed. A drop in available memory can still interrupt loading. Stop idle servers before planning another launch. Use `status` for the active mode. The full model size describes loaded tensors. Process RSS can differ because of Metal accounting and macOS memory management.
 

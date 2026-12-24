@@ -5,7 +5,7 @@ import re
 import socket
 
 from .adapters import flash_next
-from .config import path_of, validate_id, validate_profiles
+from .config import ROOT, path_of, validate_id, validate_profiles
 
 
 def next_port(data):
@@ -24,6 +24,22 @@ def next_port(data):
     raise ValueError("No available loopback port")
 
 
+def default_alias(root):
+    """Keep the oMLX publisher or the OBadger conversion name visible."""
+    library = ROOT.resolve()
+    if root.is_relative_to(library) and len(root.relative_to(library).parts) >= 2:
+        name = "-".join(root.relative_to(library).parts)
+    elif root.name.startswith("OBadger-"):
+        name = root.name
+    else:
+        # A standalone directory's parent may be an arbitrary local folder.
+        return re.sub("[^a-z0-9]+", "-", root.name.lower()).strip("-")[:96]
+    alias = re.sub(r"[^A-Za-z0-9_.-]+", "-", name).lstrip("._-")
+    if len(alias) > 96:
+        raise ValueError("Use --alias with a shorter publisher and model name (96 characters max)")
+    return validate_id(alias)
+
+
 def suggest(store, data, alias=None, gb=100):
     for existing, p in data.items():
         if path_of(p) == store.root:
@@ -31,11 +47,15 @@ def suggest(store, data, alias=None, gb=100):
     if not store.adapter.tested:
         raise ValueError("Experimental adapter. Use add and verify manually.")
     if alias is None:
-        alias = re.sub("[^a-z0-9]+", "-", store.root.name.lower()).strip("-")[:96]
+        alias = default_alias(store.root)
     validate_id(alias)
     if alias in data:
         raise ValueError("Alias already in use. Choose --alias NAME.")
-    if getattr(store, "family", None) == "qwen4_exp":
+    if getattr(store, "family", None) == "deepseek_v41":
+        window = store.cfg["text_config"]["max_position_embeddings"]
+        output = min(4096, window // 4)
+        input_tokens = min(45056, window - output)
+    elif getattr(store, "family", None) == "qwen4_exp":
         input_tokens, output = flash_next.profile_limits(store.cfg)
     else:
         cfg = store.cfg.get("text_config", store.cfg)

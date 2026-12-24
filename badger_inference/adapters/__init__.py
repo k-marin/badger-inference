@@ -14,6 +14,9 @@ class Adapter:
 
 
 ADAPTERS = {
+    "deepseek_v41": Adapter(
+        "badger_inference.adapters.deepseek_v41", component="ffn", batch=512, tools=True, tested=True
+    ),
     "qwen4_exp": Adapter(
         "badger_inference.adapters.flash_next", batch=512, tools=True, tested=True
     ),

@@ -26,6 +26,46 @@ To restore the previous NumPy pager, stop the server before starting the control
 BADGER_METAL_ROWS=0 BADGER_PROFILE=1 ./badger serve muse-spark --ram-gb 100
 ```
 
+## File creation in VS Code
+
+Start a fresh Agent chat with the project's folder open and the file creation tool enabled. The server logs the chosen recipient and then the name of each validated call. A line such as `Muse recipient create` means generation of the file arguments has started. The editor receives the call only after the complete payload passes validation. Check VS Code for the tool result. Only VS Code can apply the change.
+
+### Explicit lists of new files
+
+The Copilot agent can send a deferred-tools reminder after your task with both messages labeled `user`. Badger preserves the reminder, locates the actual task and still respects later corrections. When a request explicitly says **only create the files**, Badger narrows the offered tools to file creation. The editor's `create` operation does not require a shell.
+
+For example, in a fresh Agent chat opened on an empty workspace, try the following.
+
+> Create exactly two files: red.txt and blue.txt. Put the matching color in each. Only create the files. Do not run commands or tests.
+
+For this narrow form, Badger uses the filenames, order and workspace supplied by the request and editor. Muse generates the contents of one file per response. The client still approves and performs each `create` operation. Badger advances only when the next request includes the corresponding tool call ID and a successful editor result for the expected path. After the last confirmation Badger reports the confirmed filenames. A denied, missing or unexpected result stops the sequence. If an existing file blocks creation, review the editor message before asking to edit it.
+
+This behavior applies to explicit English create-only lists with a matching count, up to eight distinct simple filenames at the workspace root, automatic tool choice, the Copilot `create(path, file_text)` schema and a known workspace. It does not apply to paths containing directories, ambiguous instructions, disabled tools or other models. For general tasks Muse selects the next step and may ask questions. A heuristic catches some unsupported completion claims. Badger never inspects the files on disk.
+
+### How to check the integration
+
+A passing editor test requires a successful tool result for each file and no unexpected tools. A text-only answer, HTTP 200, or a model-selected recipient alone cannot establish that a file was created.
+
+Run this local smoke test with the server idle. The client requests three tiny files, checks three distinct calls, simulates their results and expects a final stop. It never executes a tool or writes the requested files.
+
+```sh
+python3 examples/muse_files.py
+```
+
+### VS Code Agent result on 24 December 2026
+
+The initial simulation passed with simplified tool schemas, but the live editor still returned a text reply with zero calls. The editor sent an additional user-role reminder after the actual request. Correcting the message selection and reducing the available tools lowered the test input from 20,297 to about 9,400 tokens. Muse still chose a text response, so explicit file lists now use the sequence described above.
+
+In an empty benchmark folder, VS Code Agent used Muse Spark with a 100 GB target and automatic optimization. The original three-file todo prompt prohibited commands, inspection, testing and browser use. The editor recorded exactly three successful `create` operations and no other tool executions.
+
+| Editor confirmation | Elapsed since submission |
+| --- | ---: |
+| `index.html` | 1 min 46 s |
+| `styles.css` | 4 min 31 s |
+| `app.js` | 6 min 30 s |
+
+The editor reported 212 lines added and zero deletions. This checks file creation and stopping behavior. The application was neither opened nor tested. Timings include cold prompt processing and complete file generation.
+
 ## Original slot cache
 
 The installed 260.26 GB checkpoint has a 10.62 GB base and 249.645 GB of expert tensors. All eight selections per layer, quantization, routing and the output head are unchanged. The model directory stays read-only. The 100 GB setting cannot hold the full model.

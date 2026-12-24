@@ -25,6 +25,8 @@ def server_state(alias):
 
 def precision(cfg):
     q = cfg.get("quantization") or cfg.get("quantization_config") or {}
+    if cfg.get("model_type") == "deepseek_v41":
+        q = cfg.get("omlx_deepseek_v41", {}).get("quantized_modules", q)
     if isinstance(q, dict):
         bits = sorted(
             {
@@ -94,7 +96,8 @@ def show(root=None, configured=False, by_size=False):
         configured_paths.add(path)
         size, quant, check, reason = describe(path)
         state = server_state(alias)
-        rows.append((alias, state, check, size, quant, path.name))
+        name = str(path.relative_to(library)) if path.is_relative_to(library) else path.name
+        rows.append((alias, state, check, size, quant, name))
         if reason:
             errors.append(f"{alias}: {reason}")
         if check in ("compatible", "experimental"):
@@ -141,9 +144,7 @@ def show(root=None, configured=False, by_size=False):
     if downloads:
         print("\nOther downloads — no alias yet, largest first")
         table(("SUPPORT", "GB", "BITS", "PUBLISHER / CHECKPOINT"), downloads)
-        print(
-            "\nFor 'can add', choose a short alias with ./badger add ALIAS /full/path --port PORT"
-        )
+        print("\nFor 'can add', preview the alias with ./badger auto-add /full/path --dry-run")
         print("Inspect only = no adapter. GB = weight size. BITS = configured bit widths.")
     print(
         "Use ./badger list --by-size for all models together or --configured for aliases only."

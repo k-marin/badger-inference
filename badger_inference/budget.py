@@ -56,6 +56,15 @@ def report(alias):
                     ),
                 )
                 print("Mode", info.get("mode", "hybrid"))
+                if info.get("mode") == "deepseek_v41":
+                    low, high = (info.get(key, info["cap"]) for key in ("cap_min", "cap_max"))
+                    size = str(low) if low == high else f"{low}-{high}"
+                    print(f"Engram SSD {info['mapped']/GB:.2f} GB | "
+                          f"{size}/{info['count']} slots per layer | "
+                          f"expert cache {info['cached']/GB:.2f}/{info['allocated']/GB:.2f} GB")
+                    print("Expert reads", info["reads"], "| cache hits", info["hits"],
+                          "| startup target GB", info["target"])
+                    return
                 if info.get("worker_pid"):
                     print("Engine Swift", "Flash Next" if info.get("mode") == "flash-next" else "fused",
                           "| worker PID", info["worker_pid"])

@@ -22,6 +22,10 @@ def choose(store, profile, requested, gb, memory=None, *, optimize=False):
     vm = memory or psutil.virtual_memory()
     usable = min(gb * GB, vm.available, max(0, vm.total - 8 * G))
     cfg = store.cfg.get("text_config", store.cfg)
+    if store.family == "deepseek_v41":
+        from .adapters.deepseek_v41 import placement
+
+        return placement(store, requested, gb, usable)
     if store.family == "qwen4_exp":
         from .adapters.flash_next import choose_plan
 
