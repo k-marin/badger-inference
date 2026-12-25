@@ -79,6 +79,12 @@ class Store:
             from .adapters.flash_next import text_index
 
             self.index, self.ple_bytes = text_index(self.index)
+        if self.family == "inkling_mm_model":
+            self.index = {
+                k.replace("model.llm.layers.", "model.layers.", 1).replace(
+                    ".mlp.experts.", ".mlp.switch_mlp."
+                ): v for k, v in self.index.items() if k.startswith("model.llm.")
+            }
         self.total = sum(v[2] for v in self.index.values())
         self.base = sum(v[2] for k, v in self.index.items() if not EXPERT.match(k))
         self.prefixes = sorted(
@@ -126,6 +132,18 @@ class Store:
             from .adapters.deepseek_v41 import validate
 
             return validate(self)
+        if self.family == "inkling_mm_model":
+            text = self.cfg["text_config"]
+            q = self.cfg.get("quantization", {})
+            if (self.cfg.get("reap", {}).get("kept_experts") != 192
+                    or text.get("n_routed_experts") != 192
+                    or text.get("num_experts_per_tok") != 6
+                    or text.get("num_hidden_layers") != 42
+                    or q.get("bits") != 4 or q.get("group_size") != 64
+                    or q.get("recipe") != "uniform"
+                    or self.prefixes != [f"model.layers.{i}.mlp.switch_mlp." for i in range(2, 42)]
+                    or not (self.root / "chat_template.jinja").is_file()):
+                raise ValueError("Requires Inkling Small REAP25 uniform 4-bit, 192 experts")
         if not self.prefixes:
             raise ValueError("Expected stacked switch_mlp tensors")
         if not (self.root / "tokenizer.json").exists():
@@ -191,6 +209,10 @@ class Store:
             from .adapters.flash_next import validate
 
             validate(self)
+        if self.family == "inkling_mm_model" and dimensions[0] != (
+            text["hidden_size"], text["intermediate_size"]
+        ):
+            raise ValueError("Inkling expert dimensions disagree with configuration")
         return self
 
     def tensor(self, k, i=None):

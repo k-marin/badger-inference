@@ -68,9 +68,9 @@ def report(alias):
                 if info.get("worker_pid"):
                     print("Engine Swift", "Flash Next" if info.get("mode") == "flash-next" else "fused",
                           "| worker PID", info["worker_pid"])
-                if info.get("mode") in ("resident", "flash-next"):
+                if info.get("mode") in ("resident", "flash-next", "inkling-hybrid"):
                     print(
-                        "Loaded weights GB",
+                        "Allocated weight slots and base GB" if info["mode"] == "inkling-hybrid" else "Loaded weights GB",
                         round(info["weights"] / GB, 2),
                         "| startup target GB",
                         info["target"],

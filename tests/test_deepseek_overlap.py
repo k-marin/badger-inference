@@ -151,9 +151,9 @@ class Overlap(TestCase):
                   slot_of=dict(enumerate(range(100))), _ahead={})
         store = NS(vendor=NS(_moe_offload_slots=[bank]), decode_slots=((100,), 110*10**9))
         with patch.dict("os.environ", BADGER_DEEPSEEK_STAGE="1"):
-            for n in (32, 53, 2076, 2304):
+            for n in (1, 11, 31, 32, 53, 2076, 2304):
                 self.assertTrue(cache.keep_expansion(mx, store, n))
-            for n in (11, 2305, 20000):
+            for n in (0, 2305, 20000):
                 self.assertFalse(cache.keep_expansion(mx, store, n))
             bank._badger_verified = 1
             self.assertFalse(cache.keep_expansion(mx, store, 2076))

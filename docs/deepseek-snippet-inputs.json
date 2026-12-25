@@ -1,0 +1,27 @@
+[
+  {
+    "language": "Swift",
+    "prompt": "In this Swift snippet rename cents to amount. Return only the complete modified source verbatim, preserving all other whitespace, with no comments, explanation or markdown fences.\n\nstruct Entry {\n    let name: String\n    let cents: Int\n}\n\nfunc total(_ entries: [Entry]) -> Int {\n    entries.reduce(0) { $0 + $1.cents }\n}",
+    "expected": "struct Entry {\n    let name: String\n    let amount: Int\n}\n\nfunc total(_ entries: [Entry]) -> Int {\n    entries.reduce(0) { $0 + $1.amount }\n}"
+  },
+  {
+    "language": "Python",
+    "prompt": "In this Python snippet rename limit to bound. Return only the complete modified source verbatim, preserving all other whitespace, with no comments, explanation or markdown fences.\n\ndef collect(records, limit=8):\n    chosen = []\n    for record in records:\n        if record.active:\n            chosen.append(record.id)\n        if len(chosen) >= limit:\n            break\n    return chosen",
+    "expected": "def collect(records, bound=8):\n    chosen = []\n    for record in records:\n        if record.active:\n            chosen.append(record.id)\n        if len(chosen) >= bound:\n            break\n    return chosen"
+  },
+  {
+    "language": "JavaScript",
+    "prompt": "In this JavaScript snippet rename root to mount. Return only the complete modified source verbatim, preserving all other whitespace, with no comments, explanation or markdown fences.\n\nexport function draw(root, rows) {\n  root.replaceChildren();\n  for (const row of rows) {\n    const cell = document.createElement('div');\n    cell.textContent = row.title;\n    root.append(cell);\n  }\n}",
+    "expected": "export function draw(mount, rows) {\n  mount.replaceChildren();\n  for (const row of rows) {\n    const cell = document.createElement('div');\n    cell.textContent = row.title;\n    mount.append(cell);\n  }\n}"
+  },
+  {
+    "language": "Rust",
+    "prompt": "In this Rust snippet rename samples to values. Return only the complete modified source verbatim, preserving all other whitespace, with no comments, explanation or markdown fences.\n\npub fn peak(samples: &[i32]) -> Option<i32> {\n    if samples.is_empty() {\n        return None;\n    }\n    samples.iter().copied().max()\n}",
+    "expected": "pub fn peak(values: &[i32]) -> Option<i32> {\n    if values.is_empty() {\n        return None;\n    }\n    values.iter().copied().max()\n}"
+  },
+  {
+    "language": "Go",
+    "prompt": "In this Go snippet rename names to keys. Return only the complete modified source verbatim, preserving all other whitespace, with no comments, explanation or markdown fences.\n\nfunc unique(names []string) []string {\n    seen := make(map[string]bool)\n    out := []string{}\n    for _, n := range names {\n        if !seen[n] {\n            out = append(out, n)\n            seen[n] = true\n        }\n    }\n    return out\n}",
+    "expected": "func unique(keys []string) []string {\n    seen := make(map[string]bool)\n    out := []string{}\n    for _, n := range keys {\n        if !seen[n] {\n            out = append(out, n)\n            seen[n] = true\n        }\n    }\n    return out\n}"
+  }
+]

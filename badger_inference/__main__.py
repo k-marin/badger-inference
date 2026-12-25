@@ -101,6 +101,7 @@ def parser():
             q.add_argument("--vscode", action="store_true", help="register after loading")
         if cmd == "set-ram":
             q.add_argument("gb", type=int)
+            q.add_argument("--ple-shards", type=int, help="Flash Next: preload 0..128 embedding shards on restart")
         if cmd == "run":
             q.add_argument("prompt")
             q.add_argument("--tokens", type=int, default=128)
@@ -154,6 +155,8 @@ def inspect(root):
 
 def context(s, p):
     window = s.cfg.get("text_config", s.cfg).get("max_position_embeddings")
+    if s.family == "qwen4_exp" and not window:
+        window = flash_next.LEGACY_CONTEXT
     if s.family == "qwen4_exp" and (
         p["input"] + p["output"] > flash_next.MAX_CONTEXT or p["output"] > flash_next.MAX_OUTPUT
     ):
@@ -237,6 +240,11 @@ def main():
 
         return report(alias)
     if cmd == "set-ram":
+        if args.ple_shards is not None:
+            from .config import config
+            if not 0 <= args.ple_shards <= 128 or config(path_of(p))["model_type"] != "qwen4_exp":
+                raise ValueError("--ple-shards requires Flash Next and a count from 0 to 128")
+            p["ple_ram_shards"] = args.ple_shards
         p["ram_gb"] = args.gb
         validate_profiles(data)
         save(PROFILES, data)
@@ -249,8 +257,11 @@ def main():
     context(s, p)
     try:
         if cmd == "vscode":
-            print(register(alias, p, s.adapter.tools, False, args.dry_run))
+            print(register(alias, p, s.adapter.tools, False, args.dry_run, family=s.family))
         elif cmd == "verify":
+            if s.family == "inkling_mm_model":
+                from .adapters.inkling import verify
+                return verify(s)
             if s.family == "deepseek_v41":
                 from .adapters.deepseek_v41 import verify
 
@@ -321,7 +332,12 @@ def main():
 
                 s.prefill_width = width(plan.usable, p["batch"])
                 print(f"V4.1 auto prefill up to {s.prefill_width} tokens", file=sys.stderr)
-            if args.optimize and s.family != "deepseek_v41":
+            if s.family == "inkling_mm_model":
+                if getattr(args, "probe_io", False):
+                    raise ValueError("Inkling uses its own slot reader")
+                from .adapters.inkling import capacity
+                print(f"Inkling REAP25 | {capacity(s, plan)}/192 expert slots per layer", file=sys.stderr)
+            if args.optimize and s.family not in ("deepseek_v41", "inkling_mm_model"):
                 from .optimization import describe, select
                 s.policy = select(s, plan.mode, args.optimize, args.muse_draft, swift)
                 swift = s.policy.path.startswith("Swift ")
@@ -346,7 +362,8 @@ def main():
                 file=sys.stderr,
             )
             if s.family == "qwen4_exp":
-                print(f"Swift Flash Next | PLE mapped {s.ple_bytes / 1e9:.2f} GB | "
+                print(f"Swift Flash Next | PLE in RAM {s.ple_ram_bytes / 1e9:.2f} GB | "
+                      f"PLE mapped {(s.ple_bytes - s.ple_ram_bytes) / 1e9:.2f} GB | "
                       f"estimated working set {plan.resident / 1e9:.2f} GB | "
                       f"usable {plan.usable / 1e9:.2f} GB | MTP depth {s.mtp_depth}", file=sys.stderr)
             else:

@@ -65,9 +65,11 @@ python3 native/flash-next/verify_attention.py "$OLD_KERNELS" "$NEW_KERNELS"
 
 ## VS Code context and replies
 
-New Flash Next profiles reserve 28,672 tokens for input and 4,096 for replies. VS Code displays the combined window as **33K**. The Swift worker accepts up to 32,768 tokens in total and up to 8,192 generated tokens. Badger uses the profile's reply limit when a chat request omits both token limits.
+On the full Jundot checkpoint, the Swift worker and Badger now allow 65,536 total tokens. The standard profile allows 57,344 formatted input tokens and 8,192 reply tokens. The VS Code picker shows **57K** from 49,152 input plus 8,192 output. The extra 8,192 input tokens on the server absorb differences between the client estimate and the tokenized chat template, including tool schemas and tool results. No messages or tools are silently removed by this change. When neither output field is supplied, Badger uses the configured reply limit.
 
-Copilot counts its own instructions and tool definitions before contacting Badger. If it reports that these cannot fit, check for an older profile with only 8,192 input tokens. Stop the worker, set `"input": 28672` and `"output": 4096` in the `flash-next` entry of `~/.config/badger-inference/models.json`, then restart with `./badger serve flash-next --mtp-depth 4 --vscode` and start a new chat. Re-registering alone copies the current profile unchanged.
+To upgrade a 28,672 / 4,096 profile, stop that server, rebuild with `./native/flash-next/build`, and update the existing `flash-next` entry in `~/.config/badger-inference/models.json` to `"input": 57344` and `"output": 8192`. Restart with `./badger serve flash-next --mtp-depth 4 --vscode`. The worker reports its limits at startup to prevent an incompatible binary from being sent an oversized prompt. Smaller profiles still work. Checkpoints without a declared context window retain the 32,768-token cap.
+
+If VS Code still shows 33K, refresh with `./badger vscode flash-next` and reselect the model. Previously failed requests do not restart automatically. Retry the failed turn after checking which edits already completed. For a request beyond the new limits, compact the conversation or open a new chat. The server's rejection message reports actual formatted input and requested output counts.
 
 ### Agent tools
 
@@ -81,12 +83,34 @@ If literal `<tool_call>` markup appears, check that the server log reports a pos
 
 With MTP depths 2 through 6 the worker keeps one branch of token IDs and model state in memory. It searches for an exact common prefix, rewinds the attention and indexer caches, restores convolution, recurrent and n-gram state together, then processes the suffix. The MTP head needs the following token as input, so it rewinds one position further and pairs the saved feature row with the actual next token. A repeated prompt can use its saved next prediction directly.
 
-The worker keeps up to 16 intermediate checkpoints plus the end of a shared header, one longer boundary for a nested retry, a point near the end of the prompt, the prompt itself and a rolling checkpoint during generation. It records only accepted target inputs. A changed token excludes every checkpoint beyond that position. If the cache offsets disagree, the worker starts over. Restarting clears all saved state. Requests are serialized and unrelated chats can evict each other.
+The worker keeps up to 32 intermediate checkpoints plus the end of a shared header, one longer boundary for a nested retry, a point near the end of the prompt, the prompt itself and a rolling checkpoint during generation. It records only accepted target inputs. A changed token excludes every checkpoint beyond that position. If the cache offsets disagree, the worker starts over. Restarting clears the live branch. A disk checkpoint can restore long matching prefixes. Requests are serialized and unrelated chats can evict each other.
 
 * `BADGER_PREFIX_CACHE=0` disables cross-request reuse. Use this when comparing cold prompts or when prompt state should be released between requests.
 * `BADGER_PREFILL_STEP=2048` sets the maximum target prefill chunk. Accepted values range from 512 to 2048. The draft still uses up to 512 tokens. Different chunk boundaries can change floating-point rounding and occasionally the greedy continuation.
 * `BADGER_PARALLEL_ROWS=0` restores serial gathers for the mapped embedding table. Large prefill chunks use up to 64 independent token ranges. For verification blocks of two to eight positions, each token uses four disjoint ranges of hash heads so several mapped pages can be read concurrently. This scheduling change preserves the original row addresses and packed values.
 * `BADGER_PROFILE=1` adds target prefill time and MLX allocation statistics. In each `Flash prefix` line, `common` counts matching IDs, `reused` is the restored target position, `fresh` is the suffix length and `draft` is the restored MTP position. The Python expert-cache counter measures a different operation.
+
+### Restartable Flash Next prefix cache
+
+The Swift server uses one private disk checkpoint by default for strict MTP (depth 2–6). A prompt of at least 8,192 tokens can populate it. To run the configuration used for the VS Code trials, use the following command from the repository root.
+
+```sh
+BADGER_DRAFT_HEAD=shortlist BADGER_PROFILE=1 ./badger serve flash-next --mtp-depth 4 --vscode
+```
+
+The shortlist affects draft selection. Target verification remains strict. Set `BADGER_FLASH_DISK_PREFIX=0` for RAM-only reuse or `BADGER_PREFIX_CACHE=0` to disable both. Neither flag deletes prior files. Standalone worker clients without the server handshake opt in with `BADGER_FLASH_DISK_PREFIX=1`. Approximate verification disables disk reuse.
+
+The worker saves a single attention and indexer history plus shorter recurrent snapshots, including n-gram history and the last feature row. For a new long prompt it adds a boundary at the last multiple of 2,048 at least 1,024 tokens before the end, capped at 32,768. It saves after emitting the first eligible response. A queued request may wait for that write. Matching prefixes do not rewrite the file. An unrelated long chat can replace it.
+
+At launch the worker checks model file identities, sizes and timestamps, worker binary identity, draft and expert settings, prefill step, checkpoint age and SHA-256 checksum. It stages valid data before reporting ready, so include startup time when measuring launch-to-answer latency. The first matching request restores only a prefix whose token digest matches. A live checkpoint wins unless disk saves over 2,048 additional tokens. The restored draft cache trails the target by one position. The remaining suffix always runs through the model. In the first log after disk restore, `common` is the verified checkpoint length, a lower bound on the true shared prefix.
+
+**Privacy and storage.** Treat `~/Library/Caches/BadgerInference/flash-next-v1/` as sensitive. It stores model state derived from prompts and token hashes, without a plaintext transcript. It is local, user-only and unencrypted by Badger. It's independent of the SSD n-gram table. Tensor payloads are capped below 3 GB, with room needed for a temporary file during replacement. A checkpoint older than 24 hours is discarded on the next disk-enabled startup. To clear it manually, stop the server and remove that specific cache directory. Disabling the feature is appropriate on a shared account.
+
+Run the offline regression with the server stopped, using a Python environment with Transformers installed. It starts two workers sequentially, tests restart, edited and shortened prompts, and truncates only its own temporary checkpoint.
+
+```sh
+python3 native/flash-next/check_disk_prefix.py ~/.omlx/models/Jundot/Qwen3.8-Flash-Next-oQ4e-mtp
+```
 
 To test on the full checkpoint, stop the server and unload any other large model. Run this from the repository root using Badger's Python environment.
 
@@ -119,7 +143,7 @@ Restart without the variable to restore the default. The server log shows the se
 
 The default is `BADGER_EXPERTS=grouped`. With fast verification off, the router selects ten of 512 experts per position. During short verification blocks the worker places gate and up projection tiles for the same expert near one another. This helps reuse cached weights. Activations go back to their original positions, and the weighted sum still uses score order. The setting leaves the weights, vocabulary and acceptance rule unchanged. Other shapes keep the previous selection path.
 
-Use the commands below for separate launches from the repository root. Stop the previous server before each launch. The first command reproduces the original execution order. The second enables both grouped routing and the experimental draft shortlist. Omit the draft setting to use the original Q8 draft head with grouped routing.
+Use the commands below for separate launches from the repository root. Stop the previous server before each launch. The first command reproduces the original execution order. The second enables both grouped routing and the experimental draft shortlist. Use `BADGER_DRAFT_HEAD=original` to select the original Q8 draft head with grouped routing.
 
 ```sh
 BADGER_EXPERTS=original BADGER_PROFILE=1 ./badger serve flash-next --mtp-depth 4
@@ -137,7 +161,7 @@ python3 native/flash-next/verify_routes.py --kernels /path/to/mlx-swift-lm/Libra
 
 ## Profiling the worker
 
-Use one server at a time. The default draft head reads the original Q8 rows. Add `BADGER_PROFILE=1` to get a per-request breakdown on stderr for MTP depths two through six.
+Use one server at a time. The grouped, strict Flash Next server uses the shortlist by default. Set `BADGER_DRAFT_HEAD=original` for full Q8 draft selection. The standalone Swift worker still defaults to original. Add `BADGER_PROFILE=1` to get a per-request breakdown on stderr for MTP depths two through six.
 
 ```sh
 BADGER_PROFILE=1 ./badger serve flash-next --mtp-depth 4 2>flash-profile.log
@@ -174,3 +198,26 @@ python3 native/flash-next/smoke.py
 ```
 
 On a bundled oMLX install, use the Python environment selected in the root badger script. The benchmark writes flash-results.json including generated text. It uses the local profile port and key, an arithmetic warmup and three rounds of HTML todo, Swift LRU and Python CSV. Each request has a 384-token cap. Visible throughput counts retokenized output after the first chunk over the first-to-last visible interval. End-to-end time includes prompt handling and the final stream marker. These are local API tests without editor context or tools. The cap can truncate code.
+
+## Preload part of the n-gram table
+
+Run `./badger set-ram flash-next 112 --ple-shards 83` before restarting the server.
+The 112 decimal GB admission budget includes runtime headroom. The 83 shards
+add 20.75 GB (19.33 GiB) of packed weights to an approximately 70.8 GiB startup
+footprint. macOS manages physical residency. This is not a hard memory lock.
+The worker spreads the selected shards across the table, copies all three planes
+before reporting ready, and reads the remaining 45 shards from the original mapping.
+Check placement with `./badger plan flash-next` while stopped. Restore the fully
+mapped setting with `./badger set-ram flash-next 90 --ple-shards 0` and restart.
+
+### Verification and short edits
+
+For the full Flash Next checkpoint the expert down projection uses eight consecutive output features per threadgroup. Each of the eight active lanes combines its own feature in the same expert order. This reduces repeated activation loads and threadgroup count. It leaves target expert selection and MTP acceptance unchanged. To compare two kernel sources extracted from the patched MLX Swift LM checkout, run the following command in the MLX Python environment.
+
+```sh
+python3 native/flash-next/verify_down.py /path/to/old/Qwen4ExpKernels.swift /path/to/new/Qwen4ExpKernels.swift
+```
+
+The script compares FP16 outputs bit for bit across token counts, routing overlap and expert counts. Its isolated dispatch timings use repeated weights. Measure full model requests separately before drawing speed conclusions.
+
+For short user edits the RAM cache retains one previously matched tail checkpoint alongside the most recent tail. It is eligible only after a match of at least 512 tokens with at most 256 fresh positions. This protects the recurring prompt boundary from being overwritten when a new short suffix changes the next boundary. The usual exact token comparison, invalidation on earlier edits, and one-position draft shift still apply. Run `check_prefix.py` to exercise alternating edits.

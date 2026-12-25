@@ -1,5 +1,6 @@
 import Foundation
 import MLX
+import Metal
 
 // Gather only the selected PLE rows. The 128 on-disk shards are partitions of
 // one logical table, not one shard per hash head.
@@ -19,8 +20,39 @@ final class FlashRows: Sendable {
   }
   private let banks: [[Span]]
   private let rows: Int
+  let preloadCount: Int
 
-  init(_ root: URL) throws {
+  private static func readShard(_ device: MTLDevice, _ url: URL, offset: Int, length: Int) throws -> Data {
+    // Read once into the final backing storage without adding a second copy
+    // of the preloaded planes to the filesystem cache.
+    let fd = open(url.path, O_RDONLY)
+    guard fd >= 0 else { throw Failure.unsupportedLayout }
+    defer { close(fd) }
+    _ = fcntl(fd, F_NOCACHE, 1)
+    guard let buffer = device.makeBuffer(length: length, options: .storageModeShared)
+    else { throw Failure.unsupportedLayout }
+    let dst = buffer.contents()
+    do {
+      var done = 0
+      while done < length {
+        let n = pread(fd, dst.advanced(by: done), min(8 << 20, length - done),
+                      off_t(offset + done))
+        if n < 0 && errno == EINTR { continue }
+        guard n > 0 else { throw Failure.unsupportedLayout }
+        done += n
+      }
+    }
+    // Retain shared storage for the lifetime of the CPU gather view.
+    return Data(bytesNoCopy: dst, count: length, deallocator: .custom { [buffer] _, _ in
+      withExtendedLifetime(buffer) {}
+    })
+  }
+
+  init(_ root: URL, preload: Bool = true) throws {
+    guard let count = Int(ProcessInfo.processInfo.environment["BADGER_FLASH_PLE_SHARDS"] ?? "0"),
+      (0...128).contains(count) else { throw Failure.unsupportedLayout }
+    preloadCount = preload ? count : 0
+    let device = preloadCount > 0 ? MTLCreateSystemDefaultDevice() : nil
     let index = try Data(contentsOf: root.appendingPathComponent("model.safetensors.index.json"))
     guard let metadata = try JSONSerialization.jsonObject(with: index) as? [String: Any],
       let map = metadata["weight_map"] as? [String: String]
@@ -57,7 +89,17 @@ final class FlashRows: Sendable {
           offsets[0] >= 0, offsets[1] <= file.count - start, offsets[1] >= offsets[0],
           offsets[1] - offsets[0] == height * stride
         else { throw Failure.unsupportedLayout }
-        spans.append(Span(file: file, offset: start + offsets[0]))
+        let offset = start + offsets[0]
+        // Spread the selected shards across all hash heads. Copy actual packed
+        // data before readiness, so gathers hit owned RAM instead of the mapping.
+        if preload && (shard + 1) * count / 128 > shard * count / 128 {
+          guard let device else { throw Failure.unsupportedLayout }
+          let owned = try Self.readShard(device, root.appendingPathComponent(name),
+                                         offset: offset, length: height * stride)
+          spans.append(Span(file: owned, offset: 0))
+        } else {
+          spans.append(Span(file: file, offset: offset))
+        }
       }
       table.append(spans)
     }

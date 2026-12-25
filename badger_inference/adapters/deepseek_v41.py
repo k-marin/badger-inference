@@ -157,7 +157,9 @@ class ExpertProfile:
     def __init__(self, banks):
         self.banks = banks
         self.route_seconds = self.bank_seconds = 0.0
+        self.phases = [0.0] * 4 + [0, 0]
         for bank in banks:
+            bank._badger_phases = self.phases
             bank.route = self._timed(bank.route, "route_seconds")
             bank.ensure_ids = self._timed(bank.ensure_ids, "bank_seconds")
 
@@ -172,7 +174,7 @@ class ExpertProfile:
     def sample(self):
         # Avoid the one-second reporting lag in Budget.tick. No GPU fences.
         return (time.monotonic(), sum(b.misses for b in self.banks),
-                sum(b.hits for b in self.banks), self.bank_seconds, self.route_seconds)
+                sum(b.hits for b in self.banks), self.bank_seconds, self.route_seconds, *self.phases)
 
 
 class Budget:
@@ -275,6 +277,10 @@ def load(store, alias, plan, live):
         if depth:
             deepseek_cache.configure_elastic(store, model._moe_offload_slots, available)
         if (depth or lookup) and os.getenv("BADGER_DEEPSEEK_OVERLAP", "0") == "1":
+            if os.getenv("BADGER_DEEPSEEK_PREFETCH") == "1":
+                from .deepseek_ahead import NextLayer
+                store.ahead = NextLayer([layer.ffn.experts.slots
+                                         for layer in model.language_model.layers])
             print("V4.1 overlapping resident Metal projections and SSD reads", file=sys.stderr)
         if lookup:
             print(f"V4.1 verified prompt lookup up to {lookup} tokens", file=sys.stderr)

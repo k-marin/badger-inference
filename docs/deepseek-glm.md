@@ -398,6 +398,8 @@ This client alternates which mode goes first, disables lookup for both modes and
 
 ### Overlapping SSD reads with Metal
 
+See the [VS Code comparison with stock MTP, cache trials and rollback audit](deepseek-editor.md) for the latest measurements on this Mac.
+
 This opt-in profile targets the offloaded mlx-community V4.1 Flash 1214 conversion with the resident DSpark head. Use the command below to prioritize generation throughput. For the fastest measured short Agent chats, change `BADGER_DEEPSEEK_ELASTIC=1` to `BADGER_DEEPSEEK_ELASTIC=0`. Run one instance at a time. Stop the previous server first. Build the local reader once if `native/.build-muse/rows.dylib` is missing.
 
 ```sh

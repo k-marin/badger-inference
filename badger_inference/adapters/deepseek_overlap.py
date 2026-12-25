@@ -1,6 +1,9 @@
 """Overlap Metal work for resident experts with disjoint SSD slot fills."""
 
 from functools import lru_cache
+import time
+
+from .deepseek_io import reader_fd
 
 
 def swap(source, old, new):
@@ -75,7 +78,7 @@ def spans(bank):
                 if (field not in fields or a.key != b.key or a.fd != b.fd
                         or a.nbytes != b.nbytes or b.offset != a.offset + (count - 1)*a.nbytes):
                     return None
-                layout.append((proj, field, (a.fd, a.offset, a.nbytes*count, None, (count,))))
+                layout.append((proj, field, (reader_fd(bank.plan, a.fd), a.offset, a.nbytes*count, None, (count,))))
         if len(layout) != 6 or sum(x[2][2] for x in layout) != bank.expert_bytes*count:
             return None
         bank._badger_layout = layout
@@ -92,6 +95,11 @@ def fill(bank, flat, needed, launch, sync, reader, fallback):
     """
     from badger_inference.muse_io import read_rows
 
+    ahead = getattr(bank, "_badger_ahead", None)
+    staged = ahead.observe(bank, flat, needed, reader) if ahead else None
+    phases = getattr(bank, "_badger_phases", None)
+    if phases is not None:
+        start = time.perf_counter()
     slots = bank.slot_of
     misses = [i for i in needed if i not in slots]
     if not 1 <= len(misses) <= 24 or bank._ahead or not bank._views_current():
@@ -109,10 +117,32 @@ def fill(bank, flat, needed, launch, sync, reader, fallback):
         for e in misses:
             slot = bank.free.pop() if bank.free else slots.pop(bank._victim(protected))
             jobs.append((e, slot))
+        if phases is not None:
+            reserved = time.perf_counter()
         sync()
+        if phases is not None:
+            fenced = time.perf_counter()
         mapped = {e: ~slot for e, slot in jobs}
         launch([slots[i] if i in slots else mapped[i] for i in flat])
-        read_rows(reader, *parts, jobs)
+        if phases is not None:
+            queued = time.perf_counter()
+        demand = jobs
+        if staged is not None:
+            row, buffers = staged
+            dest = ~mapped[row]
+            for view, data in zip(parts[1], buffers, strict=True):
+                view[dest:dest+1] = data
+            demand = [(e, slot) for e, slot in jobs if e != row]
+            ahead.used += 1
+        if demand:
+            read_rows(reader, *parts, demand)
+        if phases is not None:
+            phases[0] += reserved - start
+            phases[1] += fenced - reserved
+            phases[2] += queued - fenced
+            phases[3] += time.perf_counter() - queued
+            phases[4] += 1
+            phases[5] += len(demand)
     except BaseException:
         try:
             sync()

@@ -3,16 +3,36 @@
 PLE = "model.layers.1.ple.ple_embedding.ngram_embedding.shards."
 # Mirror the request bounds in native/flash-next/main.swift. The checkpoint
 # advertises a larger context than this worker accepts.
-MAX_CONTEXT = 32768
+MAX_CONTEXT = 65536
+LEGACY_CONTEXT = 32768
 MAX_OUTPUT = 8192
 
 
 def profile_limits(cfg, output=None):
     text = cfg.get("text_config", cfg)
-    window = min(text.get("max_position_embeddings") or MAX_CONTEXT, MAX_CONTEXT)
+    window = min(text.get("max_position_embeddings") or LEGACY_CONTEXT, MAX_CONTEXT)
     if output is None:
-        output = min(4096, window // 4)
+        output = MAX_OUTPUT if window == MAX_CONTEXT else min(4096, window // 4)
     return window - output, output
+
+
+def editor_input(limit):
+    # The client estimates history and tools before we apply the native
+    # template. Keep space for those differences in the 64K profile.
+    return min(limit, MAX_CONTEXT - MAX_OUTPUT - 8192)
+
+
+def check_worker(ready, window, shards=0):
+    if shards:
+        if ready != f"ready {MAX_CONTEXT} {MAX_OUTPUT} ple={shards}":
+            raise ValueError("Flash Next preload not confirmed. Rebuild the Swift worker.")
+        return
+    # Older workers only say "ready". Sending one a longer request would
+    # terminate the subprocess, so reject mismatched builds during startup.
+    if ready == "ready" and window <= LEGACY_CONTEXT:
+        return
+    if ready != f"ready {MAX_CONTEXT} {MAX_OUTPUT}":
+        raise ValueError("Rebuild the Flash Next worker with ./native/flash-next/build")
 
 
 def text_index(index):
@@ -70,7 +90,12 @@ def choose_plan(store, profile, requested, gb, usable):
         raise ValueError("Use --mode auto for Swift Flash Next with mapped PLE")
     # Full KV plus QSA metadata and staging, with headroom for compiled graphs.
     kv = 4 * 2 * 256 * 12 * (profile["input"] + profile["output"])
-    need = store.total - store.ple_bytes + kv + 12 * G
+    shards = profile.get("ple_ram_shards", 0)
+    if type(shards) is not int or not 0 <= shards <= 128:
+        raise ValueError("Expected 0 to 128 resident PLE shards")
+    store.ple_ram_shards = shards
+    store.ple_ram_bytes = (store.ple_bytes // 128) * shards
+    need = store.total - store.ple_bytes + store.ple_ram_bytes + kv + 12 * G
     if usable < need:
         raise MemoryError(
             f"Flash Next needs {need / GB:.2f} GB, usable {usable / GB:.2f} GB"

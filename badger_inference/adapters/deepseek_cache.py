@@ -131,6 +131,11 @@ def configure_elastic(store, banks, available):
     average = sum(initial) // len(initial)
     if not 90 <= average <= 116 or tuple(capacities(average)) != initial:
         return
+    requested = os.getenv("BADGER_DEEPSEEK_WARM_ROWS")
+    if requested is not None:
+        if not requested.isdecimal() or not 1 <= int(requested) <= 12:
+            raise ValueError("BADGER_DEEPSEEK_WARM_ROWS must be 1..12")
+        store.warm_rows = int(requested)
     store.decode_slots = initial, int(available)
     for bank in banks:
         bank._badger_base = bank.capacity
@@ -139,7 +144,7 @@ def configure_elastic(store, banks, available):
 def keep_expansion(mx, store, length):
     """A verified warm suffix fits alongside the larger banks and scratch."""
     policy = getattr(store, "decode_slots", None)
-    if (policy is None or not 32 <= length <= 2304
+    if (policy is None or not 1 <= length <= 2304
             or os.getenv("BADGER_DEEPSEEK_STAGE", "0") != "1"):
         return False
     initial, limit = policy
@@ -181,8 +186,12 @@ def adjust(mx, store, log, *, decode):
     else:
         # The short path including prompt staging peaked 4.1 GB above
         # baseline. Keep 6 GB free for context and resize temporaries.
-        headroom = limit - mx.get_active_memory() - 6 * 10**9
-        extra = min(12, headroom // (row * len(banks)))
+        requested = getattr(store, "warm_rows", None)
+        # A capped warm cache must also pass keep_expansion on the next
+        # suffix. Leave an extra 250 MB for snapshots and cache growth.
+        reserve = 6_750_000_000 if requested is not None else 6_000_000_000
+        headroom = limit - mx.get_active_memory() - reserve
+        extra = min(requested or 12, headroom // (row * len(banks)))
         if extra < 1:
             return
         target = tuple(capacities(sum(initial) // len(banks) + extra))
@@ -214,3 +223,34 @@ def adjust(mx, store, log, *, decode):
     mx.clear_cache()
     log(f"V4.1 resized to {sum(target)} slots | active MLX {mx.get_active_memory()/1e9:.2f} GB "
         f"| peak {mx.get_peak_memory()/1e9:.2f} GB")
+
+
+class IdleResidency:
+    """Briefly keep Metal active between adjacent editor calls on the serving thread."""
+
+    def __init__(self, seconds):
+        if not seconds.isdecimal() or not 0 <= int(seconds) <= 120:
+            raise ValueError("BADGER_DEEPSEEK_WARM_SECONDS must be 0..120")
+        self.seconds = int(seconds)
+        self.until = self.last = 0.0
+
+    def arm(self, now):
+        self.last = now
+        self.until = now + self.seconds
+
+    def poll(self, mx, now, log):
+        # Do not wake a machine that slept, or rewire weights after a long
+        # pause. Only an actual generation can extend the deadline.
+        if now >= self.until or now - self.last > 1.75:
+            self.until = 0.0
+            return
+        if now - self.last < 0.8:
+            return
+        self.last = now
+        try:
+            # No sampling, KV updates, model inputs or expert reads. Dispatch
+            # on the serial server loop so it cannot race a request.
+            mx.eval(mx.arange(32, stream=mx.gpu))
+        except RuntimeError as exc:
+            self.until = self.seconds = 0
+            log(f"V4.1 disabled idle residency after Metal error {exc}")

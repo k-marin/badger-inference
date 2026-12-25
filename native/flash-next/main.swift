@@ -5,6 +5,9 @@ import MLXLLM
 import MLXLMCommon
 import Metal
 
+private let contextLimit = 65_536
+private let outputLimit = 8_192
+
 private struct Command: Decodable {
   let prompt: [Int32]
   let count: Int
@@ -39,10 +42,41 @@ private final class FlashPrefix {
     let last: MLXArray
     let next: Int32?
   }
-  enum Slot: Hashable { case chunk(Int), shared, nested, tail, prompt, generated }
+  enum Slot: Hashable { case chunk(Int), shared, nested, anchor, tail, prompt, generated }
   let step: Int
 
-  init(step: Int) { self.step = step }
+  private let disk: PrefixDisk?
+  init(step: Int, root: URL) {
+    self.step = step
+    disk = PrefixDisk(root: root, step: step)
+    log("Flash disk prefix enabled=\(disk != nil)")
+  }
+
+  // Split at the last full 2K boundary before the client-specific tail.
+  // A learned exact common prefix always takes precedence.
+  func boundary(_ n: Int, total: Int) -> Int {
+    if sharedEnd > n { return sharedEnd - n }
+    guard disk != nil, n == 0, total >= 8192 else { return 0 }
+    return min(32768, (total - 1024) / 2048 * 2048)
+  }
+
+  func persist(_ prompt: [Int32]) {
+    guard let disk, prompt.count >= 8192, disk.match(prompt, above: 0) == nil else { return }
+    let candidates = points.values.filter { $0.length <= min(prompt.count - 1, 32768) }
+    var selected = [PrefixDisk.Snapshot]()
+    for limit in [32768, min(32768, (prompt.count - 1024) / 2048 * 2048), 20480, 16384, 12288, 8192] {
+      if let p = candidates.filter({ $0.length <= limit }).max(by: { $0.length < $1.length }),
+         p.length >= 4096, selected.last.map({ $0.n - p.length >= 768 }) ?? true {
+        selected.append((p.length, p.layers, p.last))
+      }
+    }
+    guard !selected.isEmpty else { return }
+    let start = ProcessInfo.processInfo.systemUptime
+    do {
+      try disk.save(prompt, points: selected, target: target, draft: draft)
+      log("Flash disk saved \(selected.map { $0.n }) in \(ProcessInfo.processInfo.systemUptime - start)s")
+    } catch { log("Flash disk save skipped: \(error)") }
+  }
 
   let enabled = ProcessInfo.processInfo.environment["BADGER_PREFIX_CACHE"] != "0"
   private(set) var sharedEnd = 0
@@ -89,11 +123,39 @@ private final class FlashPrefix {
       sharedEnd = enabled && common - used >= 128 && prompt.count - common >= 256 ? common : 0
       log("Flash prefix prompt=\(prompt.count) common=\(common) reused=\(used) fresh=\(prompt.count - used) draft=\(max(0, used - 1))")
     }
+    // Prefer a live point unless loading disk would save a substantial prefill.
+    if let disk, let n = disk.match(prompt, above: best.map { $0.length + 2048 } ?? 0) {
+      let start = ProcessInfo.processInfo.systemUptime
+      do {
+        let restored = try disk.restore(n, target: model.newCache(parameters: nil),
+                                        draft: head.badgerCache())
+        reset()
+        target = restored.target
+        draft = restored.draft
+        used = n
+        common = n
+        save(.shared, at: n, streams: restored.last)
+        log("Flash disk restored \(n) in \(ProcessInfo.processInfo.systemUptime - start)s")
+        return points[.shared]
+      } catch {
+        disk.invalidate()
+        log("Flash disk miss: \(error)")
+      }
+    }
     // Draft position i consumes target feature i and token i+1. The old
     // successor of the last matched token may belong to another branch.
     if let point = best, rewind(target, to: point.length), rewind(draft, to: point.length - 1) {
       used = point.length
       points = points.filter { $0.value.length <= used }
+      // A short edit can replace .tail with a point inside the new text.
+      // Keep one proven boundary across successive edits to the same header.
+      // Point copies retain existing arrays, and the length filter above
+      // drops the anchor as soon as any earlier token changes.
+      if used >= 512 && prompt.count - used <= 256 && common < prompt.count,
+        points[.tail]?.length == used,
+        points[.anchor].map({ used - $0.length >= 256 }) ?? true {
+        points[.anchor] = point
+      }
       for (i, saved) in point.layers { target[i] = saved.copy() }
       return point
     }
@@ -119,8 +181,8 @@ private final class FlashPrefix {
 
   func chunk(_ n: Int, streams: MLXArray) {
     guard enabled else { return }
-    // At most 16 coarse positions plus five dedicated slots at 32K.
-    if n == sharedEnd {
+    // At most 16 coarse positions plus six dedicated slots at 32K.
+    if n == sharedEnd || (n > 0 && n == boundary(0, total: tokens.count)) {
       // A tool retry can introduce a second shared boundary inside a
       // conversation. Preserve the shorter system header for the next chat.
       let nested = points[.shared].map { $0.length < n } ?? false
@@ -184,7 +246,7 @@ private func speculate(
     let ids = MLXArray(Array(req.prompt.dropFirst(n))).reshaped(1, -1)
     let (first, features, _) = try model.badgerForward(
       ids, target, prefill: true, step: prefix.step,
-      boundary: max(0, prefix.sharedEnd - n)
+      boundary: prefix.boundary(n, total: req.prompt.count)
     ) { end, streams in
       prefix.chunk(n + end, streams: streams)
     }
@@ -362,8 +424,8 @@ private func serve(_ root: URL) throws {
   try config.validateModelConfiguration()
   Memory.cacheLimit = 512 * 1024 * 1024
   let model = Qwen4ExpModel(config)
-  let rows = try FlashRows(root)
-  model.badgerBack(rows.gather)
+  // Tell the weight loader to skip PLE tensors before loading the target.
+  model.badgerBack(try FlashRows(root, preload: false).gather)
   try loadWeights(
     modelDirectory: root, model: model, perLayerQuantization: quant,
     excludedComponents: [.vision], embeddingStorage: .resident)
@@ -391,14 +453,23 @@ private func serve(_ root: URL) throws {
   head.train(false)
   try head.validateCompatibility(with: model)
   log("Flash Next with MTP \(Memory.activeMemory), peak \(Memory.peakMemory)")
-  let prefix = FlashPrefix(step: step)
+  let rows = try FlashRows(root)
+  log("Flash PLE RAM shards \(rows.preloadCount)/128, bytes \(rows.preloadCount * 250_001_200)")
+  model.badgerBack(rows.gather)
+  let prefix = FlashPrefix(step: step, root: root)
   log("Flash prefix cache enabled=\(prefix.enabled)")
-  emit("ready")
+  // Preserve the original handshake for direct worker clients.
+  if ProcessInfo.processInfo.environment["BADGER_FLASH_REPORT_LIMITS"] == "1" {
+    let extra = rows.preloadCount > 0 ? " ple=\(rows.preloadCount)" : ""
+    emit("ready \(contextLimit) \(outputLimit)\(extra)")
+  } else {
+    emit("ready")
+  }
   while let line = readLine() {
     if line == "cancel" { continue }
     let req = try JSONDecoder().decode(Command.self, from: Data(line.utf8))
-    guard !req.prompt.isEmpty, req.count > 0, req.count <= 8192,
-      req.prompt.count + req.count <= 32768, (0...6).contains(req.depth),
+    guard !req.prompt.isEmpty, req.count > 0, req.count <= outputLimit,
+      req.prompt.count <= contextLimit - req.count, (0...6).contains(req.depth),
       req.prompt.allSatisfy({ $0 >= 0 && $0 < model.vocabularySize })
     else { throw AdapterError.request }
     let params = GenerateParameters(maxTokens: req.count, temperature: 0)
@@ -419,6 +490,7 @@ private func serve(_ root: URL) throws {
       )
     }
     emit("done")
+    if req.depth > 1 { prefix.persist(req.prompt) }
   }
 }
 private func main() async throws {

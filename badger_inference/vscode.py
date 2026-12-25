@@ -23,7 +23,7 @@ def token(alias):
     return value
 
 
-def register(alias, p, tools, remove=False, dry=False, path=CODE):
+def register(alias, p, tools, remove=False, dry=False, path=CODE, *, family=None):
     if path.is_symlink():
         raise ValueError("Refusing to replace a symlink")
     original = path.read_bytes() if path.exists() else None
@@ -44,6 +44,11 @@ def register(alias, p, tools, remove=False, dry=False, path=CODE):
         groups.remove(matches[0])
     else:
         key = "preview" if dry else token(alias)
+        max_input = p["input"]
+        if family == "qwen4_exp":
+            from .adapters.flash_next import editor_input
+
+            max_input = editor_input(max_input)
         entry = dict(
             id=alias,
             name=alias + " (Badger)",
@@ -51,7 +56,7 @@ def register(alias, p, tools, remove=False, dry=False, path=CODE):
             vision=False,
             toolCalling=tools,
             streaming=True,
-            maxInputTokens=p["input"],
+            maxInputTokens=max_input,
             maxOutputTokens=p["output"],
             requestHeaders={"X-Badger-Key": key},
         )

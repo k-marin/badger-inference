@@ -65,5 +65,5 @@ class Traffic(unittest.TestCase):
         profile = v41.ExpertProfile([bank])
         with patch.object(v41.time, "perf_counter", side_effect=[1, 3, 6, 8]):
             self.assertEqual(bank.route([1, 2, 3]), [1, 2, 3])
-        self.assertEqual(profile.sample()[1:], (2, 4, 3, 7))
-        self.assertEqual(profile.sample()[1:], (2, 4, 3, 7))
+        self.assertEqual(profile.sample()[1:5], (2, 4, 3, 7))
+        self.assertEqual(profile.sample()[1:5], (2, 4, 3, 7))

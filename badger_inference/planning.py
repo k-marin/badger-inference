@@ -18,9 +18,35 @@ class Plan:
     reason: str
 
 
+def flash_available(vm, stats):
+    """Estimate reclaimable file cache without adding inactive pages twice."""
+    import re
+
+    page = re.search(r"page size of (\d+) bytes", stats)
+    files = re.search(r"File-backed pages:\s+(\d+)", stats)
+    if not page or not files:
+        return vm.available
+    # Leave 3 GiB of file pages alone in addition to the 12 GiB runtime reserve.
+    cache = int(page[1]) * int(files[1])
+    return max(vm.available, vm.free + cache - 3 * G)
+
+
 def choose(store, profile, requested, gb, memory=None, *, optimize=False):
     vm = memory or psutil.virtual_memory()
-    usable = min(gb * GB, vm.available, max(0, vm.total - 8 * G))
+    available = vm.available
+    if memory is None and store.family == "qwen4_exp" and profile.get("ple_ram_shards"):
+        import subprocess
+        import sys
+
+        if sys.platform == "darwin":
+            from .budget import pressure
+            if pressure() == 1:
+                try:
+                    stats = subprocess.check_output(["/usr/bin/vm_stat"], text=True, timeout=2)
+                    available = flash_available(vm, stats)
+                except (OSError, subprocess.SubprocessError):
+                    pass
+    usable = min(gb * GB, available, max(0, vm.total - 8 * G))
     cfg = store.cfg.get("text_config", store.cfg)
     if store.family == "deepseek_v41":
         from .adapters.deepseek_v41 import placement

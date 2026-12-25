@@ -529,7 +529,7 @@ index d89a6070..a509d9c8 100644
                  skipped: special - first)
              draftHeadCache = head
 diff --git a/Libraries/MLXLMCommon/Models/Qwen4ExpKernels.swift b/Libraries/MLXLMCommon/Models/Qwen4ExpKernels.swift
-index 79bd65e9..98eb6d5e 100644
+index 79bd65e9..8ee2f2c8 100644
 --- a/Libraries/MLXLMCommon/Models/Qwen4ExpKernels.swift
 +++ b/Libraries/MLXLMCommon/Models/Qwen4ExpKernels.swift
 @@ -65,7 +65,7 @@ private final class Qwen4ExpKernels: Sendable {
@@ -727,6 +727,21 @@ index 79bd65e9..98eb6d5e 100644
          // Rows 2u and 2u + 1 of one expert's gate and up projections.
          int slot = unit / (I / 2);
          int i = (unit % (I / 2)) * 2;
+@@ -998,12 +1044,12 @@ private let moeExpertsUpSource = """
+     """
+
+ /// One token's expert down rows (mlx's gather_qmv_fast and qmv_fast), then the combine of
+-/// ``moeCombineSource`` and the inject of ``moeCombineInjectStore``. A threadgroup per 4
++/// ``moeCombineSource`` and the inject of ``moeCombineInjectStore``. A threadgroup per 8
+ /// features, a simdgroup per expert.
+ private let moeExpertsDownSource = """
+         constexpr int V = 16;
+         constexpr int BLOCK = V * 32;
+-        constexpr int F = 4;
++        constexpr int F = 8;
+         constexpr int RW = I / 2;
+         constexpr int RG = I / GS;
+         threadgroup T rows_tg[K + 1][F];
 @@ -1021,13 +1067,27 @@ private let moeExpertsDownSource = """
  
          // Simdgroup j: rows f0 to f0 + F - 1 of routed expert j's down projection, or of the
@@ -736,7 +751,8 @@ index 79bd65e9..98eb6d5e 100644
          const device uint8_t* w = (const device uint8_t*)(j < K ? dw : sdw) + row * RW;
          const device T* sc = (j < K ? ds : sds) + row * RG;
          const device T* bi = (j < K ? db : sdb) + row * RG;
-         float parts[F] = {0, 0, 0, 0};
+-        float parts[F] = {0, 0, 0, 0};
++        float parts[F] = {};
          thread float x_thread[V];
 -        for (int k = 0; k < I; k += BLOCK) {
 +        if (j == K) {
@@ -757,7 +773,16 @@ index 79bd65e9..98eb6d5e 100644
              float sum = load_vector4_from<T, V>(act + j * I + k + lane * V, x_thread);
              int g = (k + lane * V) / GS;
              int o = (k + lane * V) / 2;
-@@ -1048,17 +1108,17 @@ private let moeExpertsDownSource = """
+@@ -1041,27 +1101,29 @@ private let moeExpertsDownSource = """
+             if (lane == 0) rows_tg[j][r] = static_cast<T>(total);
+         }
+         threadgroup_barrier(mem_flags::mem_threadgroup);
+-        if (j != 0 || lane != 0) return;
++        // Each lane combines one feature, preserving the reduction order.
++        if (j != 0 || lane >= F) return;
+
+         float maxval = Limits<float>::finite_min;
+         for (int j = 0; j < K; j++) {
              maxval = (maxval < logits[j]) ? logits[j] : maxval;
          }
          float e[K];
@@ -778,8 +803,13 @@ index 79bd65e9..98eb6d5e 100644
 +        for (int l = 1; l < (K + 3) / 4; l++) total += lanes[l];
          float inv = 1 / total;
  
-         for (int r = 0; r < F; r++) {
-@@ -1111,15 +1171,15 @@ struct Qwen4ExpMoEDecodeWeights {
+-        for (int r = 0; r < F; r++) {
++        {
++            int r = lane;
+             int f = f0 + r;
+             float acc = 0.0f;
+             for (int j = 0; j < K; j++) {
+@@ -1111,15 +1173,15 @@ struct Qwen4ExpMoEDecodeWeights {
                      && $0.scales.dtype == dtype && $0.biases?.dtype == dtype
              }),
              linears.allSatisfy({
@@ -798,7 +828,7 @@ index 79bd65e9..98eb6d5e 100644
              up.outputDims == intermediate, down.inputDims == intermediate,
              down.outputDims == hidden, sharedGate.shape == (intermediate, hidden),
              sharedUp.shape == (intermediate, hidden), sharedDown.shape == (hidden, intermediate),
-@@ -1144,7 +1204,8 @@ func qwen4ExpSupportsMoEDecode(
+@@ -1144,7 +1206,8 @@ func qwen4ExpSupportsMoEDecode(
      let hidden = x.dim(-1)
      let tokens = x.size / Swift.max(hidden, 1)
      return runsDecodeKernels(x.dtype) && tokens <= qwen4ExpKernelRows
@@ -808,7 +838,7 @@ index 79bd65e9..98eb6d5e 100644
          && logits.size == indices.size && logits.dtype == .float32
          && indices.dtype == .uint32 && hyper.dtype == x.dtype && inject.dtype == x.dtype
          && hyper.size == x.size * streams && inject.size == tokens * streams && hidden % 8 == 0
-@@ -1156,6 +1217,7 @@ func qwen4ExpSupportsMoEDecode(
+@@ -1156,6 +1219,7 @@ func qwen4ExpSupportsMoEDecode(
  /// - Returns: the streams `hyper` with the MoE output injected, as
  ///   ``qwen4ExpMoECombine(sorted:inverseOrder:logits:sharedGate:shared:residual:)`` gives them.
  func qwen4ExpMoEDecode(
@@ -816,7 +846,7 @@ index 79bd65e9..98eb6d5e 100644
      _ x: MLXArray, indices: MLXArray, logits: MLXArray, weights: Qwen4ExpMoEDecodeWeights,
      hyper: MLXArray, inject: MLXArray, streams: Int
  ) -> MLXArray {
-@@ -1175,9 +1237,10 @@ func qwen4ExpMoEDecode(
+@@ -1175,9 +1239,10 @@ func qwen4ExpMoEDecode(
              weights.sharedGate.weight, weights.sharedGate.scales, weights.sharedGate.biases!,
              weights.sharedUp.weight, weights.sharedUp.scales, weights.sharedUp.biases!,
              weights.sharedExpertGate.weight, weights.sharedExpertGate.scales,
@@ -829,7 +859,16 @@ index 79bd65e9..98eb6d5e 100644
          grid: (64 * ((units + 1) / 2), tokens, 1),
          threadGroup: (64, 1, 1),
          outputShapes: [[tokens * (k + 1) * intermediate], [tokens]],
-@@ -1278,21 +1341,29 @@ private let qsaPartialsSource = """
+@@ -1193,7 +1258,7 @@ func qwen4ExpMoEDecode(
+             ("T", dtype), ("K", k), ("D", hidden), ("I", intermediate), ("GS", groupSize),
+             ("G", streams),
+         ],
+-        grid: (32 * (k + 1) * (hidden / 4), tokens, 1),
++        grid: (32 * (k + 1) * (hidden / 8), tokens, 1),
+         threadGroup: (32 * (k + 1), 1, 1),
+         outputShapes: [[hyper.size]],
+         outputDTypes: [dtype])[0].reshaped(hyper.shape)
+@@ -1278,21 +1343,29 @@ private let qsaPartialsSource = """
          float acc[P];
          for (int i = 0; i < P; i++) acc[i] = 0;
          int end = min(L, (chunk + 1) * CH);
@@ -874,7 +913,7 @@ index 79bd65e9..98eb6d5e 100644
          }
          if (lane == 0) {
              pm[out] = m;
-@@ -1442,3 +1513,157 @@ func qwen4ExpRouterLogits(_ x: MLXArray, weight: MLXArray) -> MLXArray {
+@@ -1442,3 +1515,157 @@ func qwen4ExpRouterLogits(_ x: MLXArray, weight: MLXArray) -> MLXArray {
          outputShapes: [Array(x.shape.dropLast()) + [experts]],
          outputDTypes: [.float32])[0]
  }

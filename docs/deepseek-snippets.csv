@@ -1,0 +1,11 @@
+engine,language,seconds,first_s,exact,stop,done
+stock,Swift,9.3768,5.5556,True,stop,True
+stock,Python,10.1362,4.9497,True,stop,True
+stock,JavaScript,9.0995,4.6532,True,stop,True
+stock,Rust,8.9193,4.782,True,stop,True
+stock,Go,9.6462,4.6641,True,stop,True
+badger,Swift,11.9686,8.6662,True,stop,True
+badger,Python,8.124,5.075,True,stop,True
+badger,JavaScript,8.0096,4.904,True,stop,True
+badger,Rust,7.5438,5.0366,True,stop,True
+badger,Go,8.5136,5.239,True,stop,True

@@ -26,7 +26,9 @@ class FlashNext(unittest.TestCase):
     @patch("badger_inference.onboard.next_port", return_value=18107)
     def test_profile_window(self, _port):
         for window, expected in (
-            (262144, (28672, 4096)),
+            (262144, (57344, 8192)),
+            (65536, (57344, 8192)),
+            (32768, (28672, 4096)),
             (None, (28672, 4096)),
             (8192, (6144, 2048)),
         ):
@@ -37,6 +39,30 @@ class FlashNext(unittest.TestCase):
                 context(self.s, profile)
                 with self.assertRaises(ValueError):
                     context(self.s, dict(profile, input=profile["input"] + 1))
+
+    def test_extended_worker_handshake(self):
+        from badger_inference.adapters.flash_next import check_worker
+
+        check_worker("ready", 32768)
+        check_worker("ready 65536 8192", 65536)
+        for reply in ("ready", "ready 32768 8192", "ready 65536 4096", "error"):
+            with self.assertRaisesRegex(ValueError, "Rebuild"):
+                check_worker(reply, 65536)
+
+    def test_flash_editor_reserve(self):
+        import json
+        import tempfile
+        from badger_inference import vscode
+
+        p = dict(input=57344, output=8192, port=18107)
+        with tempfile.TemporaryDirectory() as tmp, patch.object(vscode, "HOME", Path(tmp)):
+            path = Path(tmp) / "picker.json"
+            for family, size in [("qwen4_exp", 49152), ("qwen3_next", 57344)]:
+                vscode.register("demo", p, True, path=path, family=family)
+                row = json.loads(path.read_text())[0]["models"][0]
+                self.assertEqual((row["maxInputTokens"], row["maxOutputTokens"]), (size, 8192))
+                self.assertTrue(row["toolCalling"])
+        self.assertEqual(p["input"], 57344)
 
     def test_output_bound(self):
         context(self.s, dict(input=24576, output=8192, batch=512))
@@ -49,6 +75,28 @@ class FlashNext(unittest.TestCase):
         self.assertEqual(p.resident, 75 * GB + 12 * G + 24576 * 10240)
         with self.assertRaises(MemoryError):
             choose(self.s, self.p, "auto", 75, self.vm)
+
+    def test_flash_available(self):
+        from badger_inference.planning import flash_available
+        vm = SimpleNamespace(free=80 * G, available=98 * G)
+        stats = "page size of 16384 bytes\nFile-backed pages: 2097152."
+        self.assertEqual(flash_available(vm, stats), 109 * G)
+        self.assertEqual(flash_available(vm, ""), vm.available)
+
+    def test_preloaded_shards(self):
+        from badger_inference.adapters.flash_next import check_worker
+        p = dict(self.p, ple_ram_shards=83)
+        vm = SimpleNamespace(total=128 * G, available=120 * GB)
+        plan = choose(self.s, p, "auto", 112, vm)
+        self.assertEqual(self.s.ple_ram_bytes, 83 * 250000000)
+        self.assertEqual(plan.resident, 95750000000 + 12 * G + 24576 * 10240)
+        with self.assertRaises(MemoryError):
+            choose(self.s, p, "auto", 90, vm)
+        with self.assertRaises(ValueError):
+            choose(self.s, dict(p, ple_ram_shards=129), "auto", 112, vm)
+        check_worker("ready 65536 8192 ple=83", 65536, 83)
+        with self.assertRaises(ValueError):
+            check_worker("ready 65536 8192", 65536, 83)
 
     def test_no_expert_paging(self):
         with self.assertRaises(ValueError):

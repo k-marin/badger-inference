@@ -55,6 +55,8 @@ def suggest(store, data, alias=None, gb=100):
         window = store.cfg["text_config"]["max_position_embeddings"]
         output = min(4096, window // 4)
         input_tokens = min(45056, window - output)
+    elif getattr(store, "family", None) == "inkling_mm_model":
+        input_tokens, output = 28672, 4096
     elif getattr(store, "family", None) == "qwen4_exp":
         input_tokens, output = flash_next.profile_limits(store.cfg)
     else:

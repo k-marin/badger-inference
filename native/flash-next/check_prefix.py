@@ -65,6 +65,8 @@ def main():
             assert draft == max(0, used - 1)
             if reuse == "partial":
                 assert 0 < used < len(prompt), label
+            elif reuse == "near":
+                assert used > 0 and fresh <= 256, (label, used, fresh)
             elif reuse == "generated":
                 assert used > len(p), label
             elif reuse == "shared":
@@ -119,6 +121,17 @@ def main():
                 assert "42" in tok.decode(run("nested", retry, reuse="partial"))
                 variant = chat(middle + "Retry.\n" + question)
                 assert "42" in tok.decode(run("nested-replay", variant, reuse="shared"))
+        # Alternate short edits that move the newest tail beyond the common
+        # header. The older proven boundary must remain usable on each turn.
+        run("reset", [42, 43], 1)
+        header = "Static tool description and example.\n" * 480
+        seed = chat(header + "Reply with 56.")
+        run("short-seed", seed, 8)
+        for i in range(4):
+            q = chat(header + ("Extra context. " * (26 + i)) +
+                     "What is 7 times 8? Reply in digits only.")
+            run("short-edit", q, 8, reuse="near")
+            run("short-return", seed, 8, reuse="near")
         print("Prefix checks passed")
 
 

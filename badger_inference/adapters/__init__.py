@@ -14,6 +14,9 @@ class Adapter:
 
 
 ADAPTERS = {
+    "inkling_mm_model": Adapter(
+        "badger_inference.adapters.inkling", batch=1024, tools=True, tested=True
+    ),
     "deepseek_v41": Adapter(
         "badger_inference.adapters.deepseek_v41", component="ffn", batch=512, tools=True, tested=True
     ),

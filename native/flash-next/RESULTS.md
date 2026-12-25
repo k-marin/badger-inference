@@ -323,3 +323,48 @@ The final paired-row experiment also shortened the draft vocabulary from 65,536 
 ## Validation
 
 The Badger suite passed all 28 tests. The expert-bank loader matched the reference on the first and cached reads. The installed service passed five short-answer checks including passphrase recall after 2,528 input tokens and another arithmetic request after the long prompt. A separate Python function response parsed with Python's AST parser. Generated code was not executed. Exact parity with oMLX and full-context behavior remain unverified.
+
+## Persistent prefix replay in VS Code, 25 December 2026
+
+Jundot Qwen3.8 Flash Next oQ4e MTP, strict depth four, grouped experts, draft shortlist, all 128 n-gram shards SSD-backed. The three-file todo request used the same folder path in separate VS Code Agent chats. Previous outputs were moved aside before each run. The timer starts before invoking the VS Code chat CLI and stops at the third file write. Server TTFT starts when generation begins. Decode rate divides total generated tokens after each call's first by total decode time, across the three file calls. Final chat summaries are excluded. File content and app correctness were outside this benchmark.
+
+| Build and cache | Prompt tokens reused | First token (s) | Third file (s) | Generated tokens | Decode (t/s) |
+|---|---:|---:|---:|---:|---:|
+| Initial disk build, cold | 0 | 14.95 | 42.63 | 3327 | 136.19 |
+| Initial disk build, restarted | 18810 | 7.41 | 29.02 | 2570 | 138.59 |
+| Initial disk build, live | 18810 | 3.21 | 23.33 | 2412 | 139.59 |
+| Revised, cold | 0 | 13.04 | 41.62 | 3429 | 134.81 |
+| Revised, restarted | 20480 | 2.55 | 25.78 | 2501 | 122.90 |
+| Revised, live | 20480 | 2.55 | 25.22 | 2609 | 130.71 |
+| Revised, restarted without profiling | 20480 | 2.14 | 23.70 | 2650 | 140.75 |
+
+The revised checkpoint occupies 1.25 GB of local cache. Reading and validating it at launch took 0.47–0.49 seconds on the two restarts, outside the request timer. The saved target position was 20,480 tokens with a draft position of 20,479. This leaves about 2,145 fresh IDs per new Agent chat in the same workspace. A changed workspace, tool list or chat template can reduce reuse. Zero-match requests still pay the prefill cost.
+
+Output lengths varied, so the elapsed differences include different amounts of generation. Profiling the revised restart showed 32.1–32.9 ms of target verification and about 5 ms of drafting per round across the three writes. At the observed acceptance, 150 tokens/s requires 29.7–31.3 ms per round **including** drafting. Further prefix caching alone cannot close that gap. All tests retained full target verification.
+
+## Strict Metal verification and short prompt edits (25 December 2026)
+
+The 4-feature control and 8-feature candidate used all ten routed experts, depth four and the same draft shortlist. Each run used a new worker, a warmup, three coding requests capped at 320 tokens and six 384-token follow-ups to a 22K-token shared context. The tasks were HTML/JS todo, Swift LRU and Python CSV. Disk reuse was disabled for these direct worker runs to isolate RAM reuse. Rates exclude the first token and pool elapsed decode time. Wall-clock verification measurements include synchronization.
+
+| Worker | Decode (tokens/s) | Verify (ms/round) | Six follow-ups, summed first-token time (s) |
+|---|---:|---:|---:|
+| Installed control | 127.67 | 27.78 | 4.67 |
+| Rejected position tiling | 123.00 | 28.65 | 4.78 |
+| Position tiling with retained tail | 106.56 | 33.87 | 1.62 |
+| Eight features with retained tail | 131.03 | 27.14 | 1.26 |
+
+These are separate launches, with considerable run-to-run variation. The first tiling trial looked promising in a repeated-buffer microbenchmark but lost its gain with different layer weights. The shipped change doubles features per threadgroup and distributes the final combination across eight lanes. The isolated Metal check matched 2,211,840 FP16 values bit for bit over 48 input sets. The two retained-tail builds produced matching token digests on all nine coding requests. Eight of nine matched the original control. The two original Swift LRU follow-ups had different outputs at different prefill boundaries. Both now reproduce the first sequence. Changing chunk boundaries can change floating-point rounding.
+
+The control reprocessed 2,075–2,076 IDs on three of the six follow-ups. Keeping the previously matched tail brought all six down to 79–80 fresh IDs. Initial cold prefill remained about 12 seconds for 22K tokens. The 150 tokens/s sustained target is still open.
+
+### VS Code Agent confirmation
+
+Same todo prompt, three empty-folder starts at the same path, installed Swift build, depth four and the default shortlist. Timing starts at the VS Code CLI invocation with the worker ready, and stops on the third file write. TTFT is the worker's first generation time. Rates exclude first tokens and final summaries. No generated app was inspected or run.
+
+| Run | First token (s) | All files (s) | Output tokens | Decode (tokens/s) |
+|---|---:|---:|---:|---:|
+| cold | 14.85 | 40.47 | 3032 | 138.34 |
+| restart | 2.52 | 30.39 | 3109 | 125.04 |
+| repeat | 2.42 | 28.90 | 3117 | 131.87 |
+
+Startup preparation took 0.48 seconds for 1.25 GB on the restart. The first request reused 20,480 of 22,626 IDs. All runs mapped the entire 32 GB n-gram table from SSD. The prompt cache reduces prefill work. Output length and decode speed still vary.

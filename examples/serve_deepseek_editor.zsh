@@ -1,0 +1,15 @@
+#!/bin/zsh
+# Opt-in profile measured on a 128 GiB Mac with this exact DeepSeek conversion.
+set -eu
+cd "${0:A:h:h}"
+model=mlx-community-DeepSeek-V4.1-Flash-1214-oQ4e-ngram-mtp
+export BADGER_PROFILE=1 BADGER_DEEPSEEK_SYSTEM_TOKENS=20000
+export BADGER_DEEPSEEK_BRANCHES=1 BADGER_DEEPSEEK_PREFETCH=1
+export BADGER_DEEPSEEK_NOCACHE=0 BADGER_DEEPSEEK_STAGE=1 BADGER_DEEPSEEK_FIT=1
+export BADGER_DEEPSEEK_KEEP_DECODE=1 BADGER_DEEPSEEK_BALANCE=1
+export BADGER_DEEPSEEK_OVERLAP=1 BADGER_DEEPSEEK_RETAIN=1
+export BADGER_DEEPSEEK_ELASTIC=1 BADGER_DEEPSEEK_VIEW_RESTORE=1
+export BADGER_DEEPSEEK_WARM_ROWS="${BADGER_DEEPSEEK_WARM_ROWS:-10}"
+export BADGER_DEEPSEEK_WARM_SECONDS="${BADGER_DEEPSEEK_WARM_SECONDS:-45}"
+exec ./badger serve "$model" --ram-gb 110 --optimize auto --compact-agent \
+    --lookup 15 --mtp-depth 5 "$@"

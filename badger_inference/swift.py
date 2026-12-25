@@ -9,7 +9,7 @@ from .budget import ResidentBudget
 
 
 class SwiftWorker:
-    def __init__(self, store, alias, plan, batch, live=True):
+    def __init__(self, store, alias, plan, batch, live=True, window=None):
         binary = (
             Path(__file__).resolve().parents[1]
             / "native/.build-xcode/Build/Products/Release/BadgerSwift"
@@ -25,6 +25,13 @@ class SwiftWorker:
             MLX_MAX_MB_PER_BUFFER="128" if self.flash_next else "4096",
             MLX_MAX_OPS_PER_BUFFER="16" if self.flash_next else "128",
         )
+        if self.flash_next:
+            environment["BADGER_FLASH_REPORT_LIMITS"] = "1"
+            # Shortlist drafts only. Keep full target verification and honor overrides.
+            if environment.get("BADGER_EXPERTS", "grouped") == "grouped" and environment.get("BADGER_FLASH_FAST") != "1":
+                environment.setdefault("BADGER_DRAFT_HEAD", "shortlist")
+            shards = getattr(store, "ple_ram_shards", 0)
+            environment["BADGER_FLASH_PLE_SHARDS"] = str(shards)
         if self.dflash:
             import hashlib
 
@@ -62,10 +69,15 @@ class SwiftWorker:
             if not self.flash_next:
                 self.send(dict(directory=str(store.root), wired=plan.resident, fp16=True,
                                fused=True, prompt=[], count=0, repeats=0))
-            if self.read() != "ready":
+            ready = self.read()
+            if self.flash_next:
+                from .adapters.flash_next import MAX_CONTEXT, check_worker
+
+                check_worker(ready, window or MAX_CONTEXT, shards)
+            elif ready != "ready":
                 raise ValueError("Swift worker failed to start")
             store.budget = ResidentBudget(
-                alias, plan.gb, store.total - getattr(store, "ple_bytes", 0), live
+                alias, plan.gb, store.total - getattr(store, "ple_bytes", 0) + getattr(store, "ple_ram_bytes", 0), live
             )
             if self.flash_next:
                 store.budget.mode = "flash-next"
