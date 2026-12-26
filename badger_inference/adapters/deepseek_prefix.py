@@ -10,9 +10,11 @@ class Boundaries:
         self.limit = limit
         self.size = 0
         self.entries = OrderedDict()
+        self.priming = {}
 
     def _drop(self, key):
         self.size -= self.entries.pop(key)[1]
+        self.priming.pop(key, None)
 
     def add(self, tokens, snapshot, *, system=False):
         if snapshot is None:
@@ -32,6 +34,26 @@ class Boundaries:
             self._drop(next(iter(self.entries)))
         self.entries[key] = snapshot, size, system
         self.size += size
+
+    def prime(self, ids, scores, taps):
+        """Keep only target prompt logits and DSpark features, never output."""
+        key = tuple(ids)
+        entry = self.entries.get(key)
+        if not entry or key in self.priming:
+            return
+        extra = scores.nbytes + taps.nbytes
+        if self.size + extra > self.limit:
+            return
+        self.priming[key] = scores, taps
+        self.size += extra
+        self.entries[key] = entry[0], entry[1] + extra, entry[2]
+
+    def exact(self, ids):
+        key = tuple(ids)
+        if key in self.priming:
+            self.entries.move_to_end(key)
+            return self.entries[key][0], self.priming[key]
+        return None
 
     def match(self, tokens, live):
         # Require at least one unevaluated token to obtain next-token logits.

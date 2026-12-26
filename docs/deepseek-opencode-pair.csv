@@ -1,0 +1,9 @@
+engine,scenario,passed,file_s,chat_s,title_s,tools,status,input_tokens,cached,ttft_s,output_tokens,decode_tps,followup_s
+badger,todo-first,True,130.674,134.378,21.421,"write,write,write","tool-calls,stop",10268,0,30.136,1592,20.339,3.658
+omlx,todo-first,True,232.394,253.018,51.96,"write,write,write","tool-calls,stop",10216,0,78.08,2561,16.715,20.55
+badger,todo-repeat,True,121.004,124.606,0.817,"write,write,write","tool-calls,stop",10261,0,40.678,1615,20.439,3.555
+omlx,todo-repeat,True,195.917,215.315,35.16,"write,write,write","tool-calls,stop",10228,0,67.99,2009,15.789,19.34
+badger,theme-edit,True,77.89,79.133,18.855,"read,edit","tool-calls,tool-calls,stop",10274,0,38.851,223,15.104,1.198
+omlx,theme-edit,False,,145.061,88.58,"glob,read,edit","tool-calls,tool-calls,tool-calls,stop",10223,2342,111.52,268,13.421,0
+badger,logic,True,,48.34,6.711,,stop,10265,0,39.455,15,8.921,0
+omlx,logic,True,,101.331,69.09,,stop,10236,0,95.4,50,9.515,0

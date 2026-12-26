@@ -3,6 +3,7 @@ set -eu
 cd "$(dirname "$0")"
 mkdir -p ../.build-muse
 out=$(mktemp ../.build-muse/rows.XXXXXXXX)
-trap 'rm -f "$out"' EXIT
-xcrun clang -Wall -O3 -dynamiclib rows.c -o "$out"
+trap 'rm -f "$out" "$out.o"' EXIT
+xcrun clang -Wall -O3 -c rows.c -o "$out.o"
+xcrun clang++ -std=c++17 -Wall -O3 -dynamiclib async_rows.cpp "$out.o" -o "$out"
 mv "$out" ../.build-muse/rows.dylib

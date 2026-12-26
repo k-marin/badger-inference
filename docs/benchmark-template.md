@@ -67,20 +67,30 @@ PY=/Applications/oMLX.app/Contents/Resources/Python
 export PYTHONPATH="$PY/framework-mlx-base/lib/python3.11/site-packages"
 "$PY/cpython-3.11/bin/python3.11" -B examples/benchmark_stream.py "$ALIAS" \
     --tokens 384 --repeats 3 \
-    --prompt 'create me an html js todo app' \
+    --prompt "$(cat docs/benchmark-prompt.txt)" \
     --prompt 'Write a Swift LRU cache with get and put. Return only code.' \
     --prompt 'Write a Python CSV reader that groups amounts by month. Return only code.'
 ```
 
 This is a proposed cross-model workload. Use the original fixtures for historical comparisons. The [stream client](../examples/benchmark_stream.py) prints JSON rows, a pooled rate and a median. It measures visible content. `reason=length` means a capped excerpt. Record early stops, failures and missing completions even when the script exits before printing its summary. Check full artifacts separately.
 
+### Standard todo app benchmark prompt
+
+For Badger versus oMLX DeepSeek comparisons, use the [standard four-case OpenCode suite](deepseek-suite.md) and report all cases, including failures.
+
+Use the [exact prompt](benchmark-prompt.txt) for every new todo benchmark across OpenCode, VS Code, Badger and oMLX unless the user supplies a replacement. Copy the single line verbatim without surrounding quotes or extra instructions.
+
+> Create a todo app using HTML, CSS and vanilla JavaScript. Create exactly three files: index.html, styles.css and app.js. Include adding, completing, deleting tasks and localStorage persistence. Only create the files. Do not run commands, verify, test, launch a browser or inspect the generated files. Stop immediately after creating all three files.
+
+Report normal interactive sessions separately from restricted-tool CLI runs. Record title generation, enabled tools, input tokens, cached tokens and output tokens. Distinguish cold starts, SSD restores and exact warm repeats. Older short prompts are historical fixtures. Keep their results separate.
+
 ### Exercise the actual editor
 
 1. Launch VS Code in a disposable workspace. Select the exact **(Badger)** entry in Agent mode for a tool-capable checkpoint. Record the picker, mode, registered context, enabled tool count, workspace state and permissions. For a text-only adapter, use Ask and mark tool tests unavailable. A simulated [tool round trip](../examples/tool_roundtrip.py) checks the protocol only.
-2. Submit `create me an html js todo app` once after a fresh server launch. Record the first request even if the client retries. Use a new chat in the **same** workspace for at least three warm trials. Archive the test output and restore the empty fixture between trials. A fresh server resets Badger caches while OS file pages can persist.
+2. Submit the [standard todo app prompt](benchmark-prompt.txt) verbatim once after a fresh server launch. Record the first request even if the client retries. Use a new chat in the **same** workspace for at least three warm trials. Archive the test output and restore the empty fixture between trials. A fresh server can still restore an SSD checkpoint. Record the actual prefix hit.
 3. Run separate trials for an identical repeat, a changed suffix, a changed workspace or tool header, an unrelated task and a repeat after a recorded idle interval. Add one open-ended task and one small edit of supplied code. Keep the prompts, output budget and order identical between builds.
-4. Time from the submitted message to the successful file tool result, then to the final turn event. Preserve approval wait and retry time in user elapsed time. If reporting time without human waits, show both values. Count calls and validate tool names, IDs, arguments and returned results. Inspect the actual output in the fixture after timing ends.
-5. Check syntax and run the finished app in an isolated test environment. Add a task with literal markup, toggle completion, reload, delete and reload again. Verify any file-count or naming requirements. A printed tag, unexecuted code, partial stream or promise to write files cannot count as success.
+4. Time from the submitted message to the third successful file write, then to the final turn event. Preserve approval wait and retry time in user elapsed time. If reporting time without human waits, show both values. Count calls and validate tool names, IDs, arguments and returned results. Use tool events and timestamps for the standard task. Record missing or failed writes.
+5. For the standard prompt, stop after the three writes. Leave application quality unassessed. If a separate functional test is requested, run it outside the benchmark in an isolated environment. Add a task with literal markup, toggle completion, reload, delete and reload again. Verify any file-count or naming requirements. A printed tag, unexecuted code, partial stream or promise to write files cannot count as success.
 6. Repeat for A and B in alternating order, e.g. A–B then B–A on fresh launches. Split cold and warm data. Use per-pair deltas where workloads match. For changing outputs report token counts and quality alongside wall time. With only a few observations publish every value and avoid tail-latency claims.
 
 ## Record the trials

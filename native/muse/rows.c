@@ -6,7 +6,7 @@
 
 // Keep in sync with Range in badger_inference/muse_io.py. Each destination
 // is bounds-checked by the caller and belongs to a single job until return.
-typedef struct {
+typedef struct Range {
     void *dst;
     int64_t off;
     size_t n;

@@ -172,3 +172,20 @@ class Overlap(TestCase):
             np.testing.assert_array_equal(out[i], states[0][0][i])
             self.assertFalse(np.shares_memory(out[i], states[0][0][i]))
 
+
+    def test_warm_agent_suffix_reserves_full_staging_space(self):
+        mx = Mock()
+        bank = NS(capacity=110, plan=NS(capacity=100), expert_bytes=18_800_640,
+                  _badger_verified=50, _uses={1:1}, slot_of=dict(enumerate(range(100))), _ahead={})
+        store = NS(vendor=NS(_moe_offload_slots=[bank]), warm_rows=10,
+                   decode_slots=((100,), 110*10**9))
+        with patch.dict("os.environ", BADGER_DEEPSEEK_STAGE="1"):
+            mx.get_active_memory.return_value = 110*10**9 - 6*10**9 - 100*bank.expert_bytes
+            for n in (2305, 3100, 3328):
+                self.assertTrue(cache.keep_expansion(mx,store,n))
+            self.assertFalse(cache.keep_expansion(mx,store,3329))
+            mx.get_active_memory.return_value += 1
+            self.assertFalse(cache.keep_expansion(mx,store,3100))
+            mx.get_active_memory.return_value -= 1
+            bank._ahead = {1:2}
+            self.assertFalse(cache.keep_expansion(mx,store,3100))

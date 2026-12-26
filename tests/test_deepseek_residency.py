@@ -22,6 +22,16 @@ class Capacity(unittest.TestCase):
             cache.configure_elastic(store, banks, 110*10**9)
         return store, banks
 
+    def test_route_age_only_changes_decay(self):
+        for ticks in (1, 2, 4, 8):
+            with patch.dict(os.environ, BADGER_DEEPSEEK_ROUTE_AGE=str(ticks)):
+                store, banks = self.configure(10)
+                self.assertEqual([b._badger_age_extra for b in banks], [ticks-1]*40)
+                self.assertEqual([b.capacity for b in banks], cache.capacities(100))
+        with patch.dict(os.environ, BADGER_DEEPSEEK_ROUTE_AGE="0"):
+            with self.assertRaises(ValueError):
+                self.configure(10)
+
     def test_expansion_respects_user_limit_and_headroom(self):
         mx = Mock()
         for active, target in [(94, 4400), (102, 4040), (104, 4000)]:

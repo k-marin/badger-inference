@@ -1,0 +1,1 @@
+Create a todo app using HTML, CSS and vanilla JavaScript. Create exactly three files: index.html, styles.css and app.js. Include adding, completing, deleting tasks and localStorage persistence. Only create the files. Do not run commands, verify, test, launch a browser or inspect the generated files. Stop immediately after creating all three files.

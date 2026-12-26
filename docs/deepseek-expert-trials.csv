@@ -1,0 +1,13 @@
+profile,engine,scenario,passed,fixed_title,file_s,chat_s,title_s,tools,status,input_tokens,cached,ttft_s,output_tokens,decode_tps,followup_s
+Previous,badger,todo-first,True,False,139.944,143.464,19.972,"write,write,write","tool-calls,stop",10256,0,38.312,1600,19.822,3.477
+Previous,badger,todo-repeat,True,False,98.575,102.05,0.894,"write,write,write","tool-calls,stop",10263,7168,19.376,1613,20.721,3.432
+Previous,badger,theme-edit,True,False,46.988,48.25,5.428,"read,edit","tool-calls,tool-calls,stop",10250,7168,21.675,223,15.329,1.227
+Previous,badger,logic,True,False,,28.374,6.493,,stop,10264,7168,19.706,15,8.519,0
+Retain,badger,todo-first,True,False,141.623,144.748,19.927,"write,write,write","tool-calls,stop",10230,0,38.254,1627,19.719,3.08
+Retain,badger,todo-repeat,True,False,95.024,98.108,0.906,"write,write,write","tool-calls,stop",10254,7168,15.641,1618,20.743,3.03
+Retain,badger,theme-edit,True,False,39.918,41.104,5.207,"read,edit","tool-calls,tool-calls,stop",10252,7168,15.497,223,15.795,1.15
+Retain,badger,logic,True,False,,24.107,6.603,,stop,10264,7168,15.488,15,9.492,0
+Retain + age,badger,todo-first,True,False,138.68,141.962,19.984,"write,write,write","tool-calls,stop",10245,0,38.124,1612,20.2,3.235
+Retain + age,badger,todo-repeat,True,False,93.069,96.134,0.854,"write,write,write","tool-calls,stop",10262,7168,15.176,1588,20.742,3.014
+Retain + age,badger,theme-edit,True,False,38.416,39.529,5.377,"read,edit","tool-calls,tool-calls,stop",10259,7168,15.501,223,17.666,1.075
+Retain + age,badger,logic,True,False,,24.194,6.661,,stop,10298,7168,15.518,15,9.518,0

@@ -1,5 +1,7 @@
 # DeepSeek V4 and GLM 5.3 Flash
 
+For new todo app benchmarks, use the [standard three-file prompt](benchmark-prompt.txt) verbatim. Shorter prompts below document earlier trials and their reproduction.
+
 The three profiles in this table use the MLX-VLM language models bundled with oMLX on this Mac. They support Ask chat and streaming. They omit vision, speculative multi-token prediction (MTP) and tool calling. The checkpoints stay intact.
 
 | Local alias | Jundot download | Indexed GB | Text GB | Base GB | Routed experts |

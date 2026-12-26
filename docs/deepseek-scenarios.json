@@ -1,0 +1,6 @@
+[
+  {"id":"todo-first","prompt_file":"benchmark-prompt.txt","files":["index.html","styles.css","app.js"]},
+  {"id":"todo-repeat","prompt_file":"benchmark-prompt.txt","files":["index.html","styles.css","app.js"]},
+  {"id":"theme-edit","prompt":"Edit only styles.css. Change the background color of .add-button to #dc2626 and its hover background to #991b1b. Keep all other text byte-for-byte identical. Read the file first, use the edit tool, then stop. Do not run commands or verify the result.","fixture":{ "styles.css":".add-button { background: #2563eb; color: white; }\n.add-button:hover { background: #1d4ed8; }\n.cancel-button { background: #2563eb; }\n"},"files":["styles.css"],"expected":{ "styles.css":".add-button { background: #dc2626; color: white; }\n.add-button:hover { background: #991b1b; }\n.cancel-button { background: #2563eb; }\n"}},
+  {"id":"logic","prompt":"No tools or files. Given JavaScript const xs = [3, 7, 3, 2, 7, 0, 4]; const ys = [...new Set(xs)].filter(x => x % 2 === 1).map(x => x * x); reply only with a JSON object with keys values (the array ys), sum (sum of ys), and count (length of ys). No Markdown.","json":{"values":[9,49],"sum":58,"count":2}}
+]

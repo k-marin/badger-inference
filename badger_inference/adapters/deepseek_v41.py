@@ -158,8 +158,12 @@ class ExpertProfile:
         self.banks = banks
         self.route_seconds = self.bank_seconds = 0.0
         self.phases = [0.0] * 4 + [0, 0]
+        # Diagnostic only. A sampled fence changes CPU/GPU scheduling.
+        self.gaps = [] if os.getenv("BADGER_DEEPSEEK_GPU_PROBE") == "1" else None
         for bank in banks:
             bank._badger_phases = self.phases
+            if self.gaps is not None:
+                bank._badger_gaps = self.gaps
             bank.route = self._timed(bank.route, "route_seconds")
             bank.ensure_ids = self._timed(bank.ensure_ids, "bank_seconds")
 
@@ -277,9 +281,11 @@ def load(store, alias, plan, live):
         if depth:
             deepseek_cache.configure_elastic(store, model._moe_offload_slots, available)
         if (depth or lookup) and os.getenv("BADGER_DEEPSEEK_OVERLAP", "0") == "1":
-            if os.getenv("BADGER_DEEPSEEK_PREFETCH") == "1":
-                from .deepseek_ahead import NextLayer
-                store.ahead = NextLayer([layer.ffn.experts.slots
+            mode = os.getenv("BADGER_DEEPSEEK_PREFETCH")
+            if mode in ("1", "draft"):
+                from .deepseek_ahead import DraftRoutes, NextLayer
+                predictor = DraftRoutes if mode == "draft" else NextLayer
+                store.ahead = predictor([layer.ffn.experts.slots
                                          for layer in model.language_model.layers])
             print("V4.1 overlapping resident Metal projections and SSD reads", file=sys.stderr)
         if lookup:

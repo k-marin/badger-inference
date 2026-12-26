@@ -1,7 +1,9 @@
 """Optional parallel positional reads for checked, shared MLX row buffers."""
 import ctypes as c
-from pathlib import Path
+import os
 import sys
+from contextlib import contextmanager
+from pathlib import Path
 
 import numpy as np
 
@@ -18,16 +20,27 @@ def load_reader():
     if sys.platform != "darwin" or not path.is_file():
         return None
     try:
-        fn = c.CDLL(str(path)).read_ranges
+        lib = c.CDLL(str(path))
+        fn = lib.read_ranges
     except (OSError, AttributeError):
         return None
     fn.argtypes = [c.POINTER(Range), c.c_size_t]
     fn.restype = c.c_int
+    if os.getenv("BADGER_DEEPSEEK_ASYNC") == "1":
+        try:
+            start, join = lib.start_rows_checked, lib.join_rows
+        except AttributeError:  # Older build, retain synchronous operation.
+            return fn
+        start.argtypes = [*fn.argtypes, c.POINTER(c.c_void_p)]
+        start.restype = None
+        join.argtypes = [c.c_void_p]
+        join.restype = c.c_int
+        fn.batch = start, join
     return fn
 
 
-def read_rows(reader, specs, views, jobs):
-    # The caller owns the writable views until the synchronous call returns.
+def ranges(specs, views, jobs):
+    # The caller owns the writable views until the read or join returns.
     # One job per (expert, slot). Destinations never overlap.
     if len(specs) != len(views) or not 1 <= len(jobs) <= 24:
         raise ValueError("Invalid row request")
@@ -46,7 +59,32 @@ def read_rows(reader, specs, views, jobs):
             if not 0 <= src < shape[0] or not 0 <= dst < view.shape[0]:
                 raise IndexError((src, dst))
             spans.append(Range(base + size * dst, start + size * src, size, fd))
-    error = reader((Range * len(spans))(*spans), len(spans))
+    return (Range * len(spans))(*spans)
+
+
+@contextmanager
+def during_read(reader, specs, views, jobs):
+    # Keep the descriptor array AND views alive until the native group drains.
+    spans = ranges(specs, views, jobs)
+    start, join = reader.batch
+    # Native code sets the handle before control returns to Python. A
+    # pending KeyboardInterrupt at that boundary must still drain the group.
+    handle = c.c_void_p()
+    try:
+        start(spans, len(spans), c.byref(handle))
+        if not handle:
+            raise MemoryError("Unable to schedule expert reads")
+        yield
+    finally:
+        if handle:
+            error = join(handle)
+            if error:
+                raise OSError(error, "Native async expert read failed")
+
+
+def read_rows(reader, specs, views, jobs):
+    spans = ranges(specs, views, jobs)
+    error = reader(spans, len(spans))
     if error:
         raise OSError(error, "Native expert read failed")
 

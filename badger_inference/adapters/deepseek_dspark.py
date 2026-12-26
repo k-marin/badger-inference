@@ -1,6 +1,9 @@
 """Per-request DSpark draft state. Only verified target rows enter its ring."""
 
 
+import os
+
+
 MAX_DEPTH = 5
 MIN_REACH = 0.55
 
@@ -26,6 +29,9 @@ class Draft:
         self.mx = mx
         self.model = model
         self.depth = depth
+        self.adaptive = os.getenv("BADGER_DEEPSEEK_ADAPTIVE") == "1"
+        self.reach = MIN_REACH
+        self.attempts = self.matches = 0
         self.cache = model.make_mtp_cache()
         self.offset = offset
         self.pending = hidden
@@ -60,7 +66,12 @@ class Draft:
         ids = mx.concatenate(tokens)
         probs = mx.stack(probabilities)
         mx.eval(ids, probs)
-        return clip(ids.tolist(), probs.tolist(), room, stops)
+        if self.adaptive and self.proposed - self.attempts >= 32:
+            rate = (self.accepted-self.matches) / (self.proposed-self.attempts)
+            self.reach = min(.8, max(.25, self.reach + (
+                -.1 if rate >= .92 else .1 if rate < .8 else 0)))
+            self.attempts, self.matches = self.proposed, self.accepted
+        return clip(ids.tolist(), probs.tolist(), room, stops, self.reach)
 
     def commit(self, hidden, offset, count):
         if offset != self.offset + count or hidden.shape[1] < count:

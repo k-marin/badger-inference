@@ -1,5 +1,7 @@
 # DeepSeek V4.1 Flash in VS Code with expert offload and MTP
 
+For new todo app benchmarks, use the [standard three-file prompt](benchmark-prompt.txt) verbatim. Shorter prompts below document earlier trials and their reproduction.
+
 See [DeepSeek expert loading](deepseek-loading.md) for the follow-up 110 GB profile, the Metal idle experiment and VS Code results. The original baseline is preserved here.
 
 With this checkpoint and short todo task, **Badger finished a warm Agent turn in 40.79 s median, compared with 87.25 s on stock oMLX**. That is 53.2% less elapsed time. The first Badger turn took 86.02 s. The one-minute goal held for the three warm trials only.

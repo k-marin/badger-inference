@@ -86,6 +86,8 @@ def tokens(mx, model, prefix, scores, source, limit, depth, stops, log, *, neura
                 neural.append()
                 if not lookup:
                     draft = neural.propose(root, room, stops)
+            if getattr(neural, "predict", None):
+                neural.predict(prefix.ids, root, draft)
             count, root = verify(mx, model, prefix, root, draft, neural)
             if lookup:
                 proposed += len(draft)

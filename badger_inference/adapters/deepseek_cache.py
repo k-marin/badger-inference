@@ -137,20 +137,32 @@ def configure_elastic(store, banks, available):
             raise ValueError("BADGER_DEEPSEEK_WARM_ROWS must be 1..12")
         store.warm_rows = int(requested)
     store.decode_slots = initial, int(available)
+    age = os.getenv("BADGER_DEEPSEEK_ROUTE_AGE", "1")
+    if age not in ("1", "2", "4", "8"):
+        raise ValueError("BADGER_DEEPSEEK_ROUTE_AGE must be 1, 2, 4 or 8")
     for bank in banks:
         bank._badger_base = bank.capacity
+        bank._badger_age_extra = int(age) - 1
 
 
 def keep_expansion(mx, store, length):
     """A verified warm suffix fits alongside the larger banks and scratch."""
     policy = getattr(store, "decode_slots", None)
-    if (policy is None or not 1 <= length <= 2304
+    if (policy is None or not 1 <= length <= 3328
             or os.getenv("BADGER_DEEPSEEK_STAGE", "0") != "1"):
         return False
     initial, limit = policy
     banks = store.vendor._moe_offload_slots
+    # A long OpenCode suffix needs the staging bank plus 6 GB scratch.
+    reserve = 6_500_000_000
+    if length > 2304:
+        first = banks[0]
+        if (not getattr(store, "warm_rows", None) or not hasattr(first, "plan")
+                or not 2 <= first.plan.capacity <= 128):
+            return False
+        reserve = 6_000_000_000 + first.plan.capacity * first.expert_bytes
     if (sum(b.capacity for b in banks) <= sum(initial)
-            or mx.get_active_memory() + 6500000000 > limit):
+            or mx.get_active_memory() + reserve > limit):
         return False
     return all(b._badger_verified >= 32 and b._uses and not b._ahead
                and len(b.slot_of) >= n - 1 for b, n in zip(banks, initial))

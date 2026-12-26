@@ -130,6 +130,11 @@ def project_rows(mx, dm, kernels, moe, x, c):
         return mx.concatenate([left, right])
     if hasattr(bank, "_badger_verified"):
         bank._badger_verified += 1
+        # The vendor scorer adds one tick per route. Advance its logical
+        # clock only at verification, so eviction and resize agree on decay.
+        extra = getattr(bank, "_badger_age_extra", 0)
+        if extra and not getattr(bank, "_badger_prefilling", False):
+            bank._clock += extra
     up, down, combine, overlap = kernels
     if overlap is not None:
         from .deepseek_overlap import split

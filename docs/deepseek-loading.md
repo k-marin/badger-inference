@@ -1,5 +1,7 @@
 # DeepSeek V4.1 Flash expert loading on a 128 GiB Mac
 
+For new todo app benchmarks, use the [standard three-file prompt](benchmark-prompt.txt) verbatim. Shorter prompts below document earlier trials and their reproduction.
+
 On an M5 Max with a 110 GB Badger budget, **the native read phase fell from 27.72 to 24.22 ms per generated token** across three warm VS Code Agent file calls. Logical expert misses fell 17.3%, and pooled file decode rose 5.2%, from 20.38 to 21.44 t/s. Full turns finished in 44.03, 38.90 and 37.87 s. The 38.90 s median beat the earlier 40.79 s median by 1.90 s. One of the new trials took longer than any baseline warm turn.
 
 Use this opt-in profile for closely spaced chats with `mlx-community-DeepSeek-V4.1-Flash-1214-oQ4e-ngram-mtp`. The cache grows by 7.52 GB after the wide prompt. A bounded 45-second Metal timer keeps the GPU working set available between nearby requests. **For sporadic use, the fixed profile is the safer choice for latency.** The larger cache alone had a substantial first-token penalty after idle.

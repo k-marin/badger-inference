@@ -93,7 +93,7 @@ def fill(bank, flat, needed, launch, sync, reader, fallback):
     the bank. A slot cannot be reused by the next request until this read and
     the consuming projection have finished. Publish all six slabs together.
     """
-    from badger_inference.muse_io import read_rows
+    from badger_inference.muse_io import during_read, read_rows
 
     ahead = getattr(bank, "_badger_ahead", None)
     staged = ahead.observe(bank, flat, needed, reader) if ahead else None
@@ -108,6 +108,8 @@ def fill(bank, flat, needed, launch, sync, reader, fallback):
     if parts is None:
         return fallback(flat, needed)
     protected = set(needed)
+    if hasattr(ahead, "protect"):
+        ahead.protect(bank, protected)
     for e in needed:
         if e in slots:
             bank.hits += 1
@@ -123,19 +125,45 @@ def fill(bank, flat, needed, launch, sync, reader, fallback):
         if phases is not None:
             fenced = time.perf_counter()
         mapped = {e: ~slot for e, slot in jobs}
-        launch([slots[i] if i in slots else mapped[i] for i in flat])
-        if phases is not None:
-            queued = time.perf_counter()
+        signed = [slots[i] if i in slots else mapped[i] for i in flat]
         demand = jobs
-        if staged is not None:
-            row, buffers = staged
-            dest = ~mapped[row]
-            for view, data in zip(parts[1], buffers, strict=True):
-                view[dest:dest+1] = data
-            demand = [(e, slot) for e, slot in jobs if e != row]
-            ahead.used += 1
-        if demand:
-            read_rows(reader, *parts, demand)
+        if staged:
+            if isinstance(staged, tuple):
+                staged = {staged[0]: staged[1]}
+            demand = [(e, slot) for e, slot in jobs if e not in staged]
+
+            def install():
+                # Negative slots are deliberately skipped by hot Metal kernels.
+                # Native demand writes target only the other missing slots.
+                for row, buffers in staged.items():
+                    dest = ~mapped[row]
+                    for view, data in zip(parts[1], buffers, strict=True):
+                        view[dest:dest+1] = data
+                ahead.used += len(staged)
+        if demand and getattr(reader, "batch", None):
+            gaps = getattr(bank, "_badger_gaps", None)
+            probe = gaps is not None and phases is not None and phases[4] % 67 == 0
+            with during_read(reader, *parts, demand):
+                launch(signed)
+                if staged:
+                    install()
+                if phases is not None:
+                    queued = time.perf_counter()
+                if probe:
+                    # Once the hot projections finish, the cold projection
+                    # cannot launch until the CPU read group has joined.
+                    sync()
+                    hot_done = time.perf_counter()
+            if probe:
+                gaps.append((len(demand), hot_done-queued, time.perf_counter()-hot_done))
+        else:
+            launch(signed)
+            if staged:
+                install()
+            if phases is not None:
+                queued = time.perf_counter()
+            if demand:
+                read_rows(reader, *parts, demand)
         if phases is not None:
             phases[0] += reserved - start
             phases[1] += fenced - reserved

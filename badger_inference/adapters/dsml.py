@@ -26,11 +26,17 @@ def system_end(ids, marker, cap=12288):
         return 0
     # Stop before the user at the latest. The first 12K commonly holds
     # shared tool schemas. Actual reuse always requires exact equality.
-    return min(end, cap) if 4096 <= end < len(ids) else 0
+    return min(end, cap) if 512 <= end < len(ids) else 0
 
 
 def prepare(chat, body, *, compact=False):
     messages, choice, tools = protocol.normalize(body)
+    # Streamed DSML includes a blank line before the calls block. The
+    # template inserts that delimiter again when replaying tool history.
+    for i, msg in enumerate(messages):
+        if (msg.get("role") == "assistant" and msg.get("tool_calls")
+                and isinstance(msg.get("content"), str) and msg["content"].endswith("\n\n")):
+            messages[i] = dict(msg, content=msg["content"][:-2])
     if tools:
         guide = (
             "Use only the available functions via the native DSML calls format. "

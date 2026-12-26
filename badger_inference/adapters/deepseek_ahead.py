@@ -1,5 +1,7 @@
-"""Opt-in one-layer lookahead. Route history never replaces the real router."""
+"""Bounded expert lookahead. Route history never replaces the real router."""
 
+import os
+import time
 from collections import OrderedDict
 from concurrent.futures import ThreadPoolExecutor
 
@@ -75,3 +77,158 @@ class NextLayer:
         future = self.pool.submit(read_rows, reader, specs, self.data, [(row, 0)])
         self.pending = target, row, future
         self.scheduled += 1
+
+
+class DraftRoutes(NextLayer):
+    """Predict a layer from earlier DSpark blocks, using private CPU buffers.
+
+    Only route IDs are learned. The target always computes and checks its own
+    route. Never read from an in-flight buffer or write to live MLX slots.
+    """
+    def __init__(self, banks):
+        super().__init__(banks)
+        depth = os.getenv("BADGER_DEEPSEEK_PREFETCH_LAYERS", "1")
+        if depth not in ("1", "2", "3", "4"):
+            raise ValueError("BADGER_DEEPSEEK_PREFETCH_LAYERS must be 1..4")
+        self.depth = int(depth)
+        self.future_banks = {id(b): tuple(banks[i+1:i+1+self.depth])
+                             for i,b in enumerate(banks)}
+        self.pipeline = {}
+        self.scratch = [None] * (self.depth + 1)
+        self.returned = None
+        self.wait_seconds = 0.0
+        self.late = self.failed = 0
+        self.block = None
+        self.history = OrderedDict()
+        self.following = OrderedDict()
+        self.protected = 0
+        self.policy = os.getenv("BADGER_DEEPSEEK_DRAFT_ROWS", "6")
+        if self.policy not in ("auto", "0", "1", "2", "3", "4", "5", "6"):
+            raise ValueError("BADGER_DEEPSEEK_DRAFT_ROWS must be auto or 0..6")
+        self.width = 2 if self.policy == "auto" else int(self.policy)
+        self.window_start = (0, 0)
+
+    def row_limit(self):
+        # Exclude rows still in flight from the accuracy window.
+        if self.policy == "auto":
+            sent, hits = self.window_start
+            resolved = self.scheduled - sum(len(job[0]) for job in self.pipeline.values())
+            total = resolved - sent
+            if total >= 128:
+                useful = self.used - hits
+                if useful * 10 >= total * 9:
+                    self.width = min(6, self.width + 1)
+                elif useful * 4 < total * 3:
+                    self.width = max(1, self.width - 1)
+                self.window_start = resolved, self.used
+        return self.width
+
+    def begin(self, context, root, draft):
+        if self.pipeline:
+            self.drain()
+        key = hash((tuple(context[-16:]), root, tuple(draft)))
+        if self.block is not None:
+            self.following[self.block] = key
+            self.following.move_to_end(self.block)
+            if len(self.following) > 1024:
+                self.following.popitem(last=False)
+        self.block = key
+
+    def protect(self, bank, protected):
+        # On repeated paths, retain rows the following draft block used.
+        # Leave at least one viable destination per outstanding demand.
+        key = self.following.get(self.block)
+        if key is None:
+            return
+        available = len(bank.slot_of) + len(bank.free) - len(protected)
+        if available <= 0:
+            return
+        for row in self.history.get((id(bank), key), ()):
+            if row in bank.slot_of and row not in protected:
+                protected.add(row)
+                available -= 1
+                self.protected += 1
+                if not available:
+                    break
+
+    def drain(self):
+        # No worker may still own a buffer we are about to recycle.
+        for _, _, work in self.pipeline.values():
+            work.cancel()
+        for _, buf, work in self.pipeline.values():
+            if not work.cancelled():
+                work.exception()
+            self.scratch.append(buf)
+        self.pipeline.clear()
+
+    def finish(self):
+        super().finish()
+        self.drain()
+        self.block = None
+
+    def observe(self, bank, flat, needed, reader):
+        from .deepseek_overlap import spans
+        from ..muse_io import read_rows
+        import numpy as np
+
+        # fill() has consumed the previous result by the next observe().
+        # Keep this call's returned views separate from all scheduled writes.
+        if self.returned is not None:
+            self.scratch.append(self.returned)
+            self.returned = None
+        ready = {}
+        job = self.pipeline.pop(id(bank), None)
+        if job:
+            rows, buf, work = job
+            try:
+                if any(i in needed and i not in bank.slot_of for i in rows):
+                    if not work.done():
+                        self.late += 1
+                        start = time.perf_counter()
+                        try:
+                            work.result()
+                        finally:
+                            self.wait_seconds += time.perf_counter() - start
+                    else:
+                        work.result()
+                    ready = {row: [a[j:j+1] for a in buf]
+                             for j, row in enumerate(rows)
+                             if row in needed and row not in bank.slot_of}
+                elif not work.cancel():
+                    work.exception()
+            except OSError:
+                self.failed += 1
+            finally:
+                self.returned = buf
+        if self.block is None:
+            return ready
+        key = (id(bank), self.block)
+        self.history[key] = tuple(needed)
+        self.history.move_to_end(key)
+        if len(self.history) > 32768:
+            self.history.popitem(last=False)
+        for target in self.future_banks.get(id(bank), ()):
+            ident = id(target)
+            if ident in self.pipeline or not self.scratch:
+                continue
+            prediction = self.history.get((ident, self.block))
+            if not prediction or target._ahead:
+                continue
+            rows = [i for i in prediction if i not in target.slot_of][:self.row_limit()]
+            if not rows or not target._views_current():
+                continue
+            parts = spans(target)
+            if parts is None:
+                continue
+            specs, views = parts
+            buf = self.scratch[-1]
+            if buf is None or len(buf) != len(views) or any(
+                    a.shape != v[:6].shape or a.dtype != v.dtype
+                    for a,v in zip(buf, views)):
+                buf = [np.empty_like(v[:6]) for v in views]
+            jobs = [(row, i) for i, row in enumerate(rows)]
+            work = self.pool.submit(read_rows, reader, specs, buf, jobs)
+            self.scratch.pop()
+            self.pipeline[ident] = rows, buf, work
+            self.scheduled += len(rows)
+        return ready

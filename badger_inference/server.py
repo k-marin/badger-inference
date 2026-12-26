@@ -35,7 +35,8 @@ class Prefix:
         self.deepseek_anchor = None
         self.deepseek_snapshot = None
         if (store.family == "deepseek_v41" and getattr(store, "prefill_width", None)
-                and os.getenv("BADGER_DEEPSEEK_BRANCHES", "0") == "1"):
+                and os.getenv("BADGER_DEEPSEEK_BRANCHES",
+                              "1" if getattr(store, "cache_system", False) else "0") == "1"):
             from .adapters.deepseek_prefix import Boundaries
             self.branches = Boundaries()
         self.save_batches = (
@@ -175,8 +176,28 @@ class Prefix:
             same += 1
         if store.family == "deepseek_v41":
             reuse = os.getenv("BADGER_DEEPSEEK_REUSE", "1") == "1"
-            log("V4.1 exact common tokens", same)
+            log("V4.1 exact common tokens", same, "live", len(self.ids))
+            exact = self.branches.exact(ids) if reuse and capture and self.branches else None
+            if exact:
+                snapshot, (logits, taps) = exact
+                restored = self.reopen_deepseek(snapshot)
+                if restored is not None:
+                    self.kv, self.ids = restored, ids.copy()
+                    if meter and meter.current is not None:
+                        meter.current["cached"] = len(ids)
+                    log("V4.1 exact DSpark prompt restored", len(ids))
+                    return logits, taps
             same = self.restore_deepseek(ids, same, reuse)
+            disk = getattr(store, "disk", None)
+            if reuse and disk:
+                try:
+                    hit = disk.restore(mx, ids, same, lambda: make_prompt_cache(model))
+                    if hit:
+                        same, self.kv = hit
+                        self.ids = ids[:same]
+                        log("V4.1 SSD system restore", same)
+                except (OSError, RuntimeError, ValueError) as exc:
+                    log("V4.1 disk cache unavailable", str(exc))
         elif self.save_batches:
             log("Qwen common prefix", same, "saved boundary", self.boundary)
             if self.restore_batch(same):
@@ -225,6 +246,11 @@ class Prefix:
                             else:
                                 self.branches.add(self.ids, saved, system=True)
                             log("V4.1 saved system prefix", cut)
+                            if disk:
+                                try:
+                                    disk.write(mx, self.ids, saved)
+                                except (OSError, RuntimeError, ValueError) as exc:
+                                    log("V4.1 disk save skipped", str(exc))
                         else:
                             log("V4.1 skipped system snapshot", cut)
                 suffix = ids[same:]
@@ -240,6 +266,8 @@ class Prefix:
                 # Never publish incomplete CED state as a reusable snapshot.
                 if os.getenv("BADGER_DEEPSEEK_REUSE", "1") == "1":
                     self.save_deepseek()
+                    if capture and self.branches and len(ids) <= 4096:
+                        self.branches.prime(ids, *scores)
                 return scores
             except BaseException:
                 self.reset()
@@ -313,6 +341,8 @@ def generate(ids, limit, recipients=("user",), tools=None, lookup=0, pattern=0, 
     ahead = getattr(store, "ahead", None)
     if profile and ahead:
         queued, used = ahead.scheduled, ahead.used
+        if hasattr(ahead, "pipeline"):
+            previous_wait = ahead.wait_seconds, ahead.late, ahead.failed
     emitted = ""
     result = []
     # Detect Flash Next XML even in chats with no tools. Never leak a
@@ -337,6 +367,7 @@ def generate(ids, limit, recipients=("user",), tools=None, lookup=0, pattern=0, 
 
                 scores, taps = prefix.start(ids, capture=True)
                 neural = Draft(mx, model, taps, len(prefix.ids), mtp_depth)
+                neural.predict = getattr(ahead, "begin", None)
                 store.budget.phase = "generating"
             else:
                 scores = prefix.start(ids)
@@ -478,12 +509,25 @@ def generate(ids, limit, recipients=("user",), tools=None, lookup=0, pattern=0, 
                     log(f"V4.1 split | {rows} rows in {groups} groups | ms/token "
                         f"reserve {1000*reserve/n:.3f} fence {1000*fence/n:.3f} "
                         f"submit {1000*launch/n:.3f} read {1000*read/n:.3f}")
+        gaps = getattr(getattr(store, "expert_profile", None), "gaps", None)
+        if gaps:
+            waits = sorted(gap for _, _, gap in gaps)
+            log(f"Expert GPU probe | samples {len(gaps)} | "
+                f"hot fence {1000*sum(hot for _, hot, _ in gaps)/len(gaps):.3f} ms | "
+                f"post-fence join mean {1000*sum(waits)/len(gaps):.3f} ms "
+                f"p50 {1000*waits[len(waits)//2]:.3f} ms "
+                f"p95 {1000*waits[int(.95*len(waits))]:.3f} ms")
+            gaps.clear()
         if profile and getattr(store, "stages", 0) > stages:
             log("Muse staged layers", store.stages - stages)
         if profile and ahead:
             count, useful = ahead.scheduled - queued, ahead.used - used
             kind = "Muse" if store.family == "muse_spark" else "Expert"
             log(f"{kind} prefetch | scheduled {count} | used {useful} | extra {count-useful}")
+            if hasattr(ahead, "pipeline"):
+                wait, late, failed_reads = previous_wait
+                log(f"Expert pipeline | layers {ahead.depth} | late {ahead.late-late} "
+                    f"| wait {ahead.wait_seconds-wait:.4f}s | failed {ahead.failed-failed_reads}")
         store.budget.phase = "idle"
         hold = getattr(store, "idle_residency", None)
         if hold is not None and not failed and result:
@@ -922,6 +966,14 @@ def start(
                 store.idle_residency = hold
                 log(f"V4.1 Metal idle residency up to {hold.seconds}s after generation")
         model, chat = deepseek_v41.load(store, alias, plan, prompt is None)
+        if store.cache_system and os.getenv("BADGER_DEEPSEEK_DISK") == "1":
+            from .adapters.deepseek_disk import Disk, fingerprint
+            from pathlib import Path
+            try:
+                store.disk = Disk(Path.home()/".cache"/"badger-inference"/"deepseek"/alias,
+                                  fingerprint(store.root, mx), log)
+            except OSError as exc:
+                log("V4.1 disk cache disabled", str(exc))
         prefix.reset()
     else:
         model = load(store, alias, plan, prompt is None)
