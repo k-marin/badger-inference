@@ -125,3 +125,15 @@ For the [511.91 GB conversion](deepseek-glm.md#checkpoint-specifications-and-mem
 Keep a reference command and a reversible switch. Record the smallest shape and capability checks that make the optimization valid. Test a deliberately unsupported case and confirm fallback. For changes intended to preserve results, investigate any score or state difference even when the first chosen token matches. For deliberate numerical changes, publish the changed precision, route count or acceptance policy alongside functional results. Reject silent drops of experts, broken tool calls, out-of-budget peaks and throughput claims based only on the fastest tail of a run.
 
 Add the new model's completed [report](benchmark-template.md) and sanitized trial rows beside the runbooks. Link the exact launch, rollback, failed experiments and remaining bottleneck. Preserve the test that would disprove the current recommendation.
+
+## Diagnose expert misses before deepening prefetch
+
+1. Run the [fixed OpenCode suite](deepseek-suite.md) on AC with one engine active. Keep title behavior, RAM target and tool history consistent. Record cached tokens separately for each case. A restarted server can reuse SSD snapshots.
+2. Measure useful predicted rows divided by scheduled rows (precision) and by all missing rows (coverage). Count the time spent waiting for useful predictions. On the [DeepSeek repeat](deepseek-prefetch.md), removing this entire wait could save only 0.087 ms/token. Reaching 25 tokens/s from 20.76 required 8.2 ms/token.
+3. Use sampled Metal fences to isolate the wait after hot work completes. Disable them for the timed comparison. System GPU utilization includes all apps. Never sum overlapping timers. Check demand bytes, total bank time, pooled tokens/s and time to usable files.
+4. Replay identical ordered expert requests under several eviction rules and equal memory budgets. Learn from earlier requests and reserve later tasks for evaluation. Include non-repeated work. Keep traces local and separate from shareable metrics.
+5. Validate the selected policy in the live engine. Hold protected rows until use, drain outstanding work before resizing, preserve full weight precision and verify the real router. Include the cost of moving rows and any extra scratch memory. Keep the simpler policy when results are inconclusive.
+
+## Compare prediction and residency
+
+Track useful prefetch coverage alongside precision. Count scheduled bytes including unused guesses separately from required bytes. Replay the policy on a second trace before changing defaults. Report resize cost and output length alongside decode rate. See the [DeepSeek experiment](deepseek-prediction.md).

@@ -156,6 +156,12 @@ class ExpertProfile:
 
     def __init__(self, banks):
         self.banks = banks
+        path = os.getenv("BADGER_DEEPSEEK_ROUTE_TRACE")
+        if path:
+            # Explicit local diagnostic only. Never append to a prior trace.
+            sink = os.fdopen(os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600), "w")
+            for layer, bank in enumerate(banks):
+                bank._route_trace = (sink, layer)
         self.route_seconds = self.bank_seconds = 0.0
         self.phases = [0.0] * 4 + [0, 0]
         # Diagnostic only. A sampled fence changes CPU/GPU scheduling.

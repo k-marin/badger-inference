@@ -1,8 +1,10 @@
 """Overlap Metal work for resident experts with disjoint SSD slot fills."""
 
 from functools import lru_cache
+import math
 import time
 
+from .deepseek_cache import LEARNING_GROUPS
 from .deepseek_io import reader_fd
 
 
@@ -100,8 +102,25 @@ def fill(bank, flat, needed, launch, sync, reader, fallback):
     phases = getattr(bank, "_badger_phases", None)
     if phases is not None:
         start = time.perf_counter()
+    trace = getattr(bank, "_route_trace", None)
+    if trace:
+        sink, layer = trace
+        try:
+            sink.write(f"{layer} " + " ".join(map(str, needed)) + "\n")
+            if layer == 39:
+                sink.flush()
+        except OSError:
+            # A diagnostic failure must not leave a partially installed bank.
+            bank._route_trace = None
+            raise
+    if getattr(bank, "_route_groups", LEARNING_GROUPS) < LEARNING_GROUPS:
+        bank._route_counts.update(needed)
+        bank._route_groups += 1
     slots = bank.slot_of
     misses = [i for i in needed if i not in slots]
+    pressure = getattr(bank, "_pressure", None)
+    if pressure is not None:
+        pressure.observe(misses)
     if not 1 <= len(misses) <= 24 or bank._ahead or not bank._views_current():
         return fallback(flat, needed)
     parts = spans(bank)
@@ -116,8 +135,22 @@ def fill(bank, flat, needed, launch, sync, reader, fallback):
             slots[e] = slots.pop(e)
     jobs = []
     try:
+        victims = None
+        if len(misses) - len(bank.free) > 1 and hasattr(bank, "_hotness"):
+            from omlx.patches.deepseek_v41.moe_offload import EVICTION_HALF_LIFE
+            # All victims have the same score timestamp. Stable sorting
+            # preserves the vendor's oldest-first tie break across the batch.
+            decay = math.log(2.0) / EVICTION_HALF_LIFE
+            victims = iter(sorted((i for i in slots if i not in protected),
+                                  key=lambda i: bank._hotness(i, decay)))
         for e in misses:
-            slot = bank.free.pop() if bank.free else slots.pop(bank._victim(protected))
+            if bank.free:
+                slot = bank.free.pop()
+            else:
+                victim = next(victims) if victims is not None else bank._victim(protected)
+                slot = slots.pop(victim)
+                if pressure is not None:
+                    pressure.evict(victim)
             jobs.append((e, slot))
         if phases is not None:
             reserved = time.perf_counter()

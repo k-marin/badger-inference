@@ -22,10 +22,11 @@ class ChatUsage(TestCase):
         m.prepare = lambda *args: (list(range(100)), ("user",), {})
         self.tool = dict(id="one", type="function", function=dict(name="create", arguments="{}"))
 
-    def request(self, stream=True, options=None, tool=False, generate=True):
+    def request(self, stream=True, options=None, tool=False, generate=True, **fields):
         m = self.server
 
         def response(*args):
+            self.limit = args[2]
             if generate:
                 m.meter.begin(10, 100)
                 m.meter.current["cached"] = 40
@@ -38,7 +39,7 @@ class ChatUsage(TestCase):
         h = object.__new__(m.Handler)
         h.server = SimpleNamespace(lookup=0, compact=False, pattern=0)
         h.path = "/v1/chat/completions"
-        payload = json.dumps(dict(model="local", stream=stream, stream_options=options)).encode()
+        payload = json.dumps(dict(model="local", stream=stream, stream_options=options, **fields)).encode()
         h.rfile = BytesIO(payload)
         h.wfile = BytesIO()
         h.headers = {"Content-Length": str(len(payload)), "X-Badger-Key": "test"}
@@ -69,3 +70,30 @@ class ChatUsage(TestCase):
         self.assertEqual(self.request(False)["usage"]["completion_tokens"], 21)
         self.assertEqual(self.request(False, generate=False)["usage"]["completion_tokens"], 0)
 
+
+    def test_v4_text_budget_and_explicit_limits(self):
+        self.server.store.family = "deepseek_v4"
+        self.server.OUTPUT = 12288
+        self.request()
+        self.assertEqual(self.limit, 12288)
+        self.request(max_tokens=256)
+        self.assertEqual(self.limit, 256)
+        self.request(stream=False, max_completion_tokens=87)
+        self.assertEqual(self.limit, 87)
+
+    def test_v4_chat_masks_both_thinking_markers_before_feedback(self):
+        import numpy as np
+
+        m = self.server
+        m.store = SimpleNamespace(family="deepseek_v4", reads=0, hits=0,
+                                  budget=SimpleNamespace(mode="resident", live=False, tick=Mock()))
+        m.mx = SimpleNamespace(array=np.array, argmax=np.argmax, get_active_memory=lambda: 0)
+        m.stops = {3}
+        m.tok = Mock()
+        m.tok.token_to_id.side_effect = {"<think>": 0, "</think>": 1}.get
+        m.tok.decode.return_value = "file"
+        m.prefix = Mock()
+        m.prefix.start.return_value = np.array([10., 11., 8., 2.])
+        m.prefix.feed.return_value = np.array([11., 10., 8., 9.])
+        self.assertEqual(list(m.generate([7], 8)), ["file"])
+        m.prefix.feed.assert_called_once_with([2])

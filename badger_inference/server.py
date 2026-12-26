@@ -323,7 +323,7 @@ class Prefix:
 prefix = Prefix()
 
 
-def generate(ids, limit, recipients=("user",), tools=None, lookup=0, pattern=0, file_path="", mtp_depth=None):
+def generate(ids, limit, recipients=("user",), tools=None, lookup=0, pattern=0, file_path="", mtp_depth=None, bundle=()):
     if store.family == "inkling_mm_model":
         yield from model.generate(ids, limit, tools or {}, recipients, meter)
         return
@@ -342,6 +342,7 @@ def generate(ids, limit, recipients=("user",), tools=None, lookup=0, pattern=0, 
     if profile and ahead:
         queued, used = ahead.scheduled, ahead.used
         if hasattr(ahead, "pipeline"):
+            partial_before = ahead.partial_sent, ahead.partial_hits, ahead.rejected
             previous_wait = ahead.wait_seconds, ahead.late, ahead.failed
     emitted = ""
     result = []
@@ -418,8 +419,28 @@ def generate(ids, limit, recipients=("user",), tools=None, lookup=0, pattern=0, 
                 stream = draft_tokens(
                     model, prefix, scores, stops, limit, store.draft, log if profile else None
                 )
+        # V4 chat prompts already close thinking. Feeding either delimiter
+        # back into the model can restart a preamble indefinitely.
+        blocked = None
+        if store.family == "deepseek_v4":
+            ids_to_mask = [tok.token_to_id(t) for t in ("<think>", "</think>")]
+            if any(i is not None for i in ids_to_mask):
+                blocked = mx.array([i for i in ids_to_mask if i is not None])
+        forced = []
         for step in range(limit):
-            i = next(stream, None) if stream is not None else mx.argmax(scores).item()
+            if blocked is not None:
+                scores[blocked] = -float("inf")
+            if forced:
+                i = forced.pop()
+            else:
+                i = next(stream, None) if stream is not None else mx.argmax(scores).item()
+                if bundle and i in stops:
+                    from .adapters.deepseek_text import continuation
+
+                    extra = continuation(emitted, bundle)
+                    if extra:
+                        forced = tokens(extra)[::-1]
+                        i = forced.pop()
             if i is None or i in stops:
                 if target != "user" or pending:
                     raise ValueError("Incomplete tool request")
@@ -525,6 +546,10 @@ def generate(ids, limit, recipients=("user",), tools=None, lookup=0, pattern=0, 
             kind = "Muse" if store.family == "muse_spark" else "Expert"
             log(f"{kind} prefetch | scheduled {count} | used {useful} | extra {count-useful}")
             if hasattr(ahead, "pipeline"):
+                if ahead.suffix:
+                    log(f"Expert suffix | sent {ahead.partial_sent-partial_before[0]} "
+                        f"| matched {ahead.partial_hits-partial_before[1]} "
+                        f"| gated {ahead.rejected-partial_before[2]} | threshold {ahead.suffix.threshold}")
                 wait, late, failed_reads = previous_wait
                 log(f"Expert pipeline | layers {ahead.depth} | late {ahead.late-late} "
                     f"| wait {ahead.wait_seconds-wait:.4f}s | failed {ahead.failed-failed_reads}")
@@ -546,6 +571,11 @@ def generate(ids, limit, recipients=("user",), tools=None, lookup=0, pattern=0, 
 
 
 def chat_response(body, ids, limit, recipients, tools, compact=False):
+    if store.family == "deepseek_v4":
+        from .adapters.deepseek_text import web_bundle
+
+        yield from generate(ids, limit, recipients, tools, bundle=web_bundle(body))
+        return
     if store.family == "inkling_mm_model":
         yield from generate(ids, limit, recipients, tools)
         return
@@ -669,6 +699,17 @@ def prepare(body, compact=False, *, retry=False):
     if store.family == "deepseek_v4":
         from mlx_vlm.models.deepseek_v4.encoding_dsv4 import encode_messages
 
+        # Keep the capability reminder near the request even after a long
+        # editor prompt. Preserve the user message and prior instructions.
+        if messages and messages[-1]["role"] == "user":
+            messages.insert(-1, dict(role="system", content=(
+                "This is text-only Ask mode. You have no tools, terminal, browser or filesystem. "
+                "Answer directly. Never claim to inspect, create or test files. "
+                "When asked to create files, provide their complete contents in this reply, "
+                "each in a separate fenced code block preceded by its filename. "
+                "Start with the first filename. Do not narrate planned actions."
+            )))
+
         return (
             tok.encode(
                 encode_messages(messages, thinking_mode="chat"), add_special_tokens=False
@@ -765,7 +806,7 @@ class Handler(BaseHTTPRequestHandler):
             ids, recipients, tools = prepare(body, self.server.compact)
             # VS Code can omit both token fields for text-only Flash Next chats.
             # A complete file plus the ATEM envelope may exceed 1024 tokens.
-            full_budget = store.family in ("qwen4_exp", "deepseek_v41", "inkling_mm_model") or (
+            full_budget = store.family in ("qwen4_exp", "deepseek_v4", "deepseek_v41", "inkling_mm_model") or (
                 tools and (worker is not None or store.family == "muse_spark")
             )
             default_limit = OUTPUT if full_budget else min(1024, OUTPUT)

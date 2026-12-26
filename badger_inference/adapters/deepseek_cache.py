@@ -3,6 +3,7 @@
 from collections import Counter
 from contextlib import contextmanager
 import os
+import time
 
 
 # Estimated marginal benefit of one extra resident row on two coding traces.
@@ -121,6 +122,77 @@ def tune(mx, model, budget=0):
                                lambda ids, b=bank: prompt_groups(b, ids, retain))
 
 
+# Equal-cost rows only. Limit teaching to one bounded sample per server.
+LEARNING_GROUPS = 256
+MAX_LEARNED_ROWS = 184
+
+
+def learned_layout(current, floor, counts):
+    """Move only equal-cost expansion rows at a safe prompt boundary."""
+    target = list(current)
+    ranks = [sorted(c.values(), reverse=True) for c in counts]
+
+    def marginal(i, pos):
+        # Smooth the popularity around the eviction boundary.
+        return sum(ranks[i][pos - 8:pos + 8])
+
+    # Transfer at most 240 rows in groups of four, requiring 25% more demand.
+    for _ in range(60):
+        donors = [i for i, n in enumerate(target) if n - 4 >= floor[i]]
+        receivers = [i for i, n in enumerate(target) if n + 4 <= min(MAX_LEARNED_ROWS, current[i] + 24)]
+        if not donors or not receivers:
+            break
+        low = min(donors, key=lambda i: marginal(i, target[i] - 2))
+        high = max(receivers, key=lambda i: marginal(i, target[i] + 2))
+        if 4 * marginal(high, target[high] + 2) <= 5 * marginal(low, target[low] - 2):
+            break
+        target[low] -= 4
+        target[high] += 4
+    return tuple(target)
+
+
+class MissWindow:
+    """Track demand for the last 16 displaced rows without keeping weights."""
+
+    def __init__(self):
+        self.ghost = {}
+        self.groups = self.returns = self.misses = 0
+
+    def observe(self, missing):
+        self.groups += 1
+        self.misses += len(missing)
+        for row in missing:
+            self.returns += self.ghost.pop(row, 0)
+        if self.groups >= 512:
+            self.groups //= 2
+            self.returns //= 2
+            self.misses //= 2
+
+    def evict(self, row):
+        self.ghost.pop(row, None)
+        self.ghost[row] = 1
+        if len(self.ghost) > 16:
+            self.ghost.pop(next(iter(self.ghost)))
+
+
+def pressure_layout(current, floor, windows):
+    """Transfer at most four eight-row bundles, requiring a clear reuse gap."""
+    result = list(current)
+    if min(w.groups for w in windows) < 192:
+        return tuple(result)
+    demand = [w.returns / w.groups for w in windows]
+    order = sorted(range(len(current)), key=demand.__getitem__)
+    donors = [i for i in order if current[i] >= floor[i] + 8]
+    receivers = [i for i in reversed(order)
+                 if current[i] + 8 <= min(MAX_LEARNED_ROWS, floor[i] + 32)]
+    for low, high in list(zip(donors, receivers))[:4]:
+        if demand[high] <= 1.5 * demand[low] + 0.01:
+            break
+        result[low] -= 8
+        result[high] += 8
+    return tuple(result)
+
+
 def configure_elastic(store, banks, available):
     """Cold capacity is the ceiling for wide prompts. Never resize a busy bank."""
     if (os.getenv("BADGER_DEEPSEEK_ELASTIC", "0") != "1"
@@ -138,11 +210,16 @@ def configure_elastic(store, banks, available):
         store.warm_rows = int(requested)
     store.decode_slots = initial, int(available)
     age = os.getenv("BADGER_DEEPSEEK_ROUTE_AGE", "1")
-    if age not in ("1", "2", "4", "8"):
-        raise ValueError("BADGER_DEEPSEEK_ROUTE_AGE must be 1, 2, 4 or 8")
+    if age not in ("1", "2", "4", "5", "8"):
+        raise ValueError("BADGER_DEEPSEEK_ROUTE_AGE must be 1, 2, 4, 5 or 8")
     for bank in banks:
         bank._badger_base = bank.capacity
         bank._badger_age_extra = int(age) - 1
+        if os.getenv("BADGER_DEEPSEEK_PRESSURE") == "1":
+            bank._pressure = MissWindow()
+        elif os.getenv("BADGER_DEEPSEEK_LEARN_SLOTS") == "1":
+            bank._route_counts = Counter()
+            bank._route_groups = 0
 
 
 def keep_expansion(mx, store, length):
@@ -191,10 +268,31 @@ def adjust(mx, store, log, *, decode):
     banks = store.vendor._moe_offload_slots
     current = tuple(b.capacity for b in banks)
     row = banks[0].expert_bytes
+    learning = False
     if not decode:
         target = initial
+    elif current != initial and hasattr(banks[0], "_pressure"):
+        windows = [b._pressure for b in banks]
+        if (min(w.groups for w in windows) < 192
+                or any(b._ahead or b.capacity < base for b, base in zip(banks, initial))
+                or mx.get_active_memory() + 2 * MAX_LEARNED_ROWS * row + 500_000_000 > limit):
+            return
+        target = pressure_layout(current, initial, windows)
+        log(f"V4.1 pressure | {sum(w.returns for w in windows)} recent returns "
+            f"from {sum(w.misses for w in windows)} misses")
+        for bank in banks:
+            bank._pressure = MissWindow()
+        learning = True
     elif current != initial:
-        return
+        # Learn once from complete verification groups. Reuse the result
+        # across chats without preserving any prompt or ordered trace.
+        if (getattr(store, "learned_slots", None) is not None
+                or not all(getattr(b, "_route_groups", 0) >= LEARNING_GROUPS for b in banks)
+                or any(b._ahead or b.capacity < base for b, base in zip(banks, initial))
+                or mx.get_active_memory() + 2 * MAX_LEARNED_ROWS * row + 500_000_000 > limit):
+            return
+        target = learned_layout(current, initial, [b._route_counts for b in banks])
+        learning = True
     else:
         # The short path including prompt staging peaked 4.1 GB above
         # baseline. Keep 6 GB free for context and resize temporaries.
@@ -207,20 +305,28 @@ def adjust(mx, store, log, *, decode):
         if extra < 1:
             return
         target = tuple(capacities(sum(initial) // len(banks) + extra))
+        learned = getattr(store, "learned_slots", None)
+        if learned and sum(learned) == sum(target):
+            target = learned
     if current == target:
+        if learning:
+            store.learned_slots = target
         return
     if any(bank._ahead for bank in banks):
         raise RuntimeError("DeepSeek resize with outstanding reads")
+    resize_started = time.perf_counter()
     mx.synchronize()
     # Largest first on growth, smallest first on shrink. This keeps the
     # largest temporary copies away from the peak resident footprint.
-    changes = sorted(zip(banks, target), key=lambda p: p[1], reverse=decode)
+    # A mixed reallocation must free capacity before growing any layer.
+    changes = sorted(zip(banks, target),
+                     key=lambda p: (p[1] >= p[0].capacity, -p[1] if decode else p[1]))
     for bank, size in changes:
         if bank.capacity != size:
             # A full slice of a compact prefix can alias the larger allocation
             # when no new slot was used (e.g. a cancelled decode). Materialize
             # those rows so the wide prompt really gets its memory back.
-            compact = (not decode and len(bank.slot_of) == size
+            compact = (size < bank.capacity and len(bank.slot_of) == size
                        and max(bank.slot_of.values()) < size)
             bank._resize(size)
             if compact:
@@ -233,8 +339,12 @@ def adjust(mx, store, log, *, decode):
                     setattr(linear, field, array)
                 bank._views = bank._slot_views()
     mx.clear_cache()
+    if learning:
+        store.learned_slots = target
+        moved = sum(max(0, b - a) for a, b in zip(current, target))
+        log(f"V4.1 learned layout | moved {moved} slots")
     log(f"V4.1 resized to {sum(target)} slots | active MLX {mx.get_active_memory()/1e9:.2f} GB "
-        f"| peak {mx.get_peak_memory()/1e9:.2f} GB")
+        f"| peak {mx.get_peak_memory()/1e9:.2f} GB | resize {time.perf_counter()-resize_started:.3f}s")
 
 
 class IdleResidency:

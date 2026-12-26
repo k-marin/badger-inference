@@ -8,6 +8,12 @@ Use this suite for future Badger versus oMLX DeepSeek comparisons. Keep both raw
 
 [Expert residency and eviction results](deepseek-expert-trials.md)
 
+[GPU profiling and prefetch depth comparisons](deepseek-prefetch.md)
+
+See the [prediction and eviction benchmark](deepseek-prediction.md) for the optional suffix predictor (`BADGER_DEEPSEEK_SUFFIX=1`), repeated miss-based redistribution (`BADGER_DEEPSEEK_PRESSURE=1`) and five-tick eviction (`BADGER_DEEPSEEK_ROUTE_AGE=5`). The pressure policy takes precedence over one-shot learning.
+
+The [expert allocation experiment](deepseek-residency.md) keeps the fixed balanced layout by default. Set `BADGER_DEEPSEEK_LEARN_SLOTS=1` before starting the launcher to test one in-memory redistribution. Route recording is separate and disabled by default.
+
 ## Cases and grading
 
 | Order | Case | Measurement | Pass condition |

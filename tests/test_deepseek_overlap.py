@@ -24,6 +24,26 @@ class Overlap(TestCase):
                                 self.events.append, lambda: self.events.append("sync"),
                                 None, self.fail)
 
+    def test_batch_victims_use_vendor_rank_and_stable_order(self):
+        from collections import Counter
+        self.bank.free = []
+        self.bank.slot_of = {1: 0, 4: 1, 7: 2, 9: 3}
+        self.bank._hotness = Mock(side_effect=lambda i, decay: 0 if i in (1, 7) else 1)
+        self.bank._victim = self.fail
+        self.bank._route_groups = 255
+        self.bank._route_counts = Counter()
+        def read(reader,specs,views,jobs):
+            self.assertEqual(jobs, [(5, 0), (8, 3)])
+        vendor = NS(EVICTION_HALF_LIFE=64)
+        with patch.dict("sys.modules", {"omlx.patches.deepseek_v41.moe_offload": vendor}):
+            self.assertEqual(self.run_load(read), [0,1,1,3,2,0])
+        self.assertEqual(self.bank._route_groups,256)
+        self.assertEqual(self.bank._route_counts, {5:1,4:1,8:1,7:1})
+        self.assertEqual(self.bank._hotness.call_count, 2)
+        with patch.object(overlap, "spans", return_value=([], [])):
+            overlap.fill(self.bank,[4],[4],self.fail,self.fail,None,lambda *args: [1])
+        self.assertEqual(self.bank._route_counts[4], 1)
+
     def test_launch_before_read_and_protect_late_hits(self):
         def read(reader, specs, views, jobs):
             self.events.append("read")

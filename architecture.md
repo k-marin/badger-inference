@@ -347,3 +347,11 @@ For a fixed response of `N` tokens with after-first rate `r`, estimate call time
 | Good generation, slow client | Include every failed attempt, tool round, permission wait, file result and final reply |
 
 The [DeepSeek retry trace](docs/deepseek-glm.md#why-a-23-ts-file-call-took-nearly-three-minutes) shows why a 23.34 t/s file call appeared in a 174.7-second turn. Use the [benchmark report](docs/benchmark-template.md) to record both outcomes before changing the model.
+
+## DeepSeek V4.1 Flash offload lessons · 26 December 2026
+
+On the 128 GiB M5 Max, the OpenCode profile used a 110 GB target, 4,000 expert slots during wide prefill and 4,400 during decode. The expanded banks hold 82.72 GB of routed weights. A warm suffix of up to 3,328 tokens can keep them when the temporary bank and scratch fit. The [7,168-token checkpoint](docs/deepseek-tuning.md) was chosen from real shared prefixes. Re-measure it when tools, skills or the client change. Exact token equality is required. A second checkpoint displaced useful entries and added a prefill pass.
+
+The [expert residency trials](docs/deepseek-expert-trials.md) found that recent routing mattered. Four popularity ticks per verification group gave a 16-group half-life on the installed scorer. The [prefetch experiment](docs/deepseek-prefetch.md) found that looking three layers ahead was less useful than expected. Across the four matched warm OpenCode tasks one layer took 281.35 s and three layers took 287.62 s. The repeat decoded at 20.76 versus 20.31 tokens/s. These are individual trials with varying output lengths. Keep one layer as the starting point.
+
+The limiting quantity was how many needed rows the predictor could identify. On the one-layer repeat 5,768 of 6,983 scheduled rows were useful (82.6% precision), covering only 17.8% of 32,397 misses. Waiting for those predictions cost 0.141 s across the request. Remaining demand reads cost 25.39 ms per token. Improving residency can avoid a read altogether. Deeper queues only help predictions that would otherwise arrive late.

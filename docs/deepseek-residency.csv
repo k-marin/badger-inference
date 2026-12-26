@@ -1,0 +1,13 @@
+profile,engine,scenario,passed,fixed_title,file_s,chat_s,title_s,tools,status,input_tokens,cached,ttft_s,output_tokens,decode_tps,followup_s,gpu_samples,gpu_busy_percent,bank_misses,bank_ms_per_token,read_ms_per_token,scheduled_rows,used_rows,late_batches,late_wait_s
+learn1,badger,todo-first,True,False,131.734757,134.809206,19.883196,"write,write,write","tool-calls,stop",10271,0,37.910181,1442,19.781064,3.026814,137,55.09,30173,32.74,30.931,213,83,3,0.0009
+learn1,badger,todo-repeat,True,False,99.280998,102.282182,0.864326,"write,write,write","tool-calls,stop",10259,7168,15.214394,1589,19.216166,2.946213,156,59.75,32367,32.01,27.934,4127,3084,24,0.0167
+learn1,badger,theme-edit,True,False,38.618906,39.792353,5.14328,"read,edit","tool-calls,tool-calls,stop",10255,7168,15.470991,223,17.204729,1.128776,4,,,,,,,,
+learn1,badger,logic,True,False,,24.341142,6.506341,,stop,10274,7168,15.729091,15,9.139901,0,0,,,,,,,,
+learn2,badger,todo-first,True,False,132.177563,135.249254,19.941451,"write,write,write","tool-calls,stop",10275,0,38.924777,1419,19.637955,3.030021,136,57.33,29908,32.77,30.956,0,0,0,0.0000
+learn2,badger,todo-repeat,True,False,94.654964,97.750201,0.851249,"write,write,write","tool-calls,stop",10273,7168,16.27209,1583,20.545432,3.039147,145,56.61,31705,30.92,25.797,6806,5324,471,0.6754
+learn2,badger,theme-edit,True,False,38.434079,39.577495,5.376081,"read,edit","tool-calls,tool-calls,stop",10268,7168,15.286104,223,17.407969,1.103852,4,,,,,,,,
+learn2,badger,logic,True,False,,23.948284,6.443392,,stop,10289,7168,15.521474,15,9.821344,0,0,,,,,,,,
+learn3,badger,todo-first,True,False,134.396169,137.109229,19.786145,"write,write,write","tool-calls,stop",10253,0,38.184636,1458,19.344657,2.665044,142,53.96,30422,33.89,32.313,0,0,0,0.0000
+learn3,badger,todo-repeat,True,False,89.650453,92.531434,0.871439,"write,write,write","tool-calls,stop",10233,7168,17.437426,1486,20.977129,2.82716,133,56.33,29789,30.18,23.226,9958,8069,764,1.0118
+learn3,badger,theme-edit,True,False,38.742366,39.883351,5.231199,"read,edit","tool-calls,tool-calls,stop",10273,7168,15.494252,223,17.151757,1.103341,4,,,,,,,,
+learn3,badger,logic,True,False,,25.847976,6.431058,,stop,10285,7168,17.433566,15,9.749015,0,0,,,,,,,,

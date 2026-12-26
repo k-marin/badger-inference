@@ -79,6 +79,67 @@ class NextLayer:
         self.scheduled += 1
 
 
+class SuffixRoutes:
+    """Bounded, process-local paths indexed by a rolling token suffix."""
+
+    def __init__(self, banks, limit=4096):
+        self.layers = {id(b): i for i, b in enumerate(banks)}
+        self.paths = OrderedDict()
+        self.limit = limit
+        self.active = []
+        self.sent = self.hits = 0
+        self.threshold = 5
+
+    def begin(self, context, root, draft):
+        # Discard token values. A hash collision can only cause a wasted read.
+        tokens = (*context[-7:], root, *draft)
+        self.active = []
+        for end in range(len(tokens)-len(draft), len(tokens)+1):
+            key = hash(tokens[max(0, end-8):end])
+            old = self.paths.get(key)
+            path = [None] * len(self.layers)
+            self.paths[key] = path
+            self.paths.move_to_end(key)
+            if len(self.paths) > self.limit:
+                self.paths.popitem(last=False)
+            self.active.append((old, path))
+
+    def observe(self, bank, flat):
+        self.matches = []
+        if len(flat) != 6 * len(self.active):
+            return
+        layer = self.layers[id(bank)]
+        for i, (old, path) in enumerate(self.active):
+            rows = tuple(flat[6*i:6*i+6])
+            path[layer] = rows
+            if old and old[layer]:
+                common = sum(v in old[layer] for v in rows)
+                if common >= self.threshold:
+                    self.matches.append((common, old))
+
+    def predict(self, target):
+        layer = self.layers[id(target)]
+        # Prefer a six-way match. Read at most two rows from partial paths.
+        rows = []
+        for _, old in sorted(self.matches, key=lambda x: -x[0]):
+            for row in old[layer] or ():
+                if row not in target.slot_of and row not in rows:
+                    rows.append(row)
+                    if len(rows) == 2:
+                        return rows
+        return rows
+
+    def feedback(self, total, useful):
+        self.sent += total
+        self.hits += useful
+        if self.sent >= 128:
+            if self.hits * 10 < 8 * self.sent:
+                self.threshold = 6
+            elif self.hits * 10 >= 9 * self.sent:
+                self.threshold = 5
+            self.sent = self.hits = 0
+
+
 class DraftRoutes(NextLayer):
     """Predict a layer from earlier DSpark blocks, using private CPU buffers.
 
@@ -91,6 +152,9 @@ class DraftRoutes(NextLayer):
         if depth not in ("1", "2", "3", "4"):
             raise ValueError("BADGER_DEEPSEEK_PREFETCH_LAYERS must be 1..4")
         self.depth = int(depth)
+        self.suffix = SuffixRoutes(banks) if os.getenv("BADGER_DEEPSEEK_SUFFIX") == "1" else None
+        self.partial = set()
+        self.partial_sent = self.partial_hits = self.rejected = 0
         self.future_banks = {id(b): tuple(banks[i+1:i+1+self.depth])
                              for i,b in enumerate(banks)}
         self.pipeline = {}
@@ -133,6 +197,8 @@ class DraftRoutes(NextLayer):
             if len(self.following) > 1024:
                 self.following.popitem(last=False)
         self.block = key
+        if self.suffix:
+            self.suffix.begin(context, root, draft)
 
     def protect(self, bank, protected):
         # On repeated paths, retain rows the following draft block used.
@@ -160,6 +226,7 @@ class DraftRoutes(NextLayer):
                 work.exception()
             self.scratch.append(buf)
         self.pipeline.clear()
+        self.partial.clear()
 
     def finish(self):
         super().finish()
@@ -202,16 +269,32 @@ class DraftRoutes(NextLayer):
                 self.returned = buf
         if self.block is None:
             return ready
+        if self.suffix:
+            if id(bank) in self.partial:
+                self.partial.remove(id(bank))
+                self.partial_hits += len(ready)
+                self.suffix.feedback(len(rows), len(ready))
+            self.suffix.observe(bank, flat)
         key = (id(bank), self.block)
+        previous = self.history.get(key) if self.suffix else None
         self.history[key] = tuple(needed)
         self.history.move_to_end(key)
         if len(self.history) > 32768:
             self.history.popitem(last=False)
+        # The same draft can route differently in another file. Suppress
+        # stale paths when fewer than four of five prior experts still agree.
+        if previous and 5 * len(set(previous).intersection(needed)) < 4 * len(previous):
+            self.rejected += 1
+            return ready
         for target in self.future_banks.get(id(bank), ()):
             ident = id(target)
             if ident in self.pipeline or not self.scratch:
                 continue
             prediction = self.history.get((ident, self.block))
+            partial = False
+            if not prediction and self.suffix and not target._ahead:
+                prediction = self.suffix.predict(target)
+                partial = True
             if not prediction or target._ahead:
                 continue
             rows = [i for i in prediction if i not in target.slot_of][:self.row_limit()]
@@ -230,5 +313,8 @@ class DraftRoutes(NextLayer):
             work = self.pool.submit(read_rows, reader, specs, buf, jobs)
             self.scratch.pop()
             self.pipeline[ident] = rows, buf, work
+            if partial:
+                self.partial.add(ident)
+                self.partial_sent += len(rows)
             self.scheduled += len(rows)
         return ready

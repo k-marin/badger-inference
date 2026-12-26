@@ -23,7 +23,7 @@ class Capacity(unittest.TestCase):
         return store, banks
 
     def test_route_age_only_changes_decay(self):
-        for ticks in (1, 2, 4, 8):
+        for ticks in (1, 2, 4, 5, 8):
             with patch.dict(os.environ, BADGER_DEEPSEEK_ROUTE_AGE=str(ticks)):
                 store, banks = self.configure(10)
                 self.assertEqual([b._badger_age_extra for b in banks], [ticks-1]*40)
@@ -42,6 +42,79 @@ class Capacity(unittest.TestCase):
             self.assertEqual(sum(b.capacity for b in banks), target)
             cache.adjust(mx, store, Mock(), decode=False)
             self.assertEqual([b.capacity for b in banks], cache.capacities(100))
+
+    def test_learned_layout_preserves_budget(self):
+        initial = tuple(cache.capacities(100))
+        current = tuple(cache.capacities(110))
+        uniform = [dict.fromkeys(range(384), 1) for _ in current]
+        self.assertEqual(cache.learned_layout(current, initial, uniform), current)
+        uniform[0] = dict.fromkeys(range(384), 20)
+        target = cache.learned_layout(current, initial, uniform)
+        self.assertEqual(sum(target), 4400)
+        self.assertTrue(all(n >= floor for n, floor in zip(target, initial)))
+        self.assertGreater(target[0], current[0])
+        self.assertLessEqual(target[0], 184)
+
+    def test_learning_requires_complete_idle_banks_and_headroom(self):
+        with patch.dict(os.environ, BADGER_DEEPSEEK_LEARN_SLOTS="1"):
+            store, banks = self.configure(10)
+        mx, log = Mock(), Mock()
+        mx.get_active_memory.return_value = 94*10**9
+        mx.get_peak_memory.return_value = 106*10**9
+        cache.adjust(mx, store, log, decode=True)
+        mx.synchronize.reset_mock()
+        changes = []
+        def resize(bank,n):
+            bank.capacity = n
+            changes.append(sum(b.capacity for b in banks))
+        for i,b in enumerate(banks):
+            b._route_counts.update(dict.fromkeys(range(384), 1 if i else 20))
+            b._route_groups = 256
+            b._resize = lambda n, bank=b: resize(bank,n)
+        banks[1]._route_groups = 255
+        cache.adjust(mx, store, log, decode=True)
+        banks[1]._route_groups = 256
+        banks[1]._ahead = {2: True}
+        cache.adjust(mx, store, log, decode=True)
+        banks[1]._ahead = {}
+        mx.get_active_memory.return_value = 105*10**9
+        cache.adjust(mx, store, log, decode=True)
+        mx.synchronize.assert_not_called()
+        mx.get_active_memory.return_value = 102*10**9
+        cache.adjust(mx, store, log, decode=True)
+        self.assertEqual(max(changes), 4400)
+        self.assertLess(min(changes), 4400)
+        self.assertEqual(changes[-1], 4400)
+        self.assertEqual(tuple(b.capacity for b in banks), store.learned_slots)
+        cache.adjust(mx, store, log, decode=True)
+        mx.synchronize.assert_called_once()
+        cache.adjust(mx, store, log, decode=False)
+        mx.get_active_memory.return_value = 94*10**9
+        cache.adjust(mx, store, log, decode=True)
+        self.assertEqual(tuple(b.capacity for b in banks), store.learned_slots)
+
+    def test_pressure_relearns_after_a_change_in_workload(self):
+        with patch.dict(os.environ, BADGER_DEEPSEEK_PRESSURE="1"):
+            store, banks = self.configure(10)
+        mx, log = Mock(), Mock()
+        mx.get_active_memory.return_value = 94*10**9
+        mx.get_peak_memory.return_value = 106*10**9
+        cache.adjust(mx, store, log, decode=True)
+        before = tuple(b.capacity for b in banks)
+        for order in (range(40), reversed(range(40))):
+            for bank, n in zip(banks, order):
+                bank._pressure.groups = 200
+                bank._pressure.returns = n
+            banks[0]._ahead = {1: True}
+            cache.adjust(mx, store, log, decode=True)
+            self.assertEqual(banks[0]._pressure.groups, 200)
+            banks[0]._ahead = {}
+            cache.adjust(mx, store, log, decode=True)
+            after = tuple(b.capacity for b in banks)
+            self.assertNotEqual(after, before)
+            self.assertEqual(sum(after), 4400)
+            self.assertTrue(all(not b._pressure.groups for b in banks))
+            before = after
 
     def test_invalid(self):
         for value in ["unknown", 0, 13, -1]:

@@ -35,6 +35,10 @@ caffeinate -i python3 examples/benchmark_deepseek_suite.py badger "$SUITE-title"
 
 See the [expert residency and eviction trials](deepseek-expert-trials.md) for the later 110 GB tests. Eligible warm suffixes through 3,328 tokens can keep the expanded expert banks when the staging buffer and scratch space fit.
 
+See the [prediction and eviction benchmark](deepseek-prediction.md) for the optional suffix predictor (`BADGER_DEEPSEEK_SUFFIX=1`), repeated miss-based redistribution (`BADGER_DEEPSEEK_PRESSURE=1`) and five-tick eviction (`BADGER_DEEPSEEK_ROUTE_AGE=5`). The pressure policy takes precedence over one-shot learning.
+
+The [expert allocation experiment](deepseek-residency.md) keeps the fixed balanced layout by default. Set `BADGER_DEEPSEEK_LEARN_SLOTS=1` before starting the launcher to test one in-memory redistribution. Route recording is separate and disabled by default.
+
 ## State reuse
 
 - The system checkpoint ends at the first user marker, subject to the configured upper bound. A 512-token minimum allows short OpenCode prompts to qualify. Shorter prefixes skip this split. Moving workspace metadata or changing tool schemas can prevent reuse.
@@ -58,8 +62,10 @@ BADGER_DEEPSEEK_ASYNC=0 BADGER_DEEPSEEK_ADAPTIVE=0 BADGER_DEEPSEEK_PREFETCH=0 \
 | `BADGER_DEEPSEEK_SYSTEM_TOKENS=7168` | OpenCode launcher default. Save one checkpoint at this token count or the first user marker, whichever comes first. A changing skill list can shorten the common prefix. Restore only exact token matches. |
 | `BADGER_DEEPSEEK_EARLY_TOKENS=0` | A positive value below the system boundary adds a second split. This can increase cold prefill time and displace the shared checkpoint when automatic titles use another slot. |
 | `BADGER_DEEPSEEK_DRAFT_ROWS=auto` | Start at two predicted rows per next layer. Reassess after at least 128 scheduled rows. Increase by one at 90% or higher use and decrease by one below 75%, staying within 1–6. Integers 0–6 select fixed widths. Zero disables speculative row reads and keeps route retention. |
-| `BADGER_DEEPSEEK_ROUTE_AGE=4` | OpenCode launcher default. Age expert popularity by four ticks per fused verification route on the elastic DeepSeek profile. Set 1 to restore the original eviction rate. Other supported values are 2 and 8. |
+| `BADGER_DEEPSEEK_ROUTE_AGE=4` | OpenCode launcher default. Age expert popularity by four ticks per fused verification route on the elastic DeepSeek profile. Set 1 to restore the original eviction rate. Other supported values are 2, 5 and 8. |
 | `BADGER_DEEPSEEK_ASYNC=1` | Start a native C++ dispatch group after the bank fence and before submitting resident Metal projections. Join before exposing any new row, including error paths. Rebuild the native library before testing. |
+| `BADGER_DEEPSEEK_PREFETCH_LAYERS=1` | Queue speculative reads up to one through four layers ahead in draft mode. Default 1. See [GPU and prefetch measurements](deepseek-prefetch.md). |
+| `BADGER_DEEPSEEK_GPU_PROBE=1` | Optional profiling with sampled Metal fences and remaining host read waits. Disable for normal use. |
 | `BADGER_DEEPSEEK_PREFETCH=draft` | Use the previous 16-token context and the DSpark proposal to predict routes. Stage up to six missing experts of the next layer using alternate CPU buffers. Only target-selected misses can be installed. Protect likely next-block hits within slot capacity. Predictions remain in memory only. |
 | `BADGER_DEEPSEEK_ADAPTIVE=1` | Adjust the cumulative probability threshold in 0.10 steps after at least 32 proposed tokens. High acceptance allows more proposals. Low acceptance shortens them. Hardware-independent ceiling is the model's five DSpark positions. |
 | `BADGER_DEEPSEEK_BRANCHES=0` | Disable multi-boundary retention for a direct server invocation. The OpenCode launcher sets it to 1. |
