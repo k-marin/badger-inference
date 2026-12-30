@@ -164,6 +164,22 @@ class FlashNext(unittest.TestCase):
 
 
 class FlashContinuation(unittest.TestCase):
+    def test_residency_refresh_respects_overrides(self):
+        from badger_inference.swift import SwiftWorker
+        for slots in (0, 334):
+            for setting in (None, "0", "750"):
+                env = {} if setting is None else {"MLX_METAL_RESIDENCY_REFRESH_INTERVAL_MS": setting}
+                store = SimpleNamespace(family="qwen4_exp", root=Path("/model"), total=107 * GB,
+                                        q8_slots=slots)
+                with patch.dict("os.environ", env, clear=True), patch.object(Path, "is_file", return_value=True), \
+                     patch("badger_inference.swift.subprocess.Popen") as launch, \
+                     patch("badger_inference.swift.ResidentBudget"):
+                    ready = "ready 131072 8192" + (" q8=334" if slots else "")
+                    launch.return_value.stdout.readline.return_value = ready
+                    SwiftWorker(store, "flash-next", SimpleNamespace(gb=95, usable=95 * GB), 1)
+                    self.assertEqual(launch.call_args.kwargs["env"]["MLX_METAL_RESIDENCY_REFRESH_INTERVAL_MS"],
+                                     setting or "500")
+
     def test_resume_exact_tokens(self):
         from badger_inference.swift import SwiftWorker
         worker = SwiftWorker.__new__(SwiftWorker)
@@ -171,12 +187,13 @@ class FlashContinuation(unittest.TestCase):
         calls = []
 
         def generate(prompt, size, *args):
+            self.assertTrue(args[-1])
             calls.append((list(prompt), size))
             yield from range(size)
 
         worker._tokens = generate
         ids = [101]
-        self.assertEqual(list(worker.tokens(ids, 8194, set())), list(range(8192)) + [0, 1])
+        self.assertEqual(list(worker.tokens(ids, 8194, set(), agent=True)), list(range(8192)) + [0, 1])
         self.assertEqual(calls, [([101], 8192), ([101] + list(range(8192)), 2)])
         self.assertEqual(ids, [101])
 

@@ -102,6 +102,8 @@ def verification_guidance(messages, start, task):
 
 def prepare(chat, body, *, compact=False):
     messages, choice, tools = protocol.normalize(body)
+    if compact:
+        tools = dict(sorted(tools.items()))
     # Streamed DSML includes a blank line before the calls block. The
     # template inserts that delimiter again when replaying tool history.
     for i, msg in enumerate(messages):

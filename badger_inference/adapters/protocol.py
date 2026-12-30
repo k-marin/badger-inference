@@ -11,15 +11,26 @@ from referencing import Registry
 
 
 # Keep this prefix independent of task content so it can be reused across requests.
+DIRECT_EDIT = (
+    "When the full current source and intended change are already supplied, start "
+    "with the edit tool. Do not inspect directories or reread files unless there is "
+    "a concrete gap or a tool prerequisite."
+)
 COMPACT_GUIDANCE = (
     "Follow the user and workspace instructions. Complete the requested work without "
     "adding unrelated features. Preserve functionality, design, accessibility, safety "
     "and project conventions. Write maintainable, readable code. Reuse existing "
     "abstractions where appropriate. Never sacrifice quality for brevity. "
     "Use exact paths and identifiers from the current workspace and tool schemas. "
-    "Group related edits when safe. Reuse valid results and avoid repeating successful "
-    "work. Follow the specified verification procedure for all requested behavior. "
-    "Fix defects and repeat affected checks as permitted. Keep narration brief and "
+    "Before editing, check the relevant interfaces, input boundaries, error cases and "
+    "expected outputs against the request. Trace a normal case and an edge case mentally. "
+    "Group related edits when safe. Use direct editing tools. Skip scratch files, "
+    "version probes and repeated reads unless needed. Reuse valid results. "
+    "Follow the specified verification procedure for all requested behavior. "
+    "When given an exclusive check, finish the changes first, then run exactly that "
+    "command without extra scripts, probes or shell wrappers. On failure use the "
+    "diagnostic to repair the cause before retrying. Respect retry limits and denials. "
+    "Stop checking after success unless further checks were requested. Keep narration brief and "
     "report failures or unverified behavior honestly."
 )
 

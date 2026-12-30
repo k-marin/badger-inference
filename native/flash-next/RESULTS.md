@@ -470,3 +470,20 @@ VS Code Agent in a new empty folder, 100 GB plan, 334 slots per target layer, al
 The client sent 27 tools. The cold 22,637-token request emitted 33 tokens in 125.9 seconds including prefill. The verifier accepted 25 of 36 draft tokens. The editor executed one directory read. The follow-up reused 22,637 of 22,690 input tokens, evaluated 53 new tokens and returned EMPTY in 2.2 seconds. Editor total was 2m 8s. The worker reported 98.7 GB resident after the test. It saved five SSD prefix boundaries. This test did not exercise restoration after a restart or sustained coding throughput.
 
 Keep the MLX residency refresh interval at 500 ms for this profile. Before that change the OS compressed tens of GB of Metal allocations after idle. After enabling it, the short arithmetic probe took 1.4 seconds, and a 393-token simulated function request returned valid arguments in 5.2 seconds. Different cache conditions prevent attribution of the entire timing change to refresh.
+
+## December 30, 2026 · Q4 cold prefill
+
+Jundot/Qwen3.8-Flash-Next-oQ4e-mtp, depth 4, shortlist, full verification, 95 GB target, no preloaded n-gram shards. Model loading is excluded. The first request restored zero tokens. OS file caches were left intact.
+
+The [cold input check](README.md#cold-prefill-on-q4) used `architecture.md` with the one-sentence summary instruction and no idle delay. Each row used a fresh process with a 500 ms Metal residency refresh. The 11,091-token prompt returned the same first 16 token IDs each time.
+
+| Lookahead | Prefill seconds | Waiting for packed rows, ms | Chunks prefetched |
+|---|---:|---:|---:|
+| Off | 8.985 | 240 | 0 |
+| On | 7.693 | 22 | 5 |
+| On | 7.576 | 32 | 5 |
+| Off | 7.321 | 133 | 0 |
+
+Mean prefill fell from 8.153 to 7.635 seconds (6.4%). Mean row wait fell from 186 to 27 ms. The fastest individual trial had lookahead off. The small sample and variable system load limit conclusions about total latency.
+
+A separate development trial used the same 23,359 code tokens after 55 seconds idle. With both refresh and lookahead off it took 13.209 seconds. With both on it took 12.328 seconds. Both returned identical first 16 tokens. This pair cannot separate the two changes. A server request with 23,352 tokens took 13.363 seconds in target prefill, followed by 0.003 seconds when all IDs matched. These are synthetic measurements. The earlier 45.48-second VS Code SQL prefill needs a matched editor rerun before claiming a comparable gain.

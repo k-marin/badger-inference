@@ -13,6 +13,7 @@ private struct Command: Decodable {
   let count: Int
   let stops: [Int]
   let depth: Int
+  let agent: Bool?
 }
 private enum AdapterError: Error { case checkpoint, request, device }
 private func emit(_ line: String) {
@@ -42,7 +43,7 @@ private final class FlashPrefix {
     let last: MLXArray
     let next: Int32?
   }
-  enum Slot: Hashable { case chunk(Int), shared, nested, anchor, tail, prompt, generated }
+  enum Slot: Hashable { case chunk(Int), shared, nested, anchor, tail, prompt, generated, previousGenerated }
   let step: Int
 
   private let disk: PrefixDisk?
@@ -165,7 +166,7 @@ private final class FlashPrefix {
     return nil
   }
 
-  func save(_ slot: Slot, at n: Int, streams: MLXArray, next: Int32? = nil) {
+  func save(_ slot: Slot, at n: Int, streams: MLXArray, next: Int32? = nil, retainPrevious: Bool = false) {
     guard enabled else { return }
     // copy() includes the recurrent matrix and convolution, plus the
     // PLE convolution and XOR n-gram history where present.
@@ -176,6 +177,11 @@ private final class FlashPrefix {
     // A slice alone would pin the entire prefill buffer for each point.
     let last = take(streams, MLXArray([Int32(streams.dim(1) - 1)]), axis: 1)
     asyncEval(last)
+    // A client can reserialize the last few argument tokens. Preserve
+    // one earlier checkpoint for that branch, still subject to exact matching.
+    if slot == .generated && retainPrevious {
+      points[.previousGenerated] = points[.generated]
+    }
     points[slot] = Point(length: n, layers: layers, last: last, next: next)
   }
 
@@ -298,7 +304,7 @@ private let copyEnabled = !fastVerification
 // ends immediately before the shifted tokens in pending.
 private func speculate(
   _ model: Qwen4ExpModel, _ head: Qwen4ExpMTPDraftModel,
-  _ req: Command, _ prefix: FlashPrefix
+  _ req: Command, _ prefix: FlashPrefix, _ rows: FlashRows
 ) throws {
   let startTime = ProcessInfo.processInfo.systemUptime
   let point = try prefix.start(req.prompt, model: model, head: head)
@@ -312,9 +318,21 @@ private func speculate(
     hidden = point.last
   } else {
     let ids = MLXArray(Array(req.prompt.dropFirst(n))).reshaped(1, -1)
+    let boundary = prefix.boundary(n, total: req.prompt.count)
+    let env = ProcessInfo.processInfo.environment
+    let pipeline: FlashRowPipeline?
+    // Match the 64-token reserved tail in Qwen4Exp.prefillStreams.
+    if n == 0, req.prompt.count > prefix.step + 64, env["BADGER_FLASH_Q8_SLOTS"] == nil,
+       let width = PrefillParameters(stepSize: prefix.step).chunkLength(forChunking: req.prompt.count - 64) {
+      let reader = FlashRowPipeline(rows, prompt: req.prompt, boundary: boundary,
+        width: width, ahead: env["BADGER_PREFETCH_ROWS"] != "0")
+      pipeline = reader
+      model.badgerBack(reader.gather)
+    } else { pipeline = nil }
+    defer { if pipeline != nil { model.badgerBack(rows.gather) } }
     let (first, features, _) = try model.badgerForward(
       ids, target, prefill: true, step: prefix.step,
-      boundary: prefix.boundary(n, total: req.prompt.count)
+      boundary: boundary
     ) { end, streams in
       prefix.chunk(n + end, streams: streams)
       if n + end < req.prompt.count && ProcessInfo.processInfo.environment["BADGER_FLASH_Q8_SLOTS"] != nil {
@@ -322,6 +340,9 @@ private func speculate(
       }
     }
     current = first.item(Int32.self)
+    if let pipeline, env["BADGER_PROFILE"] == "1" {
+      log("Flash rows hits=\(pipeline.hits) wait=\(pipeline.wait)s")
+    }
     hidden = point.map { concatenated([$0.last, features], axis: 1) } ?? features
   }
   if ProcessInfo.processInfo.environment["BADGER_PROFILE"] == "1" {
@@ -401,15 +422,18 @@ private func speculate(
       }
       proposals = concatenated(guesses, axis: 1)
     }
-    let snapshot = rounds == 0 || prefix.tokens.count - lastSaved >= 192
+    // Short tool calls often end before the ordinary decode checkpoint.
+    // Bound the extra snapshots to the beginning of the response.
+    let interval = req.agent == true && lastSaved - req.prompt.count < 384 ? 64 : 192
+    let snapshot = rounds == 0 || prefix.tokens.count - lastSaved >= interval
     // The draft graph has captured its cache inputs. On checkpoint rounds
     // let the GPU finish it while the CPU snapshots committed target state.
     if snapshot && prefix.enabled, let proposals { asyncEval(proposals) }
     if rounds == 0 {
       prefix.save(.prompt, at: req.prompt.count, streams: hidden, next: current)
-    } else if prefix.tokens.count - lastSaved >= 192 {
+    } else if snapshot {
       lastSaved = prefix.tokens.count
-      prefix.save(.generated, at: lastSaved, streams: hidden, next: current)
+      prefix.save(.generated, at: lastSaved, streams: hidden, next: current, retainPrevious: req.agent == true)
     }
     let block: [Int32]
     if let copied {
@@ -580,7 +604,7 @@ private func serve(_ root: URL) throws {
     let params = GenerateParameters(maxTokens: req.count, temperature: 0)
     if req.depth <= 1 { prefix.reset() }
     if req.depth > 1 {
-      try speculate(model, head, req, prefix)
+      try speculate(model, head, req, prefix, rows)
       if !prefix.enabled { prefix.reset() }
     } else if req.depth == 0 {
       var it = try TokenIterator(prompt: MLXArray(req.prompt), model: model, parameters: params)

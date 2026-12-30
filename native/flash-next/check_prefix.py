@@ -17,7 +17,11 @@ def main():
                     default=Path(__file__).resolve().parents[1] / ".build-flash-next/BadgerSwift")
     ap.add_argument("--long", action="store_true", help="also replay a ~20K prompt")
     ap.add_argument("--retry-only", action="store_true", help="compare system and suffix retry placement")
+    ap.add_argument("--cold-input", type=Path, help="replay a UTF-8 file without prompt cache reuse")
+    ap.add_argument("--idle", type=int, default=0, help="seconds to idle before the cold request")
     args = ap.parse_args()
+    if args.idle < 0 or (args.idle and not args.cold_input) or (args.cold_input and (args.long or args.retry_only)):
+        ap.error("use --idle with --cold-input alone")
     tok = AutoTokenizer.from_pretrained(args.model, local_files_only=True, trust_remote_code=False)
 
     def chat(text):
@@ -27,6 +31,11 @@ def main():
 
     env = dict(os.environ, BADGER_PREFIX_CACHE="1", MLX_MAX_MB_PER_BUFFER="128",
                MLX_MAX_OPS_PER_BUFFER="16")
+    if args.cold_input:
+        prompt = chat(args.cold_input.read_text(encoding="utf-8") + "\n\nSummarize the text in one sentence.")
+        if not 1 <= len(prompt) <= 131072 - 16:
+            ap.error("cold input must contain 1 to 131056 tokens")
+        env.update(BADGER_PROFILE="1", BADGER_FLASH_FAST="0", BADGER_FLASH_DISK_PREFIX="0")
     if args.retry_only:
         env["BADGER_FLASH_DISK_PREFIX"] = "0"
     with tempfile.TemporaryFile() as log, subprocess.Popen(
@@ -37,10 +46,10 @@ def main():
             raise RuntimeError(os.pread(log.fileno(), 8192, 0).decode())
         cursor = log.tell()
 
-        def run(label, prompt, count=48, cancel=None, reuse=None, allow_eos=False):
+        def run(label, prompt, count=48, cancel=None, reuse=None, allow_eos=False, agent=False, minimum=0):
             nonlocal cursor
             start = time.perf_counter()
-            request = dict(prompt=prompt, stops=[248044, 248046], count=count, depth=4)
+            request = dict(prompt=prompt, stops=[248044, 248046], count=count, depth=4, agent=agent)
             worker.stdin.write(json.dumps(request) + "\n")
             worker.stdin.flush()
             out = []
@@ -64,6 +73,7 @@ def main():
             match = re.search(r"common=(\d+) reused=(\d+) fresh=(\d+) draft=(\d+)", detail)
             assert match and (out or allow_eos), label
             common, used, fresh, draft = map(int, match.groups())
+            assert used >= minimum, (label, used, minimum)
             assert used <= common and used + fresh == len(prompt)
             assert draft == max(0, used - 1)
             if reuse == "partial":
@@ -85,6 +95,12 @@ def main():
             # An unrelated first ID invalidates the one live branch.
             run("reset", [42, 43], 1)
             return run(label, prompt, count, reuse=0)
+
+        if args.cold_input:
+            time.sleep(args.idle)
+            output = run("cold", prompt, count=16, reuse=0, agent=True)
+            print("Continuation IDs", output)
+            return
 
         if args.retry_only:
             from badger_inference.adapters import qwen
@@ -144,6 +160,16 @@ def main():
         p = chat("Write a complete HTML todo app in one file. Start with <!doctype html>.")
         ref = run("original", p, 256)
         assert run("repeat", p, 64, reuse=len(p)) == ref[:64]
+        # A short agent turn may be reserialized just before the newest
+        # snapshot. Both the newest and preceding point must be reusable.
+        for length, minimum in ((150, 128), (95, 64)):
+            extension = p + ref[:length]
+            run("ordinary-seed", p, 165)
+            reference = run("ordinary-extension", extension, 12, reuse=len(p))
+            assert run("agent-seed", p, 165, agent=True) == ref[:165]
+            warm = run("agent-extension", extension, 12, agent=True, minimum=len(p) + minimum)
+            assert warm == reference
+            assert warm == ref[length:length+12] == cold("agent-reference", extension, 12)
         run("cancel", p, 512, cancel=205)
         ext = p + ref[:200] + tok.encode("\n  ", add_special_tokens=False)
         warm = run("generated-prefix", ext, 16, reuse="generated")

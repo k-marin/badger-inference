@@ -16,8 +16,16 @@ class InvalidCall(ValueError):
     pass
 
 
+class RepeatedCall(InvalidCall):
+    """A repeated denied call or redundant verification caught before client dispatch."""
+
+
 def prepare(chat, body, *, retry=False, compact=False, flash=False, effort=None):
     messages, choice, tools = protocol.normalize(body, flash=flash)
+    if compact:
+        # Tool discovery can return identical definitions in different orders.
+        # Keep each schema, its property order and the original history intact.
+        tools = dict(sorted(tools.items()))
     # Required calls already prefill the XML opening token, so there is
     # no free generation before the tool arguments on that path.
     thinking = flash and effort is not None and choice != "required"
@@ -72,7 +80,14 @@ def prepare(chat, body, *, retry=False, compact=False, flash=False, effort=None)
                 " parameter with </parameter> before starting the next. Do not repeat"
                 " a parameter or place Markdown fences around file contents."
             )
-        if retry and flash:
+        if isinstance(retry, RepeatedCall):
+            messages.append(dict(role="user", content=(
+                "Badger tool validation feedback: the duplicate call was not dispatched. "
+                "Use the existing result. If it passed, finish any remaining requested work "
+                "or summarize. If it failed, repair the cause before an allowed retry. "
+                "Respect denials and stop conditions. Never claim an unrun check passed."
+            )))
+        elif retry and flash:
             # Keep the leading template and all previous tool results identical.
             # Flash only permits a single system turn. Label the adapter's own
             # feedback separately and never replay rejected model arguments.
@@ -140,6 +155,10 @@ def prepare(chat, body, *, retry=False, compact=False, flash=False, effort=None)
         preference += (
             " Give a short honest summary including anything untested. Stop when done."
         )
+        # Give direct-edit guidance only for clients exposing an editor.
+        if tools.keys() & {"edit", "edit_file", "editFiles", "apply_patch", "applyPatch",
+                           "replace_string_in_file", "multi_replace_string_in_file", "write_file"}:
+            messages[0]["content"] += " " + protocol.DIRECT_EDIT
         messages[0]["content"] += "\n\n" + guide + "\n\n" + preference
     elif compact and tools:
         # Qwen attaches tool schemas to the first system message. Keep

@@ -160,10 +160,33 @@ With MTP depths 2 through 6 the worker keeps one branch of token IDs and model s
 
 The worker keeps up to 32 intermediate checkpoints plus the end of a shared header, one longer boundary for a nested retry, a point near the end of the prompt, the prompt itself and a rolling checkpoint during generation. It records only accepted target inputs. A changed token excludes every checkpoint beyond that position. If the cache offsets disagree, the worker starts over. Restarting clears the live branch. A disk checkpoint can restore long matching prefixes. Requests are serialized and unrelated chats can evict each other.
 
+Compact tool requests sort functions by name so discovery order alone does not invalidate the header. The Swift worker takes a checkpoint about every 64 committed tokens for the first 384 generated tokens, then returns to the ordinary 192-token interval. It retains one earlier generated checkpoint in case the editor reformats the last arguments. Strict target verification and exact prefix matching still apply.
+
+In a Q4 run of `check_prefix.py --long` with depth 4 and disk reuse disabled, two synthetic follow-ups needed 16 and 29 fresh prompt tokens in agent mode versus 150 and 95 with ordinary checkpoints. Both matched the cold continuation for 12 tokens. This measures prompt reuse on synthetic branches. Measure wall time and first-pass success separately on real agent tasks.
+
 * `BADGER_PREFIX_CACHE=0` disables cross-request reuse. Use this when comparing cold prompts or when prompt state should be released between requests.
 * `BADGER_PREFILL_STEP=2048` sets the maximum target prefill chunk. Accepted values range from 512 to 2048. The draft still uses up to 512 tokens. Different chunk boundaries can change floating-point rounding and occasionally the greedy continuation.
 * `BADGER_PARALLEL_ROWS=0` restores serial gathers for the mapped embedding table. Large prefill chunks use up to 64 independent token ranges. For verification blocks of two to eight positions, each token uses four disjoint ranges of hash heads so several mapped pages can be read concurrently. This scheduling change preserves the original row addresses and packed values.
 * `BADGER_PROFILE=1` adds target prefill time and MLX allocation statistics. In each `Flash prefix` line, `common` counts matching IDs, `reused` is the restored target position, `fresh` is the suffix length and `draft` is the restored MTP position. The Python expert-cache counter measures a different operation.
+
+### Cold prefill on Q4
+
+For a long request with zero restored tokens, the Swift worker packs the next chunk's mapped n-gram rows on a CPU queue while Metal processes the current chunk. Only one chunk is queued. The worker checks every token ID, including the preceding two tokens, and the hash parameters before consuming the bytes. A mismatch triggers a synchronous gather. The MLX operations, precision, target verification and 32 GB mapped table stay unchanged. Short prompts, partial cache hits, decode and paged Q8 use the existing gather path.
+
+* Set `BADGER_PREFETCH_ROWS=0` to disable lookahead. With `BADGER_PROFILE=1`, the `Flash rows` line reports hits and seconds spent waiting for packed data, including synchronous gathers. It excludes reading IDs from MLX and GPU dequantization.
+* Badger requests Metal residency every 500 ms on both Flash Next variants to reduce the risk of memory compression during idle time. This can keep more memory resident between requests. Set `MLX_METAL_RESIDENCY_REFRESH_INTERVAL_MS=0` to disable the refresh.
+* To test an identical input with no prompt reuse, stop other engines, set `MODEL` to the local Q4 checkpoint directory and use a Python environment with Transformers. The direct worker bypasses the launcher, so pass the refresh setting explicitly.
+
+```sh
+export BADGER_DRAFT_HEAD=shortlist BADGER_FLASH_Q4_TARGET_BYTES=95000000000
+export MLX_METAL_RESIDENCY_REFRESH_INTERVAL_MS=500
+for ahead in 0 1 1 0; do
+  BADGER_PREFETCH_ROWS=$ahead python3 native/flash-next/check_prefix.py "$MODEL" \
+    --cold-input architecture.md --idle 55
+done
+```
+
+Compare the continuation IDs and first-token times. Repeat with refresh set to zero to isolate the idle policy. Loading and the idle interval are excluded. Zero prompt reuse does not flush macOS file caches.
 
 ### Restartable Flash Next prefix cache
 

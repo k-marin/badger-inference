@@ -35,8 +35,8 @@ class SwiftWorker:
                     raise ValueError("Q8 paging requires full target verification")
                 environment["BADGER_FLASH_Q8_SLOTS"] = str(slots)
                 environment.setdefault("BADGER_ADAPTIVE_MTP", "1")
-                # macOS may release a standing Metal residency request after GPU idle.
-                environment.setdefault("MLX_METAL_RESIDENCY_REFRESH_INTERVAL_MS", "500")
+            # macOS may release a standing Metal residency request after GPU idle.
+            environment.setdefault("MLX_METAL_RESIDENCY_REFRESH_INTERVAL_MS", "500")
             environment["BADGER_FLASH_REPORT_LIMITS"] = "1"
             if not slots:
                 environment["BADGER_FLASH_Q4_TARGET_BYTES"] = str(min(plan.gb * 10**9, plan.usable))
@@ -110,7 +110,7 @@ class SwiftWorker:
         self.proc.stdin.write(json.dumps(request) + "\n")
         self.proc.stdin.flush()
 
-    def tokens(self, ids, limit, stops, lookup=0, pattern=0):
+    def tokens(self, ids, limit, stops, lookup=0, pattern=0, *, agent=False):
         if self.flash_next:
             from .adapters.flash_next import WORKER_OUTPUT, MAX_CONTEXT, MAX_OUTPUT
 
@@ -124,7 +124,7 @@ class SwiftWorker:
                 while remaining:
                     size = min(remaining, WORKER_OUTPUT)
                     start = len(prompt)
-                    chunk = self._tokens(prompt, size, stops, lookup, pattern)
+                    chunk = self._tokens(prompt, size, stops, lookup, pattern, agent)
                     try:
                         for token in chunk:
                             prompt.append(token)
@@ -135,13 +135,13 @@ class SwiftWorker:
                         return
                     remaining -= size
                 return
-        yield from self._tokens(ids, limit, stops, lookup, pattern)
+        yield from self._tokens(ids, limit, stops, lookup, pattern, agent)
 
-    def _tokens(self, ids, limit, stops, lookup, pattern):
+    def _tokens(self, ids, limit, stops, lookup, pattern, agent=False):
         self.send(
             dict(
                 prompt=ids,
-                **(dict(depth=self.store.mtp_depth) if self.flash_next else {}),
+                **(dict(depth=self.store.mtp_depth, agent=agent) if self.flash_next else {}),
                 **(dict(learned=16, threshold=0.60, fusedTrial=True) if self.dflash else {}),
                 lookup=0 if self.dflash else lookup,
                 pattern=pattern if self.zero is not None and not self.dflash else 0,

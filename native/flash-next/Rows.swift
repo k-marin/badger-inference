@@ -1,6 +1,7 @@
 import Foundation
 import MLX
 import Metal
+import Synchronization
 
 // Gather only the selected PLE rows. The 128 on-disk shards are partitions of
 // one logical table, not one shard per hash head.
@@ -113,9 +114,14 @@ final class FlashRows: Sendable {
   func gather(_ history: MLXArray, _ mul: [Int64], _ sizes: [Int], _ eos: Int) -> MLXArray {
     let ids = history.asArray(Int32.self)
     let n = ids.count - 2
-    precondition(
-      history.dim(0) == 1 && mul.count >= 3 && sizes.count == 16
-        && sizes.reduce(0, +) <= rows * banks.count)
+    precondition(history.dim(0) == 1)
+    return unpack(pack(ids, mul, sizes, eos), n)
+  }
+
+  fileprivate func pack(_ ids: [Int32], _ mul: [Int64], _ sizes: [Int], _ eos: Int) -> Data {
+    precondition(ids.count > 2 && mul.count >= 3 && sizes.count == 16
+      && sizes.reduce(0, +) <= rows * banks.count)
+    let n = ids.count - 2
     var packed = Data(count: n * 16 * (widthBytes + 20))
     packed.withUnsafeMutableBytes { (dest: UnsafeMutableRawBufferPointer) in
       let output = Output(base: dest.baseAddress!)
@@ -160,6 +166,10 @@ final class FlashRows: Sendable {
         DispatchQueue.concurrentPerform(iterations: jobs, execute: copy)
       }
     }
+    return packed
+  }
+
+  fileprivate func unpack(_ packed: Data, _ n: Int) -> MLXArray {
     let len = n * 16
     let w = MLXArray(packed[..<(widthBytes * len)], [len, widthBytes/4], dtype: .uint32)
     let s = MLXArray(packed[(widthBytes * len)..<((widthBytes + 10) * len)], [len, 5], dtype: .bfloat16)
@@ -349,5 +359,73 @@ final class FlashPager {
       }
       banks.append(Bank(spans,slots))
     }
+  }
+}
+
+// Request-local, single-consumer PLE lookahead. Only the CPU packing job
+// runs on the background queue. MLX arrays stay on the worker thread.
+final class FlashRowPipeline {
+  private final class Job: Sendable {
+    let ids: [Int32]
+    let mul: [Int64]
+    let sizes: [Int]
+    let eos: Int
+    let result = Mutex<Data?>(nil)
+    let ready = DispatchGroup()
+    init(_ ids: [Int32], rows: FlashRows, mul: [Int64], sizes: [Int], eos: Int) {
+      self.ids = ids
+      self.mul = mul
+      self.sizes = sizes
+      self.eos = eos
+      DispatchQueue.global(qos: .userInitiated).async(group: ready) { [self] in
+        let data = rows.pack(ids, mul, sizes, eos)
+        result.withLock { $0 = data }
+      }
+    }
+  }
+  let rows: FlashRows
+  private let prompt: [Int32]
+  private let boundary: Int
+  private let width: Int
+  private var cursor = 0
+  private var job: Job?
+  private(set) var hits = 0
+  private(set) var wait = 0.0
+  private let ahead: Bool
+
+  init(_ rows: FlashRows, prompt: [Int32], boundary: Int, width: Int, ahead: Bool) {
+    self.rows = rows
+    self.prompt = prompt
+    self.boundary = boundary
+    self.width = width
+    self.ahead = ahead
+  }
+
+  func gather(_ history: MLXArray, _ mul: [Int64], _ sizes: [Int], _ eos: Int) -> MLXArray {
+    precondition(history.dim(0) == 1)
+    let ids = history.asArray(Int32.self)
+    let n = ids.count - 2
+    let start = ProcessInfo.processInfo.systemUptime
+    let data: Data
+    // Always join, even on a changed chunk boundary, to bound outstanding work.
+    job?.ready.wait()
+    if let job, job.ids == ids, job.mul == mul, job.sizes == sizes, job.eos == eos,
+       let packed = job.result.withLock({ $0 }) {
+      data = packed
+      hits += 1
+    } else {
+      data = rows.pack(ids, mul, sizes, eos)
+    }
+    job = nil
+    wait += ProcessInfo.processInfo.systemUptime - start
+    cursor += n
+    if ahead && cursor >= 2 && cursor < prompt.count - 64 {
+      var end = min(prompt.count - 1, (cursor / width + 1) * width)
+      if cursor < boundary { end = min(end, boundary) }
+      // The single PLE layer uses the preceding two token IDs. Check them
+      // against the actual cache history before trusting any packed bytes.
+      job = Job(Array(prompt[(cursor - 2)..<end]), rows: rows, mul: mul, sizes: sizes, eos: eos)
+    }
+    return rows.unpack(data, n)
   }
 }

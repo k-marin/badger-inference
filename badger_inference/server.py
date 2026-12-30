@@ -12,7 +12,7 @@ import psutil
 from mlx_lm.models.cache import make_prompt_cache
 from tokenizers import Tokenizer
 
-from .adapters import dsml, protocol, qwen
+from .adapters import agent_checks, dsml, protocol, qwen
 from .budget import status_file
 from .engine import G, load, log
 from .speed import SpeedMeter
@@ -323,7 +323,7 @@ class Prefix:
 prefix = Prefix()
 
 
-def generate(ids, limit, recipients=("user",), tools=None, lookup=0, pattern=0, file_path="", mtp_depth=None, bundle=()):
+def generate(ids, limit, recipients=("user",), tools=None, lookup=0, pattern=0, file_path="", mtp_depth=None, bundle=(), agent=False):
     if store.family == "inkling_mm_model":
         yield from model.generate(ids, limit, tools or {}, recipients, meter)
         return
@@ -360,7 +360,7 @@ def generate(ids, limit, recipients=("user",), tools=None, lookup=0, pattern=0, 
         meter.begin(started, len(ids))
     try:
         if worker is not None:
-            stream = worker.tokens(ids, limit, stops, lookup, pattern)
+            stream = worker.tokens(ids, limit, stops, lookup, pattern, **({"agent": True} if agent else {}))
             target = "user"
         elif store.family != "muse_spark":
             neural = None
@@ -652,6 +652,7 @@ def chat_response(body, ids, limit, recipients, tools, compact=False):
                           and bool(getattr(store, "reasoning_effort", None)))
     dispatched = False
     sent = False
+    guarded = compact and bool(tools) and store.family in qwen.FAMILIES and recipients == ("auto",)
     for attempt in range(2):
         try:
             pieces = generate(
@@ -662,6 +663,7 @@ def chat_response(body, ids, limit, recipients, tools, compact=False):
                 body.get("badger_lookup", 0),
                 body.get("badger_pattern", 0),
                 file_path=step.path if step else "",
+                agent=compact and bool(tools) and store.family == "qwen4_exp",
             )
             if store.family == "muse_spark" and tools:
                 pieces = protocol.checked_reply(body, tools, pieces)
@@ -669,6 +671,10 @@ def chat_response(body, ids, limit, recipients, tools, compact=False):
                 if piece == "":
                     continue
                 if isinstance(piece, dict):
+                    if guarded and not dispatched and agent_checks.redundant(body, piece):
+                        # Release the single-flight worker before local regeneration.
+                        pieces.close()
+                        raise qwen.RepeatedCall("Repeated denied call or unchanged verification")
                     dispatched = True
                 sent = True
                 yield piece
@@ -677,13 +683,17 @@ def chat_response(body, ids, limit, recipients, tools, compact=False):
             log("Rejected tool call", str(exc))
             if recipients == ("required",):
                 raise
-            if not attempt and not dispatched and (not sent or retry_after_status):
-                revised, recipients, tools = prepare(body, compact, retry=True)
+            duplicate = isinstance(exc, qwen.RepeatedCall)
+            if not attempt and not dispatched and (not sent or retry_after_status or duplicate):
+                revised, recipients, tools = prepare(body, compact, retry=exc if duplicate else True)
                 if len(revised) <= INPUT:
                     ids = revised
                     if sent:
                         yield "\n\n"
                     continue
+            if duplicate:
+                yield "\n\nI skipped a repeated tool request. No new action ran for that call."
+                return
             if not tools:
                 yield (
                     "\n\nNo tools were available. No command ran and no file was changed. "
