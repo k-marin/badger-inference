@@ -38,7 +38,7 @@ class Prefix:
                 and os.getenv("BADGER_DEEPSEEK_BRANCHES",
                               "1" if getattr(store, "cache_system", False) else "0") == "1"):
             from .adapters.deepseek_prefix import Boundaries
-            self.branches = Boundaries()
+            self.branches = Boundaries(early=getattr(store, "early_cap", 0))
         self.save_batches = (
             store.family == "qwen3_next" and getattr(store, "metal_rows", False)
             and getattr(store, "policy", None) is not None and BATCH > 1
@@ -233,7 +233,7 @@ class Prefix:
                         ids, tok.token_to_id("<｜User｜>"), store.system_cap
                     )
                     early = getattr(store, "early_cap", 0) if self.branches is not None else 0
-                    for cut in ([early, cut] if 0 < early < cut else [cut]):
+                    for cut in dsml.system_cuts(early, cut):
                         if cut <= same:
                             continue
                         run(model, self.kv, ids[same:cut], store, log)
@@ -351,6 +351,9 @@ def generate(ids, limit, recipients=("user",), tools=None, lookup=0, pattern=0, 
     native = store.family == "qwen4_exp" or (store.family == "qwen3_next" and bool(tools))
     required = native and recipients == ("required",)
     pending = required
+    reasoning = store.family == "qwen4_exp" and getattr(store, "reasoning_effort", None) and not required
+    reasoning_end = tok.token_to_id("</think>") if reasoning else None
+    visible_start = 0
     stream = None
     failed = False
     if meter:
@@ -442,6 +445,8 @@ def generate(ids, limit, recipients=("user",), tools=None, lookup=0, pattern=0, 
                         forced = tokens(extra)[::-1]
                         i = forced.pop()
             if i is None or i in stops:
+                if reasoning:
+                    raise ValueError("Flash Next ended before closing its reasoning block")
                 if target != "user" or pending:
                     raise ValueError("Incomplete tool request")
                 return
@@ -450,8 +455,20 @@ def generate(ids, limit, recipients=("user",), tools=None, lookup=0, pattern=0, 
                 if first is None:
                     first = last
             result.append(i)
+            if store.family == "deepseek_v4" and len(result) % 512 == 0:
+                mx.clear_cache()
             if meter:
                 meter.token(len(result), last[0] if profile else time.monotonic())
+            if reasoning:
+                # Count the private prefix in usage, never decode it as visible
+                # content or parse a proposed tool call from inside it.
+                if i == reasoning_end:
+                    reasoning = False
+                    visible_start = len(result)
+                    log("Flash Next thinking tokens", visible_start - 1)
+                elif len(result) % 256 == 0 and getattr(store, "pulse", None):
+                    store.pulse()
+                continue
             # Once inside XML there is no text to stream. Decode the entire
             # payload only when the closing marker can be complete. The
             # marker is ASCII, at most one byte per fallback token.
@@ -462,7 +479,7 @@ def generate(ids, limit, recipients=("user",), tools=None, lookup=0, pattern=0, 
                 not in tok.decode(result[-(len(qwen.CLOSE) + 1) :], skip_special_tokens=True)
             ):
                 continue
-            text = tok.decode(result, skip_special_tokens=True)
+            text = tok.decode(result[visible_start:] if visible_start else result, skip_special_tokens=True)
             if native:
                 visible, call = qwen.split((qwen.OPEN if required else "") + text)
                 pending = call is not None
@@ -497,6 +514,12 @@ def generate(ids, limit, recipients=("user",), tools=None, lookup=0, pattern=0, 
             elif not text.endswith("\ufffd") and text.startswith(emitted):
                 yield text[len(emitted) :]
                 emitted = text
+                if bundle and "```" in text[-8:]:
+                    from .adapters.deepseek_text import complete
+
+                    if complete(text, bundle):
+                        log("V4 text response finished three requested web blocks")
+                        return
             if step + 1 < limit and stream is None:
                 scores = prefix.feed([i])
         if target != "user" or pending:
@@ -546,6 +569,10 @@ def generate(ids, limit, recipients=("user",), tools=None, lookup=0, pattern=0, 
             kind = "Muse" if store.family == "muse_spark" else "Expert"
             log(f"{kind} prefetch | scheduled {count} | used {useful} | extra {count-useful}")
             if hasattr(ahead, "pipeline"):
+                if getattr(ahead, "router", None):
+                    log(ahead.router.report())
+                if getattr(ahead, "direct", None):
+                    log(ahead.direct.report())
                 if ahead.suffix:
                     log(f"Expert suffix | sent {ahead.partial_sent-partial_before[0]} "
                         f"| matched {ahead.partial_hits-partial_before[1]} "
@@ -572,6 +599,27 @@ def generate(ids, limit, recipients=("user",), tools=None, lookup=0, pattern=0, 
 
 def chat_response(body, ids, limit, recipients, tools, compact=False):
     if store.family == "deepseek_v4":
+        if tools:
+            from .adapters import deepseek_agent
+            pieces = generate(ids, min(limit, 6144))
+            try:
+                output = list(deepseek_agent.response(
+                    pieces, tools, required=recipients == ("required",),
+                    parallel=body.get("parallel_tool_calls") is not False,
+                    single_create=len(tools) == 1 and next(iter(tools)) in ("create", "create_file")))
+                for item in output:
+                    if isinstance(item, dict):
+                        deepseek_agent.prevent_duplicate(body, item)
+                yield from output
+            except ValueError as error:
+                if recipients == ("required",):
+                    raise
+                log("Rejected V4 tool response", type(error).__name__)
+                yield ("The model did not finish a valid tool call. No action was taken "
+                       "on this turn. Try requesting a smaller edit.")
+            finally:
+                pieces.close()
+            return
         from .adapters.deepseek_text import web_bundle
 
         yield from generate(ids, limit, recipients, tools, bundle=web_bundle(body))
@@ -598,7 +646,11 @@ def chat_response(body, ids, limit, recipients, tools, compact=False):
         recipients = ["create"]
         log("Muse explicit file list, requesting next file")
     # A client retry would replay the same greedy output. Retry locally with
-    # explicit tool guidance only before any assistant content is committed.
+    # explicit tool guidance. Flash thinking may emit a status sentence
+    # before an invalid XML call. Never replay a dispatched tool.
+    retry_after_status = (store.family == "qwen4_exp" and bool(tools)
+                          and bool(getattr(store, "reasoning_effort", None)))
+    dispatched = False
     sent = False
     for attempt in range(2):
         try:
@@ -616,6 +668,8 @@ def chat_response(body, ids, limit, recipients, tools, compact=False):
             for piece in pieces:
                 if piece == "":
                     continue
+                if isinstance(piece, dict):
+                    dispatched = True
                 sent = True
                 yield piece
             return
@@ -623,10 +677,12 @@ def chat_response(body, ids, limit, recipients, tools, compact=False):
             log("Rejected tool call", str(exc))
             if recipients == ("required",):
                 raise
-            if not sent and not attempt:
+            if not attempt and not dispatched and (not sent or retry_after_status):
                 revised, recipients, tools = prepare(body, compact, retry=True)
                 if len(revised) <= INPUT:
                     ids = revised
+                    if sent:
+                        yield "\n\n"
                     continue
             if not tools:
                 yield (
@@ -681,12 +737,16 @@ def prepare(body, compact=False, *, retry=False):
         return ids, recipients, tools
     if store.family in qwen.FAMILIES:
         return qwen.prepare(
-            chat, body, compact=compact, retry=retry, flash=store.family == "qwen4_exp"
+            chat, body, compact=compact, retry=retry, flash=store.family == "qwen4_exp",
+            effort=getattr(store, "reasoning_effort", None),
         )
     if store.family == "muse_spark":
         text, recipients, tools = protocol.prompt(body)
         return [200000] + tokens(text), recipients, tools
     if body.get("tools") and body.get("tool_choice") != "none":
+        if store.family == "deepseek_v4":
+            from .adapters import deepseek_agent
+            return deepseek_agent.prepare(tok, body)
         raise ValueError("This adapter is text only. Select Ask and disable tools.")
     messages = []
     for msg in body["messages"]:
@@ -810,10 +870,14 @@ class Handler(BaseHTTPRequestHandler):
                 tools and (worker is not None or store.family == "muse_spark")
             )
             default_limit = OUTPUT if full_budget else min(1024, OUTPUT)
+            if (store.family == "qwen4_exp" and getattr(store, "reasoning_effort", None)
+                    and not (body.get("max_completion_tokens") or body.get("max_tokens"))):
+                from .adapters.flash_next import MAX_OUTPUT
+                default_limit = min(MAX_OUTPUT, INPUT + OUTPUT - len(ids))
             limit = int(
                 body.get("max_completion_tokens") or body.get("max_tokens") or default_limit
             )
-            if not 1 <= limit <= OUTPUT or len(ids) > INPUT:
+            if not 1 <= limit <= max(OUTPUT, default_limit) or len(ids) > INPUT:
                 if store.family == "qwen4_exp":
                     message = (
                         f"Flash Next received {len(ids)} input tokens after formatting "
@@ -874,7 +938,7 @@ class Handler(BaseHTTPRequestHandler):
                         log("Muse validated tool call", piece["function"]["name"])
                     calls = msg.setdefault("tool_calls", [])
                     calls.append(piece)
-                    if store.family == "deepseek_v41":
+                    if store.family in ("deepseek_v4", "deepseek_v41"):
                         log("DeepSeek validated tool call", piece["function"]["name"])
                     if stream:
                         send(dict(tool_calls=[dict(index=len(calls) - 1, **piece)]))
@@ -969,6 +1033,10 @@ def start(
         stops.add(chat.eos_token_id)
         if store.family == "qwen4_exp":
             stops.update(store.cfg["eos_token_id"])
+            if getattr(store, "reasoning_effort", None):
+                if tok.token_to_id("</think>") is None or tok.token_to_id("</think>") in stops:
+                    raise ValueError("Flash Next needs a dedicated thinking terminator")
+                log("Flash Next thinking enabled", store.reasoning_effort)
     if prompt is None:
         auth = ("Bearer " + key).encode()
         server = Server(("127.0.0.1", p["port"]), Handler)
@@ -993,8 +1061,8 @@ def start(
             "BADGER_DEEPSEEK_SYSTEM_CACHE", "1" if compact else "0"
         ) == "1"
         store.early_cap = int(os.getenv("BADGER_DEEPSEEK_EARLY_TOKENS", "0"))
-        if store.early_cap and not 4096 <= store.early_cap <= 22528:
-            raise ValueError("BADGER_DEEPSEEK_EARLY_TOKENS must be 0 or 4096..22528")
+        if store.early_cap and not 3072 <= store.early_cap <= 22528:
+            raise ValueError("BADGER_DEEPSEEK_EARLY_TOKENS must be 0 or 3072..22528")
         store.system_cap = int(os.getenv("BADGER_DEEPSEEK_SYSTEM_TOKENS", "12288"))
         if not 4096 <= store.system_cap <= 22528:
             raise ValueError("BADGER_DEEPSEEK_SYSTEM_TOKENS must be 4096..22528")

@@ -39,6 +39,22 @@ class TestDSML(unittest.TestCase):
             "tools": [dict(type="function", function=TOOL)],
         }
 
+    @patch.dict("os.environ", BADGER_DEEPSEEK_WEB="1")
+    def test_web_compact_preserves_task_and_tool_history(self):
+        task = "Create three files: index.html, styles.css and script.js"
+        self.body["messages"][0]["content"] = task
+        for name in ("bash", "view", "other"):
+            self.body["tools"].append(dict(type="function", function=dict(TOOL, name=name)))
+        _, _, tools = dsml.prepare(self.chat, self.body, compact=True)
+        self.assertEqual(set(tools), {"create", "view", "bash", "other"})
+        self.assertEqual(self.chat.apply_chat_template.call_args.args[0][-1]["content"], task)
+        self.assertIn("other", dsml.prepare(self.chat, self.body)[2])
+        self.body["messages"].extend([
+            dict(role="assistant", content=None, tool_calls=[dict(id="a", function=dict(CALL, name="other"))]),
+            dict(role="tool", tool_call_id="a", content="ok"),
+        ])
+        self.assertIn("other", dsml.prepare(self.chat, self.body, compact=True)[2])
+
     def test_agent_history_and_schema(self):
         self.assertTrue(ADAPTERS["deepseek_v41"].tools)
         self.body["messages"].extend([
@@ -144,3 +160,60 @@ class TestDSML(unittest.TestCase):
                 dsml.parse(BLOCK, TOOLS, parallel=False)
             first, second = dsml.parse(BLOCK, TOOLS)
             self.assertNotEqual(first["id"], second["id"])
+
+
+@patch.dict("os.environ", BADGER_DEEPSEEK_WEB="1", BADGER_DEEPSEEK_VERIFY_GUIDE="1")
+class PricingReview(unittest.TestCase):
+    def setUp(self):
+        from pathlib import Path
+        task = (Path(__file__).resolve().parents[1]/"docs/benchmark-pricing-page.txt").read_text()
+        self.history = [dict(role="user", content=task)]
+        self.body = dict(messages=self.history, tools=[
+            dict(type="function", function=dict(TOOL, name=name))
+            for name in ("create", "view", "bash")])
+
+    def render(self):
+        chat = Mock()
+        chat.apply_chat_template.return_value = [1]
+        dsml.prepare(chat, self.body, compact=True)
+        return chat.apply_chat_template.call_args.args[0][2:]
+
+    def batch(self, name, *paths):
+        calls = [dict(id=f"{len(self.history)}-{i}", function=dict(name=name,
+                 arguments={"path": "/tmp/" + path})) for i, path in enumerate(paths)]
+        self.history.append(dict(role="assistant", content="", tool_calls=calls))
+        for call in reversed(calls):
+            self.history.append(dict(role="tool", tool_call_id=call["id"], content="result"))
+
+    def test_stable_replay_and_no_split_groups(self):
+        self.batch("create", "index.html", "styles.css", "script.js")
+        first = self.render()
+        self.assertIn("focused pass", first[-1]["content"])
+        self.assertEqual([m["role"] for m in first[-4:-1]], ["tool"]*3)
+        for i in range(9):
+            self.batch("view", "styles.css")
+        replay = self.render()
+        self.assertEqual(first, replay[:len(first)])
+        self.assertEqual(sum(m["role"] == "system" for m in replay), 2)
+        self.assertEqual(sum(m["role"] == "tool" for m in replay), 12)
+        self.assertFalse(any(m["role"] == "system" for m in self.history))
+        self.history.append(dict(role="user", content="Explain the plans"))
+        self.assertFalse(any(m["role"] == "system" for m in self.render()))
+
+    def test_no_verification_for_create_only(self):
+        self.history[0]["content"] = "Create index.html, styles.css and script.js. Do not verify."
+        self.batch("create", "index.html", "styles.css", "script.js")
+        self.assertEqual(self.render()[-1]["role"], "tool")
+
+    def test_review_once_per_phase_even_if_checks_fail(self):
+        self.batch("create", "index.html", "styles.css", "script.js")
+        self.batch("bash", "check")
+        self.history[-1]["content"] = "Failed"
+        self.batch("bash", "retry")
+        self.batch("view", "styles.css")
+        self.batch("view", "styles.css")
+        self.batch("bash", "combined")
+        result = self.render()
+        self.assertEqual(sum("combined command" in m["content"] for m in result), 2)
+        self.assertIn("Failed", [m["content"] for m in result])
+        self.assertIn("concrete failure", result[-1]["content"])

@@ -81,6 +81,18 @@ tasks = {
     "swift": "Implement an LRU cache in Swift with a dictionary and doubly linked list. Include unit tests, complexity analysis and a usage example.",
     "csv": "Write a Python parser for CSV with quoted fields, escaped quotes and multiline values. Include detailed comments and a test suite.",
 }
+if os.environ.get("BADGER_BENCH_COPY") == "1":
+    source = "".join(
+        f"def scale_{i}(value: int) -> int:\n    return value * {i} + {i + 1}\n\n"
+        for i in range(1, 24)
+    )
+    tasks = {
+        "copy": "Copy the following Python source verbatim. Output only the code starting "
+                "with the first def, without Markdown or explanations.\n\n" + source,
+        "edit": "Change only scale_5 to add 900 instead of 6. Return all the source code "
+                "starting with the first def, without Markdown or explanations.\n\n" + source,
+    }
+
 print(
     "warmup",
     run("What is six times seven? Reply in digits only.", 32)["text"][:80],
@@ -90,6 +102,11 @@ rows = []
 for i in range(int(sys.argv[2])):
     for k, v in tasks.items():
         a = run(v, 384)
+        if k in ("copy", "edit"):
+            expected = source if k == "copy" else source.replace(" * 5 + 6", " * 5 + 900")
+            if (a["visible"] != 384 or not expected.startswith(a["text"])
+                    or (k == "edit" and " * 5 + 900" not in a["text"])):
+                raise ValueError(f"{k} output did not match the expected source prefix")
         rows.append(dict(task=k, repeat=i + 1, **a))
         print(
             k,

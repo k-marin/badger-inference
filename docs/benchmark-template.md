@@ -74,6 +74,54 @@ export PYTHONPATH="$PY/framework-mlx-base/lib/python3.11/site-packages"
 
 This is a proposed cross-model workload. Use the original fixtures for historical comparisons. The [stream client](../examples/benchmark_stream.py) prints JSON rows, a pooled rate and a median. It measures visible content. `reason=length` means a capped excerpt. Record early stops, failures and missing completions even when the script exits before printing its summary. Check full artifacts separately.
 
+### Cross-language coding suite
+
+For a broader agent comparison, use the [coding suite](agent-suite.md). It pairs the subscription task with Swift, Python, JavaScript and SQL workspaces.
+
+### Subscription prompt test
+
+“Subscription prompt test” and “sub prompt test” are aliases for [the full pricing-page prompt](benchmark-pricing-page.txt). Submit it verbatim in one turn.
+
+Use the [shared Playwright verifier](../tools/pricing/verify.cjs) for every engine and client. Never ask a model to write tests or change the verifier. The application stays dependency-free. This Mac uses the checkout at `$HOME/dev/badger-inference`. Keep the same path on every run.
+
+#### Before timing
+
+Use Node.js 20 or newer. Provision the verifier once from the checkout if dependencies are missing. The [lockfile](../tools/pricing/package-lock.json) pins Playwright. Install the matching browser only if absent.
+
+```bash
+cd "$HOME/dev/badger-inference/tools/pricing"
+npm ci --ignore-scripts
+./node_modules/.bin/playwright install chromium
+```
+
+Before each run execute `node "$HOME/dev/badger-inference/tools/pricing/verify.cjs" --preflight`. Record its verifier SHA-256 and Playwright and Chromium versions. If preflight fails, record BLOCKED and stop. Disable jsdom guidance. Use one engine, a fresh chat and an empty directory named `pricing-page`. Use VS Code Agent mode when testing VS Code. Record the model, actual thinking setting, MTP depth, client limits, cache state, power and tool permissions. Keep thinking enabled on oMLX Flash Next unless explicitly testing a variant. The [Badger Flash Next adapter](../native/flash-next/README.md) defaults to thinking off. For an XHigh comparison, use `--reasoning-effort xhigh` and confirm the thinking token counts in the server log. Record compact mode separately. Badger Flash Next defaults to compact mode. Use `--no-compact-agent` for a noncompact control run.
+
+#### During the run
+
+Send the linked prompt once, unchanged. The agent runs the following from the app directory. The second command is only for a failed run after application repairs.
+
+```bash
+node "$HOME/dev/badger-inference/tools/pricing/verify.cjs"
+node "$HOME/dev/badger-inference/tools/pricing/verify.cjs" --retry
+```
+
+The script owns browser setup, selectors, timeouts, expected values and retries. Each group gets a fresh offline Chromium context using the local file URL. A failure in one group does not skip later groups.
+
+| Group | Required behavior |
+|---|---|
+| 1 | Exactly three files, relative links, no inline styles or scripts, successful offline loads and no page errors |
+| 2 | Desktop 1440×900, three cards sharing one row, Professional badge, at least five features each, no horizontal overflow |
+| 3 | Monthly $10/$25/$50, yearly $8/$20/$40 per month, annual totals $96/$240/$480 and Save 20% |
+| 4 | Theme and billing update localStorage and persist after reload, theme switches back |
+| 5 | Keyboard activation for six plan and period combinations, dialog contents, focus inside, Escape, focus return, Close, Cancel and Confirm |
+| 6 | Mobile 390×844, readable cards, reachable controls, no horizontal overflow, billing and modal interaction |
+
+The runner saves JSON outside the app under `~/.badger/benchmarks/pricing/<workspace-key>/`. The printed path contains round 0 and up to two retries. Only failed groups run again. A new attempt requires a fresh directory. Preserve all reports. Exit codes are 0 for PASS, 1 for FAIL and 2 for BLOCKED. If a verifier defect is found, stop the comparison, fix it centrally and rerun both engines with a new identical verifier hash.
+
+#### Reporting
+
+Record time from submission to all three files and separately to final response, editor elapsed time, approval waits, verification timestamps, repairs, interruptions, requests, output tokens and pooled generation speed. Verify file links and retain the final report path. Separate blocked, failed, cancelled and code-only runs from passes. Compare times only with matching prompt, verifier hash, Playwright and browser versions. Earlier agent-written tests are historical measurements and cannot be pooled with this baseline.
+
 ### Standard todo app benchmark prompt
 
 For Badger versus oMLX DeepSeek comparisons, use the [standard four-case OpenCode suite](deepseek-suite.md) and report all cases, including failures.

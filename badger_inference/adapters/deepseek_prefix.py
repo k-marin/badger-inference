@@ -6,7 +6,8 @@ from collections import OrderedDict
 class Boundaries:
     """Keep recent system anchors and prompt ends. Never trim a CED cache."""
 
-    def __init__(self, limit=512 * 2**20):
+    def __init__(self, limit=512 * 2**20, *, early=0):
+        self.early = early
         self.limit = limit
         self.size = 0
         self.entries = OrderedDict()
@@ -15,6 +16,13 @@ class Boundaries:
     def _drop(self, key):
         self.size -= self.entries.pop(key)[1]
         self.priming.pop(key, None)
+
+    def _victim(self, keys):
+        # Prefer to keep the shared checkpoint over changing system tails.
+        for key in keys:
+            if not self.entries[key][2] or len(key) != self.early:
+                return key
+        return next(iter(keys))
 
     def add(self, tokens, snapshot, *, system=False):
         if snapshot is None:
@@ -29,9 +37,9 @@ class Boundaries:
         # workspace switches leave no space for prompt ends.
         group = [k for k, (_, _, anchor) in self.entries.items() if anchor == system]
         if len(group) >= (2 if system else 3):
-            self._drop(group[0])
+            self._drop(self._victim(group))
         while self.size + size > self.limit:
-            self._drop(next(iter(self.entries)))
+            self._drop(self._victim(self.entries))
         self.entries[key] = snapshot, size, system
         self.size += size
 

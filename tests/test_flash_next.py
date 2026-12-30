@@ -26,8 +26,9 @@ class FlashNext(unittest.TestCase):
     @patch("badger_inference.onboard.next_port", return_value=18107)
     def test_profile_window(self, _port):
         for window, expected in (
-            (262144, (57344, 8192)),
-            (65536, (57344, 8192)),
+            (262144, (114688, 16384)),
+            (131072, (114688, 16384)),
+            (65536, (49152, 16384)),
             (32768, (28672, 4096)),
             (None, (28672, 4096)),
             (8192, (6144, 2048)),
@@ -43,6 +44,9 @@ class FlashNext(unittest.TestCase):
     def test_extended_worker_handshake(self):
         from badger_inference.adapters.flash_next import check_worker
 
+        check_worker("ready 131072 8192", 131072)
+        with self.assertRaises(ValueError):
+            check_worker("ready 65536 8192", 131072)
         check_worker("ready", 32768)
         check_worker("ready 65536 8192", 65536)
         for reply in ("ready", "ready 32768 8192", "ready 65536 4096", "error"):
@@ -64,10 +68,19 @@ class FlashNext(unittest.TestCase):
                 self.assertTrue(row["toolCalling"])
         self.assertEqual(p["input"], 57344)
 
+    def test_long_context_ram_and_editor(self):
+        from badger_inference.adapters.flash_next import editor_input
+        p = dict(input=114688, output=16384, ple_ram_shards=0)
+        self.assertEqual(editor_input(p["input"], p["output"]), 106496)
+        plan = choose(self.s, p, "auto", 95, self.vm)
+        self.assertEqual(plan.resident, 75 * GB + 12 * G + 3221225472)
+        self.assertEqual(self.s.ple_ram_bytes, 0)
+
     def test_output_bound(self):
-        context(self.s, dict(input=24576, output=8192, batch=512))
+        self.s.cfg = {"max_position_embeddings": 65536}
+        context(self.s, dict(input=32768, output=32768, batch=512))
         with self.assertRaises(ValueError):
-            context(self.s, dict(input=24575, output=8193, batch=512))
+            context(self.s, dict(input=32767, output=32769, batch=512))
 
     def test_counts_only_resident_weights(self):
         p = choose(self.s, self.p, "auto", 100, self.vm)
@@ -127,3 +140,76 @@ class FlashNext(unittest.TestCase):
                 + ["--mtp-depth", "0"]
             )
             self.assertEqual(args.mtp_depth, 0)
+
+    def test_q8_paging(self):
+        from badger_inference.adapters.flash_next import check_worker
+        s = self.s
+        s.cfg = {"quantization": {"bits": 8}}
+        s.ple_bytes = 57600276480
+        s.base = 65614464698
+        s.layouts = {str(i): (512, 2560, 640, 5222400) for i in range(48)}
+        s.total = s.base + 512*48*5222400
+        p = dict(input=57344, output=8192)
+        plan = choose(s, p, "auto", 100, self.vm)
+        self.assertEqual(s.q8_slots, 334)
+        self.assertLessEqual(plan.resident, 100*GB)
+        self.assertEqual(s.q8_offloaded, (512-334)*48*5222400)
+        check_worker("ready 65536 8192 q8=334", 65536, 0, 334)
+        with self.assertRaises(ValueError):
+            check_worker("ready 65536 8192", 65536, 0, 334)
+        with self.assertRaises(ValueError):
+            choose(s, dict(p, ple_ram_shards=1), "auto", 100, self.vm)
+        with self.assertRaises(MemoryError):
+            choose(s, p, "auto", 25, self.vm)
+
+
+class FlashContinuation(unittest.TestCase):
+    def test_resume_exact_tokens(self):
+        from badger_inference.swift import SwiftWorker
+        worker = SwiftWorker.__new__(SwiftWorker)
+        worker.flash_next = True
+        calls = []
+
+        def generate(prompt, size, *args):
+            calls.append((list(prompt), size))
+            yield from range(size)
+
+        worker._tokens = generate
+        ids = [101]
+        self.assertEqual(list(worker.tokens(ids, 8194, set())), list(range(8192)) + [0, 1])
+        self.assertEqual(calls, [([101], 8192), ([101] + list(range(8192)), 2)])
+        self.assertEqual(ids, [101])
+
+    def test_stop_cancel_and_bounds(self):
+        from badger_inference.swift import SwiftWorker
+        worker = SwiftWorker.__new__(SwiftWorker)
+        worker.flash_next = True
+        with patch.object(worker, "_tokens", side_effect=lambda *args: (i for i in [7])) as generate:
+            self.assertEqual(list(worker.tokens([1], 16384, set())), [7])
+            stream = worker.tokens([1], 16384, set())
+            self.assertEqual(next(stream), 7)
+            stream.close()
+            with self.assertRaises(ValueError):
+                list(worker.tokens([1] * 114689, 16384, set()))
+            self.assertEqual(generate.call_count, 2)
+
+    def test_one_validated_call_across_worker_boundary(self):
+        import json
+        from badger_inference.adapters import qwen
+        from badger_inference.swift import SwiftWorker
+
+        worker = SwiftWorker.__new__(SwiftWorker)
+        worker.flash_next = True
+        body = "x" * 8200
+        xml = (qwen.OPEN + "<function=create>\n<parameter=content>\n" + body
+               + "\n</parameter>\n</function>" + qwen.CLOSE)
+        def chunk(prompt, size, *_):
+            offset = len(prompt) - 1
+            yield from map(ord, xml[offset:offset + size])
+        worker._tokens = chunk
+        output = "".join(map(chr, worker.tokens([1], 16384, set())))
+        visible, call = qwen.split(output)
+        self.assertEqual(visible, "")
+        schema = dict(type="object", required=["content"], properties={"content": {"type": "string"}})
+        parsed = qwen.parse(call.split(qwen.CLOSE)[0], {"create": dict(name="create", parameters=schema)})
+        self.assertEqual(json.loads(parsed["function"]["arguments"])["content"], body)

@@ -52,3 +52,19 @@ def continuation(text, bundle):
         return close
     name, lang = bundle[count]
     return close + f"\n\n## {name}\n\n```{lang}\n"
+
+
+def complete(text, bundle):
+    """Finish only after three nonempty, explicitly requested web sections."""
+    if not bundle or "```" not in text[-8:] or not text.rstrip().endswith("```"):
+        return False
+    fences = list(re.finditer(r"(?m)^[ \t]*```([^\n]*)$", text))
+    if len(fences) != 2 * len(bundle):
+        return False
+    for (_, lang), start, end in zip(bundle, fences[::2], fences[1::2]):
+        label = start[1].strip().lower()
+        if label != lang and not (lang == "javascript" and label == "js"):
+            return False
+        if end[1].strip() or not text[start.end():end.start()].strip():
+            return False
+    return True

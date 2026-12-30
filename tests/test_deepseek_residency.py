@@ -22,6 +22,22 @@ class Capacity(unittest.TestCase):
             cache.configure_elastic(store, banks, 110*10**9)
         return store, banks
 
+    def test_expert_growth_goal(self):
+        mx = Mock()
+        mx.get_active_memory.return_value = 94*10**9
+        mx.get_peak_memory.return_value = 116*10**9
+        with patch.dict(os.environ, BADGER_DEEPSEEK_EXPERT_GB="96"):
+            store, banks = self.configure(10)
+        initial, _ = store.decode_slots
+        store.decode_slots = initial, 123*10**9
+        cache.adjust(mx, store, Mock(), decode=True)
+        self.assertEqual(sum(b.capacity for b in banks), 127*40)
+        cache.adjust(mx, store, Mock(), decode=False)
+        self.assertEqual(tuple(b.capacity for b in banks), initial)
+        with patch.dict(os.environ, BADGER_DEEPSEEK_EXPERT_GB="110"):
+            with self.assertRaises(ValueError):
+                self.configure(10)
+
     def test_route_age_only_changes_decay(self):
         for ticks in (1, 2, 4, 5, 8):
             with patch.dict(os.environ, BADGER_DEEPSEEK_ROUTE_AGE=str(ticks)):

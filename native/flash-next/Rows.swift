@@ -21,6 +21,7 @@ final class FlashRows: Sendable {
   private let banks: [[Span]]
   private let rows: Int
   let preloadCount: Int
+  let widthBytes: Int
 
   private static func readShard(_ device: MTLDevice, _ url: URL, offset: Int, length: Int) throws -> Data {
     // Read once into the final backing storage without adding a second copy
@@ -51,6 +52,8 @@ final class FlashRows: Sendable {
   init(_ root: URL, preload: Bool = true) throws {
     guard let count = Int(ProcessInfo.processInfo.environment["BADGER_FLASH_PLE_SHARDS"] ?? "0"),
       (0...128).contains(count) else { throw Failure.unsupportedLayout }
+    let bytes = ProcessInfo.processInfo.environment["BADGER_FLASH_Q8_SLOTS"] == nil ? 80 : 160
+    widthBytes = bytes
     preloadCount = preload ? count : 0
     let device = preloadCount > 0 ? MTLCreateSystemDefaultDevice() : nil
     let index = try Data(contentsOf: root.appendingPathComponent("model.safetensors.index.json"))
@@ -63,7 +66,7 @@ final class FlashRows: Sendable {
     for shard in 0..<128 {
       var spans = [Span]()
       for (part, columns, dtype, stride) in [
-        ("weight", 20, "U32", 80), ("scales", 5, "BF16", 10), ("biases", 5, "BF16", 10),
+        ("weight", bytes/4, "U32", bytes), ("scales", 5, "BF16", 10), ("biases", 5, "BF16", 10),
       ] {
         let key =
           "language_model.model.layers.1.ple.ple_embedding.ngram_embedding.shards.\(shard).\(part)"
@@ -113,7 +116,7 @@ final class FlashRows: Sendable {
     precondition(
       history.dim(0) == 1 && mul.count >= 3 && sizes.count == 16
         && sizes.reduce(0, +) <= rows * banks.count)
-    var packed = Data(count: n * 16 * 100)
+    var packed = Data(count: n * 16 * (widthBytes + 20))
     packed.withUnsafeMutableBytes { (dest: UnsafeMutableRawBufferPointer) in
       let output = Output(base: dest.baseAddress!)
       // Verification touches up to 48 scattered ranges per token. Split a
@@ -140,9 +143,9 @@ final class FlashRows: Sendable {
             let bank = banks[row / rows]
             let j = t * 16 + i
             for k in 0..<3 {
-              let width = k == 0 ? 80 : 10
+              let width = k == 0 ? widthBytes : 10
               let offset = bank[k].offset + (row % rows) * width
-              let dst = (k == 0 ? 0 : (70 + 10 * k) * 16 * n) + j * width
+              let dst = (k == 0 ? 0 : (widthBytes + 10 * (k-1)) * 16 * n) + j * width
               bank[k].file.withUnsafeBytes { (src: UnsafeRawBufferPointer) in
                 output.base.advanced(by: dst).copyMemory(
                   from: src.baseAddress!.advanced(by: offset), byteCount: width)
@@ -158,10 +161,193 @@ final class FlashRows: Sendable {
       }
     }
     let len = n * 16
-    let w = MLXArray(packed[..<(80 * len)], [len, 20], dtype: .uint32)
-    let s = MLXArray(packed[(80 * len)..<(90 * len)], [len, 5], dtype: .bfloat16)
-    let b = MLXArray(packed[(90 * len)...], [len, 5], dtype: .bfloat16)
-    return dequantized(w, scales: s, biases: b, groupSize: 32, bits: 4).asType(.float16).reshaped(
+    let w = MLXArray(packed[..<(widthBytes * len)], [len, widthBytes/4], dtype: .uint32)
+    let s = MLXArray(packed[(widthBytes * len)..<((widthBytes + 10) * len)], [len, 5], dtype: .bfloat16)
+    let b = MLXArray(packed[((widthBytes + 10) * len)...], [len, 5], dtype: .bfloat16)
+    return dequantized(w, scales: s, biases: b, groupSize: 32, bits: widthBytes/20).asType(.float16).reshaped(
       1, n, 2560)
+  }
+}
+
+// Single-flight target paging. The MTP layer remains independently resident.
+// MLX sees the same shared Metal storage that pread fills. Publish slots only
+// after all nine planes are present and finish each group before any reuse.
+final class FlashPager {
+  enum Failure: Error { case layout }
+  final class Source {
+    let fd: Int32
+    let base: Int
+    let metadata: [String:Any]
+    init(_ url: URL) throws {
+      let file = try Data(contentsOf: url, options: .alwaysMapped)
+      guard file.count >= 8 else { throw Failure.layout }
+      let length = file.withUnsafeBytes { $0.loadUnaligned(as: UInt64.self) }
+      guard length <= file.count-8, length < 100_000_000,
+        let meta = try JSONSerialization.jsonObject(with: file[8..<(8+Int(length))]) as? [String:Any]
+      else { throw Failure.layout }
+      metadata = meta
+      base = 8 + Int(length)
+      fd = open(url.path, O_RDONLY)
+      guard fd >= 0 else { throw Failure.layout }
+      _ = fcntl(fd, F_NOCACHE, 1)
+    }
+    deinit { if fd >= 0 { close(fd) } }
+  }
+
+  final class Plane: @unchecked Sendable {
+    let source: Source
+    let offset, stride: Int
+    let storage: Data
+    let array: MLXArray
+    let packed: Bool
+    init(_ src: Source, _ key: String, _ slots: Int,
+         _ output: Int, _ input: Int) throws {
+      let weight = key.hasSuffix(".weight")
+      let cols = input / (weight ? 4 : 64)
+      let bytes = cols * output * (weight ? 4 : 2)
+      guard let meta = src.metadata[key] as? [String:Any],
+        meta["shape"] as? [Int] == [512, output, cols],
+        meta["dtype"] as? String == (weight ? "U32" : "BF16"),
+        let bounds = meta["data_offsets"] as? [Int], bounds.count == 2,
+        bounds[0] >= 0, bounds[1] >= bounds[0], bounds[1]-bounds[0] == bytes*512
+      else { throw Failure.layout }
+      source = src
+      offset = src.base + bounds[0]
+      stride = bytes
+      packed = weight
+      // MLX wires its own buffers under the worker ticket. External pointers
+      // bypass that allocator and can cause swap during every GPU dispatch.
+      let owned = MLXArray(Data(count: slots*bytes), [slots,output,cols],
+                           dtype: weight ? .uint32 : .float16)
+      array = owned
+      storage = owned.asData(access: .noCopy).data
+      precondition(storage.count == slots*bytes)
+    }
+    func read(_ id: Int, _ slot: Int, _ count: Int = 1) {
+      // Only this plane writes its retained, contiguous allocation.
+      storage.withUnsafeBytes { (raw: UnsafeRawBufferPointer) in
+        fill(UnsafeMutableRawPointer(mutating: raw.baseAddress!).advanced(by: slot*stride), id, count)
+      }
+    }
+    private func fill(_ dst: UnsafeMutableRawPointer, _ id: Int, _ count: Int) {
+      var done = 0
+      while done < count*stride {
+        let n = pread(source.fd, dst.advanced(by: done), min(8<<20, count*stride-done),
+                      off_t(offset + id*stride + done))
+        if n < 0 && errno == EINTR { continue }
+        guard n > 0 else { fatalError("Short Q8 expert read. Stopping before dispatch.") }
+        done += n
+      }
+      if !packed {
+        let values = dst.assumingMemoryBound(to: UInt16.self)
+        for i in 0..<(count*stride/2) {
+          values[i] = Float16(Float(bitPattern: UInt32(values[i]) << 16)).bitPattern
+        }
+      }
+    }
+  }
+
+  final class Bank {
+    let planes: [Plane]
+    var resident: [Int:Int]
+    var age: [Int]
+    var clock = 0
+    var misses = 0
+    var hits = 0
+    init(_ spans: [Plane], _ slots: Int) {
+      planes = spans
+      age = Array(repeating: 0, count: slots)
+      resident = Dictionary(uniqueKeysWithValues: (0..<slots).map { ($0,$0) })
+      DispatchQueue.concurrentPerform(iterations: 9) { spans[$0].read(0,0,slots) }
+    }
+
+    func load(_ ids: Set<Int>) {
+      clock += 1
+      let missing = ids.filter { resident[$0] == nil }
+      hits += ids.count - missing.count
+      misses += missing.count
+      if !missing.isEmpty {
+        let victims = resident.filter { !ids.contains($0.key) }.sorted { age[$0.value] < age[$1.value] }
+        precondition(victims.count >= missing.count)
+        let jobs = Array(zip(missing, victims))
+        let spans = planes
+        DispatchQueue.concurrentPerform(iterations: jobs.count*9) { i in
+          let (id, victim) = jobs[i/9]
+          spans[i%9].read(id, victim.value)
+        }
+        for (id, victim) in jobs {
+          resident.removeValue(forKey: victim.key)
+          resident[id] = victim.value
+        }
+      }
+      for id in ids { age[resident[id]!] = clock }
+    }
+
+    func project(_ input: MLXArray, _ indices: MLXArray) -> MLXArray {
+      let ids = indices.asArray(Int32.self).map { Int($0) }
+      precondition(ids.allSatisfy { (0..<512).contains($0) } && indices.dim(-1) == 10)
+      let x = input.reshaped(-1,2560)
+      let needed = Set(ids)
+      // For a wide prompt compute already resident rows first, then the misses.
+      // Each selected expert is loaded at most once per layer per prompt chunk.
+      let groups: [Set<Int>]
+      if needed.count <= age.count {
+        groups = [needed]
+      } else {
+        let ordered = needed.sorted { (resident[$0] != nil ? $0 : 512+$0) <
+                                     (resident[$1] != nil ? $1 : 512+$1) }
+        groups = stride(from: 0, to: ordered.count, by: age.count).map {
+          Set(ordered[$0..<min($0+age.count,ordered.count)])
+        }
+      }
+      var inverse = Array(repeating: Int32(0), count: ids.count)
+      var position = 0
+      var parts = [MLXArray]()
+      for group in groups {
+        load(group)
+        var order = ids.indices.filter { group.contains(ids[$0]) }
+        if order.count >= 64 { order.sort { resident[ids[$0]]! < resident[ids[$1]]! } }
+        for j in order { inverse[j] = Int32(position); position += 1 }
+        let slots = MLXArray(order.map { UInt32(resident[ids[$0]]!) })
+        let rows = MLXArray(order.map { UInt32($0/10) })
+        func mm(_ a: MLXArray, _ i: Int, _ lhs: MLXArray?) -> MLXArray {
+          gatherQuantizedMM(a, planes[i].array, scales: planes[i+1].array, biases: planes[i+2].array,
+            lhsIndices: lhs, rhsIndices: slots, transpose: true, groupSize: 64, bits: 8)
+        }
+        let expanded = x.reshaped(-1,1,2560)
+        let gate = mm(expanded,0,rows)
+        let up = mm(expanded,3,rows)
+        let out = mm(gate * sigmoid(gate) * up,6,nil).reshaped(-1,2560)
+        eval(out)
+        parts.append(out)
+      }
+      precondition(position == ids.count)
+      let flat = parts.count == 1 ? parts[0] : concatenated(parts, axis: 0)
+      let result = ids.count < 64 && groups.count == 1 ? flat : take(flat, MLXArray(inverse), axis: 0)
+      return result.reshaped(indices.shape + [2560])
+    }
+  }
+
+  var banks = [Bank]()
+  init(_ root: URL, _ slots: Int) throws {
+    let data = try Data(contentsOf: root.appendingPathComponent("model.safetensors.index.json"))
+    guard (10...512).contains(slots),
+      let index = try JSONSerialization.jsonObject(with: data) as? [String:Any],
+      let names = index["weight_map"] as? [String:String] else { throw Failure.layout }
+    var sources = [String:Source]()
+    for i in 0..<48 {
+      var spans = [Plane]()
+      for proj in ["gate","up","down"] {
+        for kind in ["weight","scales","biases"] {
+          let key = "language_model.model.layers.\(i).mlp.switch_mlp.\(proj)_proj.\(kind)"
+          guard let name = names[key], !name.contains("/"), name.hasSuffix(".safetensors")
+          else { throw Failure.layout }
+          if sources[name] == nil { sources[name] = try Source(root.appendingPathComponent(name)) }
+          spans.append(try Plane(sources[name]!,key,slots,
+                                 proj == "down" ? 2560 : 640,proj == "down" ? 640 : 2560))
+        }
+      }
+      banks.append(Bank(spans,slots))
+    }
   }
 }

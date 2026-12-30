@@ -48,7 +48,7 @@ def register(alias, p, tools, remove=False, dry=False, path=CODE, *, family=None
         if family == "qwen4_exp":
             from .adapters.flash_next import editor_input
 
-            max_input = editor_input(max_input)
+            max_input = editor_input(max_input, p["output"])
         entry = dict(
             id=alias,
             name=alias + " (Badger)",

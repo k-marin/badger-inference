@@ -19,6 +19,28 @@ class TestQwen(unittest.TestCase):
         }
         self.xml = "<function=view>\n<parameter=path>\n007\n</parameter>\n<parameter=line>\n12\n</parameter>\n</function>"
 
+    def test_flash_thinking_opt_in(self):
+        chat = Mock()
+        chat.apply_chat_template.return_value = [1]
+        body = dict(messages=[dict(role="user", content="hello")])
+        for with_tools in (False, True):
+            if with_tools:
+                body["tools"] = [dict(type="function", function=self.tools["view"])]
+            qwen.prepare(chat, body, flash=True)
+            self.assertFalse(chat.apply_chat_template.call_args.kwargs["enable_thinking"])
+            for effort in ("low", "medium", "xhigh"):
+                qwen.prepare(chat, body, flash=True, compact=True, effort=effort)
+                kwargs = chat.apply_chat_template.call_args.kwargs
+                self.assertTrue(kwargs["enable_thinking"])
+                self.assertEqual(kwargs["reasoning_effort"], effort)
+        with self.assertRaises(ValueError):
+            qwen.prepare(chat, body, flash=True, effort="invalid")
+        body["tool_choice"] = "required"
+        chat.encode.return_value = [2]
+        ids, _, _ = qwen.prepare(chat, body, flash=True, effort="xhigh")
+        self.assertFalse(chat.apply_chat_template.call_args.kwargs["enable_thinking"])
+        self.assertEqual(ids, [1, 2])
+
     def test_schema(self):
         call = qwen.parse(self.xml, self.tools)
         self.assertEqual(json.loads(call["function"]["arguments"]), dict(path="007", line=12))
@@ -152,3 +174,67 @@ class TestQwen(unittest.TestCase):
         standard = chat.apply_chat_template.call_args
         qwen.prepare(chat, body, compact=True)
         self.assertEqual(chat.apply_chat_template.call_args, standard)
+
+    def test_flash_retry_keeps_history_prefix(self):
+        chat = Mock()
+        chat.apply_chat_template.return_value = [1]
+        body = dict(messages=[
+            dict(role="user", content="read"),
+            dict(role="assistant", tool_calls=[dict(id="one", function=dict(
+                name="view", arguments=dict(path="file")))]),
+            dict(role="tool", tool_call_id="one", content="result"),
+        ], tools=[dict(type="function", function=self.tools["view"])])
+        for compact in (False, True):
+            qwen.prepare(chat, body, flash=True, compact=compact)
+            first = chat.apply_chat_template.call_args
+            qwen.prepare(chat, body, flash=True, compact=compact, retry=True)
+            retry = chat.apply_chat_template.call_args
+            self.assertEqual(first.kwargs, retry.kwargs)
+            self.assertEqual(first.args[0], retry.args[0][:-1])
+            self.assertIn("path", retry.args[0][-1]["content"])
+            self.assertEqual(len(body["messages"]), 3)
+
+    def test_flash_compact_preserves_subscription_and_tools(self):
+        from pathlib import Path
+        prompt = (Path(__file__).resolve().parents[1] / "docs/benchmark-pricing-page.txt").read_text()
+        chat = Mock()
+        chat.apply_chat_template.return_value = [1]
+        body = dict(messages=[dict(role="system", content="Workspace rules"),
+                              dict(role="user", content=prompt)],
+                    tools=[dict(type="function", function=self.tools["view"])])
+        qwen.prepare(chat, body, flash=True)
+        standard = chat.apply_chat_template.call_args
+        qwen.prepare(chat, body, flash=True, compact=True)
+        compact = chat.apply_chat_template.call_args
+        self.assertEqual(compact.kwargs, standard.kwargs)
+        self.assertEqual(compact.args[0][1:], [dict(role="user", content=prompt)])
+        self.assertEqual(compact.args[0][0]["role"], "system")
+        system = compact.args[0][0]["content"]
+        self.assertTrue(system.startswith(standard.args[0][0]["content"]))
+        self.assertIn("all requested behavior", system)
+        import tempfile
+        from unittest.mock import patch
+        with tempfile.TemporaryDirectory() as tmp, patch.dict(
+            "os.environ", BADGER_AGENT_JSDOM=tmp, BADGER_AGENT_DOM_HELPER=""
+        ):
+            qwen.prepare(chat, body, compact=True, flash=True)
+            self.assertNotIn(tmp, chat.apply_chat_template.call_args.args[0][0]["content"])
+            (Path(tmp) / "package.json").write_text("{}")
+            qwen.prepare(chat, body, compact=True, flash=True)
+            self.assertIn(tmp, chat.apply_chat_template.call_args.args[0][0]["content"])
+            helper = Path(tmp) / "open.cjs"
+            helper.touch()
+            with patch.dict("os.environ", BADGER_AGENT_DOM_HELPER=str(helper)):
+                qwen.prepare(chat, body, compact=True, flash=True)
+                instructions = chat.apply_chat_template.call_args.args[0][0]["content"]
+                self.assertIn(str(helper), instructions)
+                self.assertEqual(instructions.count(tmp), 1)
+            qwen.prepare(chat, body, flash=True)
+            self.assertEqual(chat.apply_chat_template.call_args, standard)
+        self.assertNotIn("single self-contained", system)
+        self.assertEqual(body["messages"][0]["content"], "Workspace rules")
+        body["tool_choice"] = "none"
+        qwen.prepare(chat, body, flash=True)
+        standard = chat.apply_chat_template.call_args
+        qwen.prepare(chat, body, flash=True, compact=True)
+        self.assertEqual(standard, chat.apply_chat_template.call_args)

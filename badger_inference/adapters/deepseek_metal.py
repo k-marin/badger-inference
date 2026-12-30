@@ -139,6 +139,9 @@ def project_rows(mx, dm, kernels, moe, x, c):
     if overlap is not None:
         from .deepseek_overlap import split
 
+        ahead = getattr(bank, "_badger_ahead", None)
+        if getattr(ahead, "router", None) is not None and ahead.block is not None:
+            ahead.router.predict(mx, dm, bank, x, c, ids)
         local, out = split(mx, dm, moe, c, q, ids, weights, *overlap)
         if out is not None:
             return out

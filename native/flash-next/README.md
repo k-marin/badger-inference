@@ -1,6 +1,26 @@
 # Qwen3.8 Flash Next on Badger
 
-This adapter targets the full Jundot Qwen3.8-Flash-Next-oQ4e-mtp checkpoint on Apple Silicon. It supports text chat, client-provided functions, one active request, greedy sampling and optional multi-token prediction (MTP). It disables thinking. Vision, sampling controls, paged experts and the pruned or repacked variants are outside this adapter.
+This adapter supports the full Jundot Qwen3.8-Flash-Next-oQ4e-mtp and mlx-community Qwen3.8-Flash-Next-oQ8e-mtp checkpoints on Apple Silicon. It supports text chat, client-provided functions, one active request, greedy sampling and optional multi-token prediction (MTP). Thinking is off by default. Use `./badger serve flash-next --reasoning-effort xhigh --compact-agent --mtp-depth 4` to enable it. The server accepts `low`, `medium` and `xhigh`. Compact mode is independent of reasoning effort. Explicitly forced tool calls start inside the XML envelope and skip thinking. The adapter counts hidden tokens in usage and logs only their count before parsing visible text or calls. When a thinking request omits the output limit, the worker allows up to 32,768 generated tokens within the configured total context. Explicit limits still use the profile output cap. Vision, sampling controls and the pruned or repacked variants are outside this adapter.
+
+## Q8 with SSD expert paging
+
+Build with `./native/flash-next/build` and register the local checkpoint once. Keep only one inference engine running.
+
+```sh
+./badger auto-add "$HOME/.omlx/models/mlx-community/Qwen3.8-Flash-Next-oQ8e-mtp" --ram-gb 100
+q=mlx-community-Qwen3.8-Flash-Next-oQ8e-mtp
+./badger plan "$q"
+./badger verify "$q"
+./badger serve "$q" --vscode --mtp-depth 4
+```
+
+The Q8 worker requires an explicit slot count from Badger and confirms it in the startup handshake. The 194.9 GB checkpoint includes unused vision weights. Of the 193.96 GB text and MTP tensors, the 100 GB plan with 65,536 total context reserves 8.05 GB for KV and scratch. Fixed weights take 8.01 GB. Each additional expert per layer costs 48 × 5,222,400 bytes. With enough available RAM the worker preloads 334 of 512 rows in each layer (83.73 GB). The remaining 44.62 GB of experts and all 57.60 GB of n-grams are SSD backed. All figures are decimal GB. The target is a planning budget. Monitor the worker's physical footprint as Metal memory may be absent from RSS.
+
+The Swift pager uses MLX-owned shared buffers. External no-copy allocations bypass MLX wiring and caused severe compression during testing. The loader retains packed Q8 weights and converts BF16 scales and biases to FP16. The target reads all ten selected experts. A large prefill sorts resident routes first, partitions by available slots and restores the original route order. Replacement excludes the current group and waits for its predecessor's output. A failed read stops the worker. The draft head stays resident.
+
+Q8 defaults to adaptive MTP up to four, shortlist drafting and strict verification. Sparse attention, parallel mapped PLE lookups and prefix caching remain enabled. Q8 uses Metal gatherQuantizedMM and explicit CPU routing boundaries. Whole-layer compiled traces and the fused Q4 expert decoder cannot handle cache misses. Approximate five-expert verification and PLE preload are disabled for Q8. Long cold prompts may read tens of GB per prompt chunk. The Swift log's Q8 cumulative counters report unique expert hits and loads per group. The generic Python row counters do not track Swift reads.
+
+## Q4 controls and measurements
 
 ## Run from the repository root
 
@@ -47,7 +67,58 @@ The Metal expert kernel loads an eight-element input and its sum once for two sh
 
 The worker submits independent GPU work during mapped embedding reads. Set `BADGER_OVERLAP_ROWS=0` before launch to disable the early submission. On snapshot rounds, it also schedules the draft graph before copying committed checkpoint state. Cache trimming still waits for the proposed IDs.
 
-Draft depth is fixed by default. To experiment with a variable depth, launch from the repository root.
+For VS Code Agent, compact mode is on by default for both Q4 and Q8. It asks for reusable code, direct edits and focused checks without a source token target or file-count preference. It keeps the user prompt, requested file structure, tools and verification requirements intact. It applies only to tool-enabled chats. Plain chat is unchanged. Use `--no-compact-agent` to disable it or `--compact-agent` to enable it explicitly.
+
+```sh
+BADGER_PROFILE=1 BADGER_ADAPTIVE_MTP=0 ./badger serve flash-next --mtp-depth 4 --compact-agent --vscode
+```
+
+If a trusted local jsdom package is already installed, set `BADGER_AGENT_JSDOM` to its absolute package directory before starting the compact server. The adapter checks for `package.json` and includes the location in tool-enabled Flash Next system guidance. The editor retains control over running tests. This avoids package discovery when the agent uses the hint. Simulated DOM tests cover behavior, not visual rendering. Keep test dependencies outside the generated application. Record this setting and any approval waits when comparing trials.
+
+To advertise [local-dom.cjs](local-dom.cjs) instead of raw jsdom, create a launcher
+from the repository root. Point it at a trusted, locally installed jsdom package.
+The launcher contains absolute paths. Regenerate it if the checkout or jsdom moves.
+
+```sh
+mkdir -p "$HOME/.config/badger-inference"
+helper=$(mktemp -d "$HOME/.config/badger-inference/dom.XXXXXX")/open.cjs
+node native/flash-next/local-dom.cjs /absolute/path/to/jsdom > "$helper" &&
+BADGER_AGENT_DOM_HELPER="$helper" BADGER_PROFILE=1 BADGER_ADAPTIVE_MTP=0 \
+MLX_METAL_RESIDENCY_REFRESH_INTERVAL_MS=500 \
+./badger serve flash-next --mtp-depth 4 --compact-agent --vscode
+```
+
+Use only with reviewed local code. This runs
+the project's classic scripts in jsdom and is not a security sandbox. From the
+project root, the helper checks relative CSS and JS references and rejects
+inline styles and scripts. It evaluates JS in document order, with no automatic
+resource loading. It does not emulate module loading, layout or native dialogs.
+The agent must still write interaction assertions. The server never executes
+the helper. Run its tests from the repository root with
+`BADGER_AGENT_JSDOM=/absolute/path/to/jsdom node --test tests/local-dom.test.cjs`.
+
+On an invalid Flash tool call the adapter leaves the system prompt and previous
+turns intact. It appends labeled validation feedback as a separate user-role
+turn for the internal retry. This keeps earlier prefix checkpoints eligible.
+Only validated calls go to the client. No retry is made after streaming content.
+
+To measure the effect of feedback placement, stop the active model first.
+With the Badger Python dependencies available, run from the repository root.
+
+```sh
+PYTHONPATH="$PWD:${PYTHONPATH:-}" BADGER_PROFILE=1 \
+python3 native/flash-next/check_prefix.py \
+  "$HOME/.omlx/models/Jundot/Qwen3.8-Flash-Next-oQ4e-mtp" --retry-only
+```
+
+This Q4 test primes an in-memory prefix with a synthetic long tool result.
+It compares identical feedback text in the system header and in a separate
+turn, then compares the warm suffix output IDs to a cold reference.
+Keep compact mode environment settings identical when comparing runs.
+Different prefill chunk boundaries can change greedy output, so report
+any mismatch along with time to first token.
+
+Q4 draft depth is fixed by default. To experiment with a variable depth, launch from the repository root.
 
 ```sh
 BADGER_ADAPTIVE_MTP=1 BADGER_PROFILE=1 BADGER_DRAFT_HEAD=shortlist ./badger serve flash-next --mtp-depth 4 --vscode
@@ -65,9 +136,13 @@ python3 native/flash-next/verify_attention.py "$OLD_KERNELS" "$NEW_KERNELS"
 
 ## VS Code context and replies
 
-On the full Jundot checkpoint, the Swift worker and Badger now allow 65,536 total tokens. The standard profile allows 57,344 formatted input tokens and 8,192 reply tokens. The VS Code picker shows **57K** from 49,152 input plus 8,192 output. The extra 8,192 input tokens on the server absorb differences between the client estimate and the tokenized chat template, including tool schemas and tool results. No messages or tools are silently removed by this change. When neither output field is supplied, Badger uses the configured reply limit.
+The Jundot Q4 checkpoint declares 262,144 tokens. The Swift worker supports 131,072 tokens total. The 128K profile reserves 16,384 for each reply and 114,688 for formatted input. VS Code receives 106,496 input plus 16,384 output. The remaining 8,192 tokens cover differences in tool schemas and chat formatting. Badger honors smaller client caps. The maximum configurable reply is 32,768 tokens with a corresponding reduction in input space.
 
-To upgrade a 28,672 / 4,096 profile, stop that server, rebuild with `./native/flash-next/build`, and update the existing `flash-next` entry in `~/.config/badger-inference/models.json` to `"input": 57344` and `"output": 8192`. Restart with `./badger serve flash-next --mtp-depth 4 --vscode`. The worker reports its limits at startup to prevent an incompatible binary from being sent an oversized prompt. Smaller profiles still work. Checkpoints without a declared context window retain the 32,768-token cap.
+The native Swift worker still accepts 8,192 output tokens per command. For longer replies Badger sends the original prompt plus every generated token ID back to the same worker when a chunk fills. The parser and usage meter stay open across chunks. EOS, cancellation and a complete tool call end generation. An unfinished tool call at the overall output limit still fails validation. No partial file write is sent to the editor.
+
+Existing profiles keep their saved budgets. To upgrade, stop the idle server, set `"input": 114688` and `"output": 16384` in the appropriate entry of `~/.config/badger-inference/models.json`, then restart with `./badger serve flash-next --mtp-depth 4 --vscode` for Q4. For this Q4 profile use `"ram_gb": 95` and `"ple_ram_shards": 0` to keep the 32 GB n-gram table SSD-backed. The full KV estimate is 3.22 GB. The 95 GB target is a planning limit. Run `./badger plan flash-next` to inspect the estimated working set. A 64K worker requires a rebuild with `./native/flash-next/build` before using a 128K profile. Check the installed Q4 binary with `native/.build-flash-next/BadgerSwift --limits`. Checkpoints without a declared context window retain the 32,768-token cap.
+
+For an Agent regression test use [the pricing-page prompt](../../docs/benchmark-pricing-page.txt) in a fresh workspace. Check the logged output limit, actual tool completions and all three files. A 200 response alone only proves the stream opened.
 
 If VS Code still shows 33K, refresh with `./badger vscode flash-next` and reselect the model. Previously failed requests do not restart automatically. Retry the failed turn after checking which edits already completed. For a request beyond the new limits, compact the conversation or open a new chat. The server's rejection message reports actual formatted input and requested output counts.
 
@@ -184,6 +259,46 @@ BADGER_DRAFT_HEAD=shortlist BADGER_PROFILE=1 ./badger serve flash-next --mtp-dep
 ```
 
 On first use the draft worker builds a Q4 copy of the common 65,536 output rows in memory, about 105 MB at group size 32. It selects one candidate per interleaved group of 256 IDs, rescores the 256 candidates with the original Q8 rows and also considers the special tokens. The target still verifies every position over the full vocabulary. The shortlisting pass can miss the usual draft winner. Check accepted lengths as well as draft time. The checkpoint files are unchanged. Restart with `BADGER_DRAFT_HEAD=original` or omit that setting to disable the experiment.
+
+## Prompt-copy speculation
+
+The Q4 Swift worker enables prompt copying by default for strict MTP depths 2–6.
+Set `BADGER_FLASH_COPY=0` before starting the server for an MTP-only comparison.
+The paged Q8 worker and approximate verifier skip copying. This feature operates
+on the current request, independently of compact mode and prefix caching.
+
+After eight emitted IDs match a span in the prompt, the worker proposes up to
+seven following IDs. It considers the eight most recent occurrences and uses
+up to 64 matching IDs to resolve repeated boilerplate. A full hit can continue
+at the same source location if the target bonus also matches. Proposals stop
+before the added-token range. Short spans fall back to MTP. After a match
+with less than half its guesses accepted, the next three rounds use MTP.
+
+The current token and proposals fit in the existing eight-row Metal kernels.
+The target checks each prediction in order. The first difference supplies
+the correction. The target cache commits the matched prefix and rolls back
+the rest. The MTP cache advances only on verified shifted inputs, so the
+draft head can resume across edits. The model can still choose a different
+greedy continuation when a different batch width changes rounding.
+
+With `BADGER_PROFILE=1`, the worker prints `Flash copy attempts=… accepted=…/…`
+per request chunk. These are proposal counts, including any final verified
+tokens beyond the output boundary. Use streamed token counts for throughput.
+The depth histogram includes copy widths. Copy rounds do not change adaptive
+MTP depth. The short coding benchmark below exercises mostly ordinary MTP.
+To measure matching and correction separately, run this against the local
+Flash Next server using the Python environment with tokenizers installed.
+
+```bash
+BADGER_BENCH_COPY=1 python3 native/flash-next/bench.py copy-results 4
+```
+
+The benchmark checks each 384-token output against a Python source prefix,
+with and without one requested arithmetic change. Use the same command with
+a different output name after restarting with copying disabled. Run
+`python3 native/flash-next/check_depth.py` for CPU controller checks. With
+other engines stopped, `BADGER_FLASH_COPY=1 python3 native/flash-next/check_prefix.py MODEL_DIRECTORY`
+also covers cancellation during a copied edit and replay from a generated checkpoint.
 
 ## Reproduce the streaming benchmark
 

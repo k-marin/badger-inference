@@ -18,6 +18,8 @@ class SwiftWorker:
         self.dflash = not self.flash_next and os.environ.get("BADGER_DFLASH") == "1"
         if self.flash_next:
             binary = Path(__file__).resolve().parents[1] / "native/.build-flash-next/BadgerSwift"
+            if getattr(store, "q8_slots", 0):
+                binary = binary.with_name("BadgerSwiftQ8")
             if not binary.is_file():
                 raise ValueError("Build Flash Next with ./native/flash-next/build")
         environment = dict(
@@ -26,7 +28,18 @@ class SwiftWorker:
             MLX_MAX_OPS_PER_BUFFER="16" if self.flash_next else "128",
         )
         if self.flash_next:
+            slots = getattr(store, "q8_slots", 0)
+            environment.pop("BADGER_FLASH_Q8_SLOTS", None)
+            if slots:
+                if environment.get("BADGER_FLASH_FAST") == "1":
+                    raise ValueError("Q8 paging requires full target verification")
+                environment["BADGER_FLASH_Q8_SLOTS"] = str(slots)
+                environment.setdefault("BADGER_ADAPTIVE_MTP", "1")
+                # macOS may release a standing Metal residency request after GPU idle.
+                environment.setdefault("MLX_METAL_RESIDENCY_REFRESH_INTERVAL_MS", "500")
             environment["BADGER_FLASH_REPORT_LIMITS"] = "1"
+            if not slots:
+                environment["BADGER_FLASH_Q4_TARGET_BYTES"] = str(min(plan.gb * 10**9, plan.usable))
             # Shortlist drafts only. Keep full target verification and honor overrides.
             if environment.get("BADGER_EXPERTS", "grouped") == "grouped" and environment.get("BADGER_FLASH_FAST") != "1":
                 environment.setdefault("BADGER_DRAFT_HEAD", "shortlist")
@@ -73,11 +86,11 @@ class SwiftWorker:
             if self.flash_next:
                 from .adapters.flash_next import MAX_CONTEXT, check_worker
 
-                check_worker(ready, window or MAX_CONTEXT, shards)
+                check_worker(ready, window or MAX_CONTEXT, shards, slots)
             elif ready != "ready":
                 raise ValueError("Swift worker failed to start")
             store.budget = ResidentBudget(
-                alias, plan.gb, store.total - getattr(store, "ple_bytes", 0) + getattr(store, "ple_ram_bytes", 0), live
+                alias, plan.gb, store.total - getattr(store, "q8_offloaded", 0) - getattr(store, "ple_bytes", 0) + getattr(store, "ple_ram_bytes", 0), live
             )
             if self.flash_next:
                 store.budget.mode = "flash-next"
@@ -98,6 +111,33 @@ class SwiftWorker:
         self.proc.stdin.flush()
 
     def tokens(self, ids, limit, stops, lookup=0, pattern=0):
+        if self.flash_next:
+            from .adapters.flash_next import WORKER_OUTPUT, MAX_CONTEXT, MAX_OUTPUT
+
+            if not 0 < limit <= MAX_OUTPUT or len(ids) + limit > MAX_CONTEXT:
+                raise ValueError("Flash Next request exceeds the worker context")
+            if limit > WORKER_OUTPUT:
+                # Resume from the exact token prefix, without a new chat turn.
+                # A short chunk means EOS. Never restart after EOS or cancellation.
+                prompt = list(ids)
+                remaining = limit
+                while remaining:
+                    size = min(remaining, WORKER_OUTPUT)
+                    start = len(prompt)
+                    chunk = self._tokens(prompt, size, stops, lookup, pattern)
+                    try:
+                        for token in chunk:
+                            prompt.append(token)
+                            yield token
+                    finally:
+                        chunk.close()
+                    if len(prompt) - start < size:
+                        return
+                    remaining -= size
+                return
+        yield from self._tokens(ids, limit, stops, lookup, pattern)
+
+    def _tokens(self, ids, limit, stops, lookup, pattern):
         self.send(
             dict(
                 prompt=ids,

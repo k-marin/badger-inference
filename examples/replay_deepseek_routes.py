@@ -65,6 +65,56 @@ def replay(trace, old, new, life, resize, start, window=None):
     return misses
 
 
+def clock_misses(trace, capacity, start):
+    """Protected-demand CLOCK. Never replace an ID needed in this group."""
+    if capacity <= 0 or not 0 <= start < len(trace):
+        raise ValueError("Expected positive capacity and a scoring window")
+    slots = [None] * capacity
+    credits = [0] * capacity
+    index = {}
+    hand = misses = 0
+    for step, group in enumerate(trace):
+        required = set(group)
+        if len(required) != len(group) or len(group) > capacity:
+            raise ValueError("Expected unique demand that fits the bank")
+        for expert in group:
+            if expert in index:
+                pos = index[expert]
+                credits[pos] = min(3, credits[pos] + 1)
+                continue
+            misses += step >= start
+            while True:
+                pos = hand
+                hand = (hand + 1) % capacity
+                victim = slots[pos]
+                if victim in required:
+                    continue
+                if credits[pos]:
+                    credits[pos] -= 1
+                    continue
+                if victim is not None:
+                    del index[victim]
+                slots[pos] = expert
+                index[expert] = pos
+                break
+    return misses
+
+
+def compare_clock(layers, average, start):
+    """Hold per-layer capacity and the warmup prefix fixed for both policies."""
+    if len(layers) != 40 or not 90 <= average <= 128:
+        raise ValueError("Expected 40 layers with 90..128 average slots")
+    if len({len(t) for t in layers}) != 1 or not 0 <= start < len(layers[0]):
+        raise ValueError("Expected a complete trace and a scoring window")
+    layout = capacities(average)
+    baseline = sum(replay(t, n, n, 12.8, -1, start) for t, n in zip(layers, layout))
+    clock = sum(clock_misses(t, n, start) for t, n in zip(layers, layout))
+    return dict(groups=len(layers[0])-start, slots=sum(layout),
+                expert_GB=round(sum(layout)*18800640/1e9, 3),
+                age5_misses=baseline, clock_misses=clock,
+                clock_saved_GB=round((baseline-clock)*18800640/1e9, 3))
+
+
 def compare(layers, resize, start):
     if not LEARNING_GROUPS <= resize <= start < len(layers[0]):
         raise ValueError("Need the training prefix, resize boundary and held-out groups")
@@ -89,8 +139,15 @@ def compare(layers, resize, start):
 if __name__ == '__main__':
     cli = argparse.ArgumentParser(description=__doc__)
     cli.add_argument('trace', type=Path)
-    cli.add_argument('--resize', type=int, required=True, help='Groups before reallocation')
+    cli.add_argument('--resize', type=int, help='Groups before reallocation')
+    cli.add_argument('--clock', type=int, nargs='+', metavar='AVG',
+                     help='Compare protected CLOCK with age 5 at fixed average slot counts')
     cli.add_argument('--start', type=int, required=True, help='Groups excluded from scoring')
     args = cli.parse_args()
-    for result in compare(read_routes(args.trace), args.resize, args.start):
+    if (args.clock is None) == (args.resize is None):
+        cli.error("Choose exactly one of --resize and --clock")
+    routes = read_routes(args.trace)
+    results = (compare(routes, args.resize, args.start) if args.clock is None else
+               (compare_clock(routes, n, args.start) for n in args.clock))
+    for result in results:
         print(json.dumps(result))

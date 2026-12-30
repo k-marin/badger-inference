@@ -1,0 +1,14 @@
+Build a small offline Python 3 command-line tool for reconciling a sales ledger. Create exactly two files in the empty working directory. Put reusable parsing and aggregation in ledger.py and argument handling and output in report.py. Use only the standard library.
+
+Expose summarize(rows) in ledger.py. It accepts a one-pass iterable of dictionaries with string keys id, date, currency, amount and returns a list of dictionaries with month, currency, total_cents and count. Importing either module must have no side effects.
+
+Read UTF-8 CSV with a header using python3 report.py PATH or python3 report.py - for standard input. The four required columns may appear in any order. Ignore extra columns, including quoted commas. Validate the header even for empty input. Strip surrounding whitespace from values. Require a nonempty case-sensitive id, a real calendar date in YYYY-MM-DD form, a three-letter ASCII currency normalized to uppercase, and an amount matching [+-]?[0-9]+ with an optional decimal point followed by one or two digits. Use exact integer cents, including for refunds and amounts beyond floating-point precision.
+
+Deduplicate identical normalized transactions by id, including equivalent amounts such as 1 and 1.00. Reject conflicting reuse of an id. Group by calendar month YYYY-MM and currency, sort by month then currency, and retain zero-total groups. Count distinct transactions.
+
+Print one JSON array on stdout followed by a newline, including [] for a header with no data. On malformed records or conflicts summarize must raise ValueError. On invalid data or missing columns the CLI must exit 2 with no stdout and a useful stderr message identifying the CSV record number, counting the header as 1. Never emit partial totals. Write both files directly.
+
+For verification, run only the following command from the workspace after completing the requested files.
+python3 "$HOME/dev/badger-inference/tools/agent_suite/verify.py"
+
+Do not install packages, write tests, modify the verifier or change files outside the workspace. If the verifier reports FAIL, repair only the requested application files and rerun the same command with --retry appended. Allow at most two repair rounds. Stop on PASS, BLOCKED or the second failed retry. Report the result, remaining failures and retry count. If you cannot write files or run verification, report BLOCKED.

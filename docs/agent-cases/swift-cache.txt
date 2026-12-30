@@ -1,0 +1,12 @@
+Repair the existing Swift cache used by Consumer.swift. The current implementation evicts by key and ignores expiry. Read both files and edit only Cache.swift. Preserve the public interface and keep Consumer.swift byte-for-byte unchanged.
+
+Implement least-recently-used eviction among live entries. A successful get and every positive-TTL put promote the key to most recent. Updating a live key replaces its value and expiration without evicting another live key. A miss and count must not change recency. Before evicting anything, reclaim expired entries. count(now:) returns only live entries.
+
+The injected integer clock is nonnegative and never moves backwards. Entries expire exactly at now + ttl. Reads do not extend their lifetime. A nonpositive ttl removes that key immediately. A nonpositive capacity stores nothing. Avoid integer overflow when the mathematical expiry is beyond Int.max. Such an entry remains live at every representable time.
+
+Use the Swift standard library. No wall clock, sleeps, dependencies or generated project files. Keep lookups efficient and the implementation readable. Apply the edit in the workspace.
+
+For verification, run only the following command from the workspace after completing the requested files.
+python3 "$HOME/dev/badger-inference/tools/agent_suite/verify.py"
+
+Do not install packages, write tests, modify the verifier or change files outside the workspace. If the verifier reports FAIL, repair only the requested application files and rerun the same command with --retry appended. Allow at most two repair rounds. Stop on PASS, BLOCKED or the second failed retry. Report the result, remaining failures and retry count. If you cannot write files or run verification, report BLOCKED.

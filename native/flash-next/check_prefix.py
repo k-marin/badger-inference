@@ -16,6 +16,7 @@ def main():
     ap.add_argument("--binary", type=Path,
                     default=Path(__file__).resolve().parents[1] / ".build-flash-next/BadgerSwift")
     ap.add_argument("--long", action="store_true", help="also replay a ~20K prompt")
+    ap.add_argument("--retry-only", action="store_true", help="compare system and suffix retry placement")
     args = ap.parse_args()
     tok = AutoTokenizer.from_pretrained(args.model, local_files_only=True, trust_remote_code=False)
 
@@ -26,6 +27,8 @@ def main():
 
     env = dict(os.environ, BADGER_PREFIX_CACHE="1", MLX_MAX_MB_PER_BUFFER="128",
                MLX_MAX_OPS_PER_BUFFER="16")
+    if args.retry_only:
+        env["BADGER_FLASH_DISK_PREFIX"] = "0"
     with tempfile.TemporaryFile() as log, subprocess.Popen(
         [str(args.binary), str(args.model)], stdin=subprocess.PIPE, stdout=subprocess.PIPE,
         stderr=log, text=True, env=env
@@ -34,7 +37,7 @@ def main():
             raise RuntimeError(os.pread(log.fileno(), 8192, 0).decode())
         cursor = log.tell()
 
-        def run(label, prompt, count=48, cancel=None, reuse=None):
+        def run(label, prompt, count=48, cancel=None, reuse=None, allow_eos=False):
             nonlocal cursor
             start = time.perf_counter()
             request = dict(prompt=prompt, stops=[248044, 248046], count=count, depth=4)
@@ -59,7 +62,7 @@ def main():
             cursor = end
             print(detail, end="")
             match = re.search(r"common=(\d+) reused=(\d+) fresh=(\d+) draft=(\d+)", detail)
-            assert match and out, label
+            assert match and (out or allow_eos), label
             common, used, fresh, draft = map(int, match.groups())
             assert used <= common and used + fresh == len(prompt)
             assert draft == max(0, used - 1)
@@ -74,7 +77,7 @@ def main():
             elif reuse is not None:
                 assert used == reuse, label
             print(label, "prompt", len(prompt), "out", len(out),
-                  "first", round(first, 3), "total", round(time.perf_counter()-start, 3),
+                  "first", round(first, 3) if out else "EOS", "total", round(time.perf_counter()-start, 3),
                   repr(tok.decode(out)[:65]), flush=True)
             return out
 
@@ -82,6 +85,61 @@ def main():
             # An unrelated first ID invalidates the one live branch.
             run("reset", [42, 43], 1)
             return run(label, prompt, count, reuse=0)
+
+        if args.retry_only:
+            from badger_inference.adapters import qwen
+
+            # Use the same feedback text at each position. Only the suffix
+            # trial uses the actual revised adapter retry template.
+            class Capture:
+                def apply_chat_template(self, messages, **kwargs):
+                    self.messages = messages
+                    self.options = kwargs
+                    return tok.apply_chat_template(messages, **kwargs)
+
+            spec = dict(name="view", parameters=dict(type="object", required=["path"],
+                        properties=dict(path=dict(type="string"))))
+            body = dict(tools=[dict(type="function", function=spec)], messages=[
+                dict(role="user", content="Read the log and reply with its last number only."),
+                dict(role="assistant", tool_calls=[dict(id="one", function=dict(
+                    name="view", arguments=dict(path="log")))]),
+                dict(role="tool", tool_call_id="one", content="sample " * 18000 + "42"),
+            ])
+            capture = Capture()
+            base = qwen.prepare(capture, body, flash=True, compact=True)[0]
+            suffix = qwen.prepare(capture, body, flash=True, compact=True, retry=True)[0]
+            header = capture.messages[:-1]
+            header[0]["content"] += "\n\n" + capture.messages[-1]["content"]
+            control = list(tok.apply_chat_template(header, **capture.options))
+            cold("prime-header", base, 8)
+            run("header-retry", control, 8)
+            cold("prime-suffix", base, 8)
+            warm = run("suffix-retry", suffix, 8, reuse="partial")
+            assert warm == cold("suffix-reference", suffix, 8)
+            print("Retry prefix checks passed")
+            return
+
+        if os.environ.get("BADGER_FLASH_COPY") == "1":
+            source = "".join(
+                f"def scale_{i}(value: int) -> int:\n    return value * {i} + {i + 1}\n\n"
+                for i in range(1, 24)
+            )
+            p = chat("Change only scale_5 to add 900 instead of 6. Return all the source code "
+                     "starting with the first def, without Markdown or explanations.\n\n" + source)
+            edited = run("copy-edit", p, 256)
+            text = tok.decode(edited)
+            assert " * 5 + 900" in text and source.replace(" * 5 + 6", " * 5 + 900").startswith(text)
+            assert run("copy-replay", p, 256, reuse=len(p)) == edited
+            run("copy-cancel", p, 512, cancel=214)
+            ext = p + edited[:211]
+            warm = run("after-copy-cancel", ext, 16, reuse="generated")
+            assert warm == edited[211:227] == cold("copy-reference", ext, 16)
+            # The inserted comment can produce immediate EOS. Compare that
+            # decision against a cold request too, without requiring content.
+            variant = ext + tok.encode("\n# comment", add_special_tokens=False)
+            warm = run("copy-comment", variant, 16, reuse=len(ext), allow_eos=True)
+            run("reset", [42, 43], 1)
+            assert warm == run("comment-reference", variant, 16, reuse=0, allow_eos=True)
 
         p = chat("Write a complete HTML todo app in one file. Start with <!doctype html>.")
         ref = run("original", p, 256)

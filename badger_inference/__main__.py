@@ -21,6 +21,18 @@ from .listing import show, unknown
 from .vscode import register, token
 
 
+COMPACT_FAMILIES = ("qwen4_exp", "qwen3_next", "deepseek_v41")
+
+
+def _compact_agent(args, family):
+    if args.command != "serve":
+        return False
+    supported = family in COMPACT_FAMILIES
+    if args.compact_agent and not supported:
+        raise ValueError("--compact-agent requires Flash Next, Qwen3-Next or DeepSeek V4.1")
+    return supported if args.compact_agent is None else args.compact_agent
+
+
 def parser():
     p = argparse.ArgumentParser(
         prog="badger", description="Local MLX expert offloading for Apple Silicon"
@@ -68,12 +80,15 @@ def parser():
         if cmd in ("serve", "run", "plan"):
             q.add_argument("--mode", choices=MODES, help="override profile mode (default auto)")
             q.add_argument("--ram-gb", type=int)
+            q.add_argument("--output-tokens", type=int, help="temporary generation limit")
         if cmd in ("serve", "run", "plan"):
             q.add_argument("--muse-draft", type=int, choices=range(7),
                            help="Muse n-gram draft tokens verified together (experimental)")
             q.add_argument("--mtp-depth", type=int, choices=range(7),
                            help="MTP depth for Flash Next (0-6) or DeepSeek V4.1 (0-5 with --optimize auto)")
         if cmd == "serve":
+            q.add_argument("--reasoning-effort", choices=("low", "medium", "xhigh"),
+                           help="enable Flash Next thinking (default off)")
             q.add_argument(
                 "--swift",
                 action="store_true",
@@ -88,8 +103,9 @@ def parser():
             )
             q.add_argument(
                 "--compact-agent",
-                action="store_true",
-                help="prefer concise, complete implementations in Qwen3-Next or V4.1 tool chats",
+                action=argparse.BooleanOptionalAction,
+                default=None,
+                help="reduce narration and redundant tool calls (on by default for Flash Next, Qwen3-Next and DeepSeek V4.1 tool chats)",
             )
             q.add_argument(
                 "--pattern",
@@ -253,6 +269,9 @@ def main():
     if cmd == "vscode" and args.remove:
         print(register(alias, p, False, True, args.dry_run))
         return
+    if getattr(args, "output_tokens", None) is not None:
+        p = dict(p, output=args.output_tokens)
+        validate_profiles({alias: p})
     s = Store(path_of(p)).validate()
     context(s, p)
     try:
@@ -295,9 +314,10 @@ def main():
             swift = getattr(args, "swift", False)
             lookup = getattr(args, "lookup", 0)
             pattern = getattr(args, "pattern", 0)
-            compact = getattr(args, "compact_agent", False)
-            if compact and s.family not in ("qwen3_next", "deepseek_v41"):
-                raise ValueError("--compact-agent requires Qwen3-Next or DeepSeek V4.1")
+            compact = _compact_agent(args, s.family)
+            s.reasoning_effort = getattr(args, "reasoning_effort", None)
+            if s.reasoning_effort and s.family != "qwen4_exp":
+                raise ValueError("--reasoning-effort requires Flash Next")
             s.draft = args.muse_draft or 0
             if s.draft and s.family != "muse_spark":
                 raise ValueError("--muse-draft requires Muse Spark")
@@ -362,6 +382,10 @@ def main():
                 file=sys.stderr,
             )
             if s.family == "qwen4_exp":
+                if getattr(s, "q8_slots", 0):
+                    print(f"Swift Q8 {s.q8_slots}/512 experts per layer | "
+                          f"resident weights {(s.total-s.ple_bytes-s.q8_offloaded)/1e9:.2f} GB | "
+                          f"paged experts {s.q8_offloaded/1e9:.2f} GB", file=sys.stderr)
                 print(f"Swift Flash Next | PLE in RAM {s.ple_ram_bytes / 1e9:.2f} GB | "
                       f"PLE mapped {(s.ple_bytes - s.ple_ram_bytes) / 1e9:.2f} GB | "
                       f"estimated working set {plan.resident / 1e9:.2f} GB | "
@@ -373,6 +397,8 @@ def main():
                 )
             if cmd == "plan":
                 return
+            if cmd == "serve" and s.family in COMPACT_FAMILIES:
+                print(f"Compact agent mode: {'on' if compact else 'off'}", file=sys.stderr)
             from .server import start
 
             start(

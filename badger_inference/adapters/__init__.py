@@ -25,7 +25,7 @@ ADAPTERS = {
     ),
     "glm5_next": Adapter("mlx_vlm.models.glm5_next.language", vlm=True, batch=512, tested=True),
     "deepseek_v4": Adapter(
-        "mlx_vlm.models.deepseek_v4.language", component="ffn", vlm=True, batch=512, tested=True
+        "mlx_vlm.models.deepseek_v4.language", component="ffn", tools=True, vlm=True, batch=512, tested=True
     ),
     "muse_spark": Adapter(
         "badger_inference.adapters.tower", batch=20480, tools=True, tested=True

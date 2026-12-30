@@ -6,6 +6,7 @@ import time
 
 from .deepseek_cache import LEARNING_GROUPS
 from .deepseek_io import reader_fd
+from .deepseek_slots import Lease
 
 
 def swap(source, old, new):
@@ -126,6 +127,19 @@ def fill(bank, flat, needed, launch, sync, reader, fallback):
     parts = spans(bank)
     if parts is None:
         return fallback(flat, needed)
+    direct = getattr(ahead, "direct", None)
+    leased = None
+    if direct and staged:
+        row, candidate = next(iter(staged.items()))
+        if isinstance(candidate, Lease):
+            if (candidate.bank is bank and row in misses and bank.free
+                    and bank.free[-1] == candidate.slot
+                    and all(a is b for a, b in zip(candidate.views, parts[1], strict=True))):
+                leased = row
+                misses.remove(row)
+                misses.insert(0, row)  # consume the just-released slot first
+            else:
+                staged = None
     protected = set(needed)
     if hasattr(ahead, "protect"):
         ahead.protect(bank, protected)
@@ -157,6 +171,8 @@ def fill(bank, flat, needed, launch, sync, reader, fallback):
         sync()
         if phases is not None:
             fenced = time.perf_counter()
+        if direct:
+            direct.after_fence(bank, protected, parts[1], pressure, victims)
         mapped = {e: ~slot for e, slot in jobs}
         signed = [slots[i] if i in slots else mapped[i] for i in flat]
         demand = jobs
@@ -169,7 +185,15 @@ def fill(bank, flat, needed, launch, sync, reader, fallback):
                 # Negative slots are deliberately skipped by hot Metal kernels.
                 # Native demand writes target only the other missing slots.
                 for row, buffers in staged.items():
+                    if row == leased:
+                        if buffers.slot != ~mapped[row]:
+                            raise RuntimeError("Direct expert lost its reservation")
+                        continue
                     dest = ~mapped[row]
+                    if getattr(reader, "copy_expert", None) is not None:
+                        from ..muse_io import copy_expert
+                        copy_expert(reader.copy_expert, parts[1], dest, buffers)
+                        continue
                     for view, data in zip(parts[1], buffers, strict=True):
                         view[dest:dest+1] = data
                 ahead.used += len(staged)
@@ -211,6 +235,9 @@ def fill(bank, flat, needed, launch, sync, reader, fallback):
             bank.free.extend(slot for _, slot in jobs)
         raise
     slots.update(jobs)
+    if leased is not None:
+        direct.installed += 1
+        direct.saved += bank.expert_bytes
     bank.misses += len(jobs)
     bank.fetched_bytes += bank.expert_bytes * len(jobs)
     return [slots[i] for i in flat]

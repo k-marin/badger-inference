@@ -53,12 +53,12 @@ def describe(path):
             size = f"{sum(f.stat().st_size for f in files) / 1e9:.1f}"
         if cfg["model_type"] == "qwen4_exp" and (
             cfg.get("text_config", {}).get("num_experts") != 512
-            or cfg.get("quantization", {}).get("bits") != 4
+            or cfg.get("quantization", {}).get("bits") not in (4, 8)
             or cfg.get("text_config", {}).get("ngram_vocab_size_base") != 20000000
             or not any(k.endswith(".ngram_embedding.shards.0")
                        for k in cfg.get("quantization", {}))
         ):
-            return size, quant, "inspect only", "requires full Flash Next oQ4e"
+            return size, quant, "inspect only", "requires full Flash Next oQ4e or oQ8e"
         if cfg["model_type"] not in ADAPTERS:
             return size, quant, "inspect only", ""
         store = Store(path)

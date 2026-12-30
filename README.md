@@ -4,6 +4,8 @@ Run large mixture-of-experts language models on Apple Silicon with all weights i
 
 **Built with Muse Spark Open.** The Muse adapter derives from the staccs lecore text tower. See [license](licenses/Muse.md) and [usage policy](licenses/Muse-Usage.md).
 
+**Subscription prompt test** and **sub prompt test** both use the [SaaS pricing-page prompt](docs/benchmark-pricing-page.txt) verbatim, with the [shared Playwright verifier](tools/pricing/verify.cjs) for every engine. Follow the [subscription test procedure](docs/benchmark-template.md#subscription-prompt-test).
+
 **Todo app benchmarks** use the [standard prompt](docs/benchmark-prompt.txt) verbatim. Follow the [timing procedure](docs/benchmark-template.md#standard-todo-app-benchmark-prompt) for comparable results.
 
 For Badger versus oMLX DeepSeek comparisons, use the [standard four-case OpenCode suite](docs/deepseek-suite.md) and report all cases, including failures.
@@ -27,6 +29,8 @@ cd ~/dev/badger-inference
 ```
 
 Wait for **Badger ready**. Keep Terminal open. In Visual Studio Code, open Chat, select **Ask**, then choose **qwen-coder (Badger)**. Try “What is 6 times 7? Reply in digits.” If the picker is stale, open the Command Palette with ⌘⇧P and run **Developer: Reload Window**.
+
+Badger enables compact mode by default for tool-enabled chats on Flash Next, Qwen3-Next and DeepSeek V4.1. The default guidance is independent of the task and programming language. It asks agents to respect scope, use exact workspace paths and tool parameters, reuse existing abstractions and group related edits when safe. Web-specific helpers are opt-in. These are prompt instructions. They do not block tools or prevent repairs. It sets no code-length targets or preferred file count. Model and client output limits still apply. Requested checks, accessibility and design remain part of the task. Plain chats receive no compact guidance. To disable it for a session, run `./badger serve flash-next --no-compact-agent --vscode`. The startup log shows the selected mode.
 
 Stop the foreground server with Control-C. For Muse, first check the older standalone server with `muse-spark --status`. Once any active request finishes, stop that server with `muse-spark --stop` if you want to free its memory. Then run the following from the repository.
 
@@ -75,6 +79,12 @@ Run `./badger list --configured` and copy the **ALIAS** column. For instance, th
 
 ## DeepSeek and GLM
 
+See the [DeepSeek next-layer router experiment](docs/tensorfold.md#live-next-layer-router-experiment) for the optional Metal gate forecast, staged copies and paired CLI benchmark.
+
+For a cross-language Badger versus oMLX comparison, use the [five-case coding suite](docs/agent-suite.md) with fixed prompts, offline checks and paired scoring.
+
+For the longer VS Code Agent test, see the [DeepSeek Q4 pricing benchmark, experimental memory profile and quality checks](docs/deepseek-pricing.md).
+
 For DeepSeek V4.1 Flash with OpenCode, see [the local launch profile, cache settings and benchmarks](docs/deepseek-opencode.md).
 
 See [DeepSeek and GLM setup](docs/deepseek-glm.md) for DeepSeek V4.1 Flash 1214 with VS Code Agent and the earlier V4 and GLM 5.3 Ask profiles. For another compatible download run `./badger auto-add /path/to/checkpoint --dry-run` first. Remove `--dry-run` to save the suggested alias and free port. Check the new profile with `./badger verify ALIAS` and `./badger plan ALIAS`.
@@ -84,6 +94,7 @@ See [DeepSeek and GLM setup](docs/deepseek-glm.md) for DeepSeek V4.1 Flash 1214 
 | Profile | Checkpoint | Indexed weights | Base weights | Example RAM target | Port | Client |
 |---|---|---:|---:|---:|---:|---|
 | [`mlx-community-DeepSeek-V4.1-Flash-1214-oQ4e-ngram-mtp`](docs/deepseek-glm.md#overlapping-ssd-reads-with-metal) | mlx-community DeepSeek V4.1 Flash 1214 oQ4e | 511.91 GB | 12.32 GB including vision | 110 GB | 18108 | Ask and Agent with optional DSpark |
+| [`mlx-community-Qwen3.8-Flash-Next-oQ8e-mtp`](native/flash-next/README.md) | mlx-community/Qwen3.8-Flash-Next-oQ8e-mtp | 194.9 GB | 91.74 GB loaded with 334 experts per layer | 100 GB | 18109 locally | Swift Metal, SSD expert paging, mapped PLE, MTP and Agent tools |
 | [`flash-next`](native/flash-next/README.md) | Jundot Qwen3.8-Flash-Next-oQ4e-mtp | 107.67 GB | 38.82 GB including 32 GB mapped PLE | 100 GB | 18107 | Ask or Agent with Swift Metal and MTP |
 | `qwen-coder` | NexVeridian Qwen3-Coder-Next-8bit | 84.66 GB | 2.51 GB | 100 GB | 18102 | Ask and Qwen3-Coder function calls |
 | `muse-spark` | staccs Muse Spark Open 816B A42B lecore | 260.26 GB | 10.62 GB | 100 GB | 18101 | Ask and function calls |

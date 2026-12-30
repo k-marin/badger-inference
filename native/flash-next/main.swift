@@ -5,7 +5,7 @@ import MLXLLM
 import MLXLMCommon
 import Metal
 
-private let contextLimit = 65_536
+private let contextLimit = 131_072
 private let outputLimit = 8_192
 
 private struct Command: Decodable {
@@ -226,6 +226,74 @@ struct FlashDepth {
 
 private let adaptive = ProcessInfo.processInfo.environment["BADGER_ADAPTIVE_MTP"] == "1"
 
+// Index only the current request. Never look up generated or rejected guesses.
+// End positions form short chains so repeated boilerplate cannot cause a scan.
+struct FlashCopy {
+  static let width = 7
+  private let prompt: [Int32]
+  private var latest = [SIMD8<Int32>: Int]()
+  private var previous: [Int]
+  private var output = [Int32]()
+  private var resume: Int?
+  private var cooldown = 0
+  private(set) var attempts = 0
+  private(set) var proposed = 0
+  private(set) var accepted = 0
+
+  init(_ ids: [Int32]) {
+    prompt = ids
+    previous = Array(repeating: -1, count: ids.count)
+    for end in 8..<max(8, ids.count) {
+      let key = SIMD8<Int32>(ids[(end - 8)..<end])
+      previous[end] = latest.updateValue(end, forKey: key) ?? -1
+    }
+  }
+
+  mutating func propose(remaining: Int, mtp: Int) -> [Int32]? {
+    guard cooldown == 0 else { cooldown -= 1; return nil }
+    let n = output.count
+    guard n >= 8, remaining > mtp else { return nil }
+    let key = SIMD8<Int32>(output[(n - 8)...])
+    var pos = latest[key] ?? -1
+    var best = -1
+    var longest = 7
+    if let resume, resume < prompt.count, prompt[resume - 1] == output[n - 1] {
+      // All preceding proposals matched and the target bonus also matches.
+      best = resume
+    } else {
+      for _ in 0..<8 {
+        guard pos >= 8 else { break }
+        var len = 8
+        while len < min(n, pos, 64), prompt[pos-1-len] == output[n-1-len] { len += 1 }
+        if len > longest { best = pos; longest = len }
+        pos = previous[pos]
+      }
+    }
+    resume = nil
+    guard best >= 0 else { return nil }
+    let ids = prompt[best..<min(prompt.count, best + min(remaining, Self.width))]
+      .prefix { $0 < 248044 }
+    guard ids.count > mtp else { return nil }
+    resume = best + ids.count + 1
+    attempts += 1
+    proposed += ids.count
+    return Array(ids)
+  }
+
+  mutating func record(_ verified: ArraySlice<Int32>, copied: Int?) {
+    output.append(contentsOf: verified)
+    guard let copied else { return }
+    let hits = verified.count - 1
+    accepted += hits
+    if hits < copied { resume = nil }
+    if hits * 2 < copied { cooldown = 3 }
+  }
+}
+
+private let copyEnabled = !fastVerification
+  && ProcessInfo.processInfo.environment["BADGER_FLASH_Q8_SLOTS"] == nil
+  && ProcessInfo.processInfo.environment["BADGER_FLASH_COPY"] != "0"
+
 // At round start, current is the target's next token. The draft cache
 // ends immediately before the shifted tokens in pending.
 private func speculate(
@@ -249,6 +317,9 @@ private func speculate(
       boundary: prefix.boundary(n, total: req.prompt.count)
     ) { end, streams in
       prefix.chunk(n + end, streams: streams)
+      if n + end < req.prompt.count && ProcessInfo.processInfo.environment["BADGER_FLASH_Q8_SLOTS"] != nil {
+        emit("prefill \(n + end)")
+      }
     }
     current = first.item(Int32.self)
     hidden = point.map { concatenated([$0.last, features], axis: 1) } ?? features
@@ -272,14 +343,19 @@ private func speculate(
   var fd = pollfd(fd: STDIN_FILENO, events: Int16(POLLIN), revents: 0)
   let profile = ProcessInfo.processInfo.environment["BADGER_PROFILE"] == "1"
   var plan = FlashDepth(maximum: req.depth)
-  var widths = [Int](repeating: 0, count: req.depth + 1)
-  var acceptedBins = [Int](repeating: 0, count: req.depth + 1)
+  var copy = copyEnabled && req.prompt.count >= 16 ? FlashCopy(req.prompt) : nil
+  copy?.record([current], copied: nil)
+  var widths = [Int](repeating: 0, count: max(req.depth, FlashCopy.width) + 1)
+  var acceptedBins = [Int](repeating: 0, count: max(req.depth, FlashCopy.width) + 1)
   let started = ProcessInfo.processInfo.systemUptime
   var draftTime = 0.0
   var verifyTime = 0.0
   defer {
     let elapsed = ProcessInfo.processInfo.systemUptime - started
     if profile && rounds > 0 {
+      if let copy {
+        log("Flash copy attempts=\(copy.attempts) accepted=\(copy.accepted)/\(copy.proposed)")
+      }
       log("Flash depth counts \(widths)")
       let ms = 1000 / Double(rounds)
       // Count tokens actually emitted after the initial token. The last
@@ -299,9 +375,9 @@ private func speculate(
       break
     }
     let begin = ProcessInfo.processInfo.systemUptime
-    let depth = min(plan.current, req.count - count)
+    let copied = copy?.propose(remaining: req.count - count, mtp: plan.current)
+    let depth = copied?.count ?? min(plan.current, req.count - count)
     if profile { widths[depth] += 1 }
-    var guesses = [MLXArray(current).reshaped(1, 1)]
     // Teacher-force the accepted prefix on the MTP head, then chain
     // its own hidden streams only for the speculative suffix.
     var prediction: (MLXArray, MLXArray)?
@@ -310,26 +386,40 @@ private func speculate(
       prediction = head.badgerPredict(model, pending[0..., range], hidden[0..., range], draft)
       if range.upperBound < pending.dim(1) { eval(draft) }
     }
-    var (token, h) = prediction!
-    for i in 0..<depth {
-      guesses.append(token.reshaped(1, 1))
-      if i + 1 < depth { (token, h) = head.badgerPredict(model, token.reshaped(1, 1), h, draft) }
+    let proposals: MLXArray?
+    if copied != nil {
+      // Materialize only the committed shifted prefix. No draft guesses
+      // are appended or trimmed on this path, even on a partial hit.
+      asyncEval(draft)
+      proposals = nil
+    } else {
+      var guesses = [MLXArray(current).reshaped(1, 1)]
+      var (token, h) = prediction!
+      for i in 0..<depth {
+        guesses.append(token.reshaped(1, 1))
+        if i + 1 < depth { (token, h) = head.badgerPredict(model, token.reshaped(1, 1), h, draft) }
+      }
+      proposals = concatenated(guesses, axis: 1)
     }
-    let proposals = concatenated(guesses, axis: 1)
     let snapshot = rounds == 0 || prefix.tokens.count - lastSaved >= 192
     // The draft graph has captured its cache inputs. On checkpoint rounds
     // let the GPU finish it while the CPU snapshots committed target state.
-    if snapshot && prefix.enabled { asyncEval(proposals) }
+    if snapshot && prefix.enabled, let proposals { asyncEval(proposals) }
     if rounds == 0 {
       prefix.save(.prompt, at: req.prompt.count, streams: hidden, next: current)
     } else if prefix.tokens.count - lastSaved >= 192 {
       lastSaved = prefix.tokens.count
       prefix.save(.generated, at: lastSaved, streams: hidden, next: current)
     }
-    let block = proposals.asArray(Int32.self)
-    if depth > 1 {
-      for layer in draft where layer.trim(depth - 1) != depth - 1 { throw AdapterError.request }
-    }
+    let block: [Int32]
+    if let copied {
+      block = [current] + copied
+    } else if let proposals {
+      block = proposals.asArray(Int32.self)
+      if depth > 1 {
+        for layer in draft where layer.trim(depth - 1) != depth - 1 { throw AdapterError.request }
+      }
+    } else { throw AdapterError.request }
     let verify = ProcessInfo.processInfo.systemUptime
     let (winners, streams, gaps) = try model.badgerForward(
       MLXArray(block).reshaped(1, -1), target, prefill: false)
@@ -358,7 +448,7 @@ private func speculate(
     if profile { acceptedBins[kept - 1] += 1 }
     accepted += kept - 1
     proposed += depth
-    if adaptive { plan.observe(proposed: depth, accepted: kept - 1) }
+    if copied == nil && adaptive { plan.observe(proposed: depth, accepted: kept - 1) }
     for layer in target {
       if let rec = layer as? MambaCache {
         guard rec.badgerCommit(kept, width: block.count) else { throw AdapterError.checkpoint }
@@ -367,6 +457,7 @@ private func speculate(
       }
     }
     prefix.commit(block.prefix(kept))
+    copy?.record(predicted.prefix(kept), copied: copied?.count)
     for id in predicted.prefix(kept) {
       if count >= req.count || req.stops.contains(Int(id)) { return }
       emit(String(id))
@@ -382,12 +473,13 @@ private let fastVerification = ProcessInfo.processInfo.environment["BADGER_FLASH
 private let draftMargin: Float = 1.5
 
 private func serve(_ root: URL) throws {
-  for key in ["BADGER_ADAPTIVE_MTP", "BADGER_OVERLAP_ROWS"] {
+  for key in ["BADGER_ADAPTIVE_MTP", "BADGER_OVERLAP_ROWS", "BADGER_FLASH_COPY"] {
     if let setting = ProcessInfo.processInfo.environment[key], !["0", "1"].contains(setting) {
       log("\(key) must be 0 or 1")
       throw AdapterError.request
     }
   }
+  log("Flash prompt copy enabled=\(copyEnabled)")
   log("Flash adaptive MTP enabled=\(adaptive)")
   let configuredStep = ProcessInfo.processInfo.environment["BADGER_PREFILL_STEP"] ?? "2048"
   guard let step = Int(configuredStep), (512...2048).contains(step) else {
@@ -423,6 +515,11 @@ private func serve(_ root: URL) throws {
   let config = try JSONDecoder().decode(Qwen4ExpConfiguration.self, from: data)
   try config.validateModelConfiguration()
   Memory.cacheLimit = 512 * 1024 * 1024
+  let paging = ProcessInfo.processInfo.environment["BADGER_FLASH_Q8_SLOTS"]
+  let meta = try JSONSerialization.jsonObject(with: data) as? [String:Any]
+  let bits = (meta?["quantization"] as? [String:Any])?["bits"] as? Int
+  guard bits == (paging == nil ? 4 : 8), paging == nil || !fastVerification
+  else { throw AdapterError.checkpoint }
   let model = Qwen4ExpModel(config)
   // Tell the weight loader to skip PLE tensors before loading the target.
   model.badgerBack(try FlashRows(root, preload: false).gather)
@@ -456,11 +553,19 @@ private func serve(_ root: URL) throws {
   let rows = try FlashRows(root)
   log("Flash PLE RAM shards \(rows.preloadCount)/128, bytes \(rows.preloadCount * 250_001_200)")
   model.badgerBack(rows.gather)
+  var pager: FlashPager?
+  if let paging {
+    guard let slots = Int(paging) else { throw AdapterError.checkpoint }
+    let cache = try FlashPager(root, slots)
+    model.installPaging { cache.banks[$0].project($1,$2) }
+    pager = cache
+    log("Flash Q8 ready: \(slots)/512 experts per layer, \(slots * 48 * 5222400) bytes")
+  }
   let prefix = FlashPrefix(step: step, root: root)
   log("Flash prefix cache enabled=\(prefix.enabled)")
   // Preserve the original handshake for direct worker clients.
   if ProcessInfo.processInfo.environment["BADGER_FLASH_REPORT_LIMITS"] == "1" {
-    let extra = rows.preloadCount > 0 ? " ple=\(rows.preloadCount)" : ""
+    let extra = paging.map { " q8=\($0)" } ?? (rows.preloadCount > 0 ? " ple=\(rows.preloadCount)" : "")
     emit("ready \(contextLimit) \(outputLimit)\(extra)")
   } else {
     emit("ready")
@@ -489,16 +594,29 @@ private func serve(_ root: URL) throws {
         "MTP accepted \(it.acceptedCount)/\(it.proposedCount) fallback=\(it.passthroughReason ?? "none")"
       )
     }
+    if let pager {
+      let misses = pager.banks.reduce(0) { $0 + $1.misses }
+      let hits = pager.banks.reduce(0) { $0 + $1.hits }
+      log("Q8 expert cache cumulative hits \(hits), loads \(misses)")
+    }
     emit("done")
     if req.depth > 1 { prefix.persist(req.prompt) }
   }
 }
 private func main() async throws {
+  if CommandLine.arguments.count == 2 && CommandLine.arguments[1] == "--limits" {
+    emit("context=\(contextLimit) chunk=\(outputLimit)")
+    return
+  }
   guard let gpu = MTLCreateSystemDefaultDevice(), CommandLine.arguments.count == 2 else {
     throw AdapterError.device
   }
+  let env = ProcessInfo.processInfo.environment
+  let target = env["BADGER_FLASH_Q8_SLOTS"] == nil
+    ? (Int(env["BADGER_FLASH_Q4_TARGET_BYTES"] ?? "") ?? 90_000_000_000)
+    : 96_000_000_000
   let ticket = WiredMemoryTicket(
-    size: min(90_000_000_000, Int(gpu.recommendedMaxWorkingSetSize)), policy: WiredMaxPolicy())
+    size: min(target, Int(gpu.recommendedMaxWorkingSetSize)), policy: WiredMaxPolicy())
   _ = await ticket.start()
   do { try serve(URL(fileURLWithPath: CommandLine.arguments[1], isDirectory: true)) } catch {
     _ = await ticket.end()

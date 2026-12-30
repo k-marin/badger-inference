@@ -5,6 +5,16 @@ import numpy as np
 from badger_inference.adapters.deepseek_ahead import DraftRoutes
 
 class Pipeline(TestCase):
+    def test_backoff_resumes_after_unproductive_predictions(self):
+        r = self.routes
+        r.policy, r.backoff = "auto", True
+        r.scheduled, r.used = 128, 24
+        self.assertEqual([r.row_limit() for _ in range(512)], [0]*512)
+        self.assertEqual(r.row_limit(), 1)
+        r.scheduled += 128
+        r.used += 124
+        self.assertEqual(r.row_limit(), 2)
+
     def setUp(self):
         self.banks = [NS(slot_of={},_ahead={},_views_current=lambda:True) for _ in range(7)]
         with mock.patch.dict(os.environ,BADGER_DEEPSEEK_PREFETCH_LAYERS='3',BADGER_DEEPSEEK_DRAFT_ROWS='2'):

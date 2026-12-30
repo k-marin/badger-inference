@@ -38,3 +38,16 @@ class FlashProfile(unittest.TestCase):
     def test_no_samples(self):
         with self.assertRaisesRegex(ValueError, "No matching rounds"):
             aggregate(["random input"])
+
+    def test_streaming_request_spanning_two_chunks(self):
+        rows = [
+            "Accepted 30079 input tokens, output limit 16384 tools 27",
+            "Flash prefill 0.5s for 99 fresh IDs",
+            profile(2048, 8191, 4, [2048]),
+            "Flash prefill 0.2s for 9 fresh IDs",
+            profile(8, 31, 4, [8]),
+            "Streaming usage sent 30079 input 8224 output",
+        ]
+        self.assertEqual(aggregate(rows)[0], 2)
+        self.assertEqual(runpy.run_path(str(summary))["request_totals"](rows),
+                         (1, 30079, 8224, 0.7))

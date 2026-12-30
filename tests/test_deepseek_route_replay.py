@@ -39,3 +39,23 @@ class RouteReplay(TestCase):
         self.assertEqual(replay(groups, 2, 2, 16, 2, 2), 0)
         with self.assertRaises(ValueError):
             replay([[1,2]], 1, 1, 16, 0, 0)
+
+    def test_clock_protects_later_hits_and_newly_loaded_slots(self):
+        from examples.replay_deepseek_routes import clock_misses
+        self.assertEqual(clock_misses([[0, 1], [2, 0], [0, 2]], 2, 1), 1)
+        self.assertEqual(clock_misses([[1, 2], [1], [3], [1]], 2, 2), 1)
+        self.assertEqual(clock_misses([[0, 1]]*9+[[2, 3], [2, 3]], 2, 9), 2)
+        for bad in ([[1, 1]], [[1, 2, 3]]):
+            with self.assertRaises(ValueError):
+                clock_misses(bad, 2, 0)
+
+    def test_clock_comparison_counts_warmup_and_cost(self):
+        from examples.replay_deepseek_routes import compare_clock
+        layers = [[[1, 2], [2, 3]] for _ in range(40)]
+        result = compare_clock(layers, 119, 1)
+        self.assertEqual(result["slots"], 4760)
+        self.assertEqual(result["clock_misses"], 40)
+        self.assertEqual(result["age5_misses"], 40)
+        self.assertEqual(result["clock_saved_GB"], 0)
+        with self.assertRaises(ValueError):
+            compare_clock(layers, 119, 2)

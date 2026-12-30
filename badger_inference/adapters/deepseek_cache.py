@@ -201,7 +201,14 @@ def configure_elastic(store, banks, available):
         return
     initial = tuple(b.capacity for b in banks)
     average = sum(initial) // len(initial)
-    if not 90 <= average <= 116 or tuple(capacities(average)) != initial:
+    goal = os.getenv("BADGER_DEEPSEEK_EXPERT_GB")
+    if goal is not None:
+        if not goal.isdecimal() or not 1 <= int(goal) <= 100:
+            raise ValueError("BADGER_DEEPSEEK_EXPERT_GB must be 1..100")
+        # Decode growth only. Never increase the wide-prefill admission budget.
+        ceiling = min(128, int(goal) * 10**9 // (len(banks) * banks[0].expert_bytes))
+        store.expert_average = ceiling
+    if not 90 <= average <= (128 if goal else 116) or tuple(capacities(average)) != initial:
         return
     requested = os.getenv("BADGER_DEEPSEEK_WARM_ROWS")
     if requested is not None:
@@ -275,7 +282,7 @@ def adjust(mx, store, log, *, decode):
         windows = [b._pressure for b in banks]
         if (min(w.groups for w in windows) < 192
                 or any(b._ahead or b.capacity < base for b, base in zip(banks, initial))
-                or mx.get_active_memory() + 2 * MAX_LEARNED_ROWS * row + 500_000_000 > limit):
+                or mx.get_active_memory() + 2 * max(MAX_LEARNED_ROWS, max(current)) * row + 500_000_000 > limit):
             return
         target = pressure_layout(current, initial, windows)
         log(f"V4.1 pressure | {sum(w.returns for w in windows)} recent returns "
@@ -301,7 +308,10 @@ def adjust(mx, store, log, *, decode):
         # suffix. Leave an extra 250 MB for snapshots and cache growth.
         reserve = 6_750_000_000 if requested is not None else 6_000_000_000
         headroom = limit - mx.get_active_memory() - reserve
-        extra = min(requested or 12, headroom // (row * len(banks)))
+        growth = requested or 12
+        if hasattr(store, "expert_average"):
+            growth = store.expert_average - sum(initial) // len(banks)
+        extra = min(growth, headroom // (row * len(banks)))
         if extra < 1:
             return
         target = tuple(capacities(sum(initial) // len(banks) + extra))

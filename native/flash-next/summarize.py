@@ -40,6 +40,21 @@ def aggregate(lines, minimum=0):
     return count, rounds, emitted, times, histogram
 
 
+def request_totals(lines):
+    """Count server requests separately from the 8192-token Swift chunks."""
+    requests = output = peak = 0
+    prefill = 0.0
+    for line in lines:
+        if m := re.search(r"Accepted (\d+) input tokens, output limit", line):
+            requests += 1
+            peak = max(peak, int(m[1]))
+        elif m := re.search(r"Streaming usage sent \d+ input (\d+) output", line):
+            output += int(m[1])
+        elif m := re.search(r"Flash prefill ([\d.]+)s for", line):
+            prefill += float(m[1])
+    return requests, peak, output, prefill
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("log", type=Path)
@@ -47,20 +62,23 @@ def main():
         "--min-tokens",
         type=int,
         default=0,
-        help="minimum emitted tokens after first token per request",
+        help="minimum emitted tokens after first token per Swift chunk",
     )
     args = parser.parse_args()
     try:
         with args.log.open(errors="replace") as lines:
             count, rounds, tokens, times, histogram = aggregate(lines, args.min_tokens)
+            lines.seek(0)
+            requests, peak, output, prefill = request_totals(lines)
     except (OSError, ValueError) as exc:
         parser.error(str(exc))
     elapsed = sum(times.values())
     if elapsed <= 0:
         parser.error("No positive durations recorded")
-    print(
-        f"{count} requests, {rounds} verification rounds, {tokens} tokens after first"
-    )
+    if requests:
+        print(f"Full log: {requests} requests, peak input {peak}, "
+              f"reported streaming output {output}, prefill {prefill:.2f}s")
+    print(f"{count} Swift chunks, {rounds} verification rounds, {tokens} tokens after first")
     print(f"Pooled worker decode {1000 * tokens / elapsed:.2f} tokens/s")
     for key, ms in times.items():
         print(f"{key:>7} {ms / rounds:7.3f} ms/round  {100 * ms / elapsed:5.1f}%")

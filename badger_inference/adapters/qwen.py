@@ -1,6 +1,8 @@
 """Native Qwen3-Coder and Flash Next XML. Only the client may execute a tool."""
 
 import json
+import os
+from pathlib import Path
 import re
 
 from . import protocol
@@ -14,8 +16,16 @@ class InvalidCall(ValueError):
     pass
 
 
-def prepare(chat, body, *, retry=False, compact=False, flash=False):
+def prepare(chat, body, *, retry=False, compact=False, flash=False, effort=None):
     messages, choice, tools = protocol.normalize(body, flash=flash)
+    # Required calls already prefill the XML opening token, so there is
+    # no free generation before the tool arguments on that path.
+    thinking = flash and effort is not None and choice != "required"
+    options = {"enable_thinking": thinking}
+    if thinking:
+        if effort not in ("low", "medium", "xhigh"):
+            raise ValueError("Invalid Flash Next reasoning effort")
+        options["reasoning_effort"] = effort
     # Preserve the exact template for plain Flash Next prompts and benchmarks.
     if (
         flash
@@ -28,7 +38,7 @@ def prepare(chat, body, *, retry=False, compact=False, flash=False):
             messages,
             tokenize=True,
             add_generation_prompt=True,
-            enable_thinking=False,
+            **options,
             return_dict=False,
         )
         return list(ids), (choice,), tools
@@ -55,7 +65,29 @@ def prepare(chat, body, *, retry=False, compact=False, flash=False):
                 " <parameter=...> block. Required names by function: "
                 + protocol.clean(protocol.dump(required))
             )
-        if retry:
+        if thinking and tools:
+            guide += (
+                " For file writes, send one file per function call. Put the path first"
+                " and the complete raw file text in a separate parameter. Close each"
+                " parameter with </parameter> before starting the next. Do not repeat"
+                " a parameter or place Markdown fences around file contents."
+            )
+        if retry and flash:
+            # Keep the leading template and all previous tool results identical.
+            # Flash only permits a single system turn. Label the adapter's own
+            # feedback separately and never replay rejected model arguments.
+            messages.append(dict(
+                role="user",
+                content=(
+                    "Badger tool validation feedback: the last proposed call was invalid"
+                    " and did not run. Follow the original request and permissions."
+                    " Use the results already provided. Do not repeat successful calls."
+                    " If work remains, use the exact XML schema, one parameter block"
+                    " per argument. Required keys: " + protocol.clean(protocol.dump(required))
+                    + ". If the work is complete, summarize confirmed results instead."
+                ),
+            ))
+        elif retry:
             guide += (
                 " Your previous attempt used an invalid tool call. Choose an available"
                 " function using its exact schema and XML syntax. If no suitable function"
@@ -72,7 +104,44 @@ def prepare(chat, body, *, retry=False, compact=False, flash=False):
                 " For a request to create code, give the complete code directly in chat."
                 " Do not print XML tool calls or claim to have edited files."
             )
-    if compact and tools:
+    if compact and tools and flash:
+        # Flash Next accepts exactly one leading system message.
+        preference = protocol.COMPACT_GUIDANCE + (
+            " Respect permissions. Edit files directly when authorized."
+            " Do not install packages or search unrelated directories without permission."
+        )
+        # Only advertise an explicitly configured test dependency to the local
+        # model. The client retains full control over running any checks.
+        helper = os.environ.get("BADGER_AGENT_DOM_HELPER")
+        module = os.environ.get("BADGER_AGENT_JSDOM")
+        if helper and Path(helper).is_absolute() and Path(helper).is_file():
+            preference += (
+                " For trusted standalone pages with separate CSS and classic JS, if authorized and compatible with the requested checks,"
+                " use node -e from the project root. Use this exact API:"
+                " const open=require(" + json.dumps(helper) + ");"
+                " const {q,all,click,key,w,d,assert,wait}=open();"
+                " It loads index.html and runs local JS in jsdom. It already checks relative"
+                " links and rejects inline CSS/JS. No setup, dependency probes or test files."
+                " q(css) returns one element, all(css) an array, click(css) focuses then clicks."
+                " Use key('ArrowRight') or key('Escape') for keydown on the focused element."
+                " This simulates event handlers only, without browser default actions."
+                " w is window, d is document, assert is Node strict assert. Use async for wait(ms)."
+                " open({...w.localStorage}) simulates reload. Test all requested interactions."
+                " No layout engine: offsetParent and dimensions cannot verify visibility."
+                " Report simulation limits."
+            )
+        elif module and Path(module).is_absolute() and (Path(module) / "package.json").is_file():
+            preference += (
+                " For local DOM interaction tests Node.js has jsdom at require("
+                + json.dumps(module) + "). Use it only in tests, never in the delivered app."
+                " Use a non-opaque URL with outside-only execution of local scripts."
+                " Simulated DOM tests cannot verify rendering. Use a browser when required."
+            )
+        preference += (
+            " Give a short honest summary including anything untested. Stop when done."
+        )
+        messages[0]["content"] += "\n\n" + guide + "\n\n" + preference
+    elif compact and tools:
         # Qwen attaches tool schemas to the first system message. Keep
         # changing workspace details after it, preserving the client roles.
         messages.insert(0, dict(role="system", content=guide))
@@ -84,17 +153,7 @@ def prepare(chat, body, *, retry=False, compact=False, flash=False):
                 first_user,
                 dict(
                     role="system",
-                    content=(
-                        "Compact coding mode. Follow all client instructions and explicit requests."
-                        " For a new small standalone application in an empty workspace, use a single"
-                        " self-contained source file in the existing workspace root. Use the file"
-                        " creation tool directly. Avoid new directories and terminal setup for"
-                        " standalone files. Keep the implementation readable and complete, typically"
-                        " under 100 lines for small examples. Use concise functions and one CSS"
-                        " rule per line. Preserve useful features, accessible controls, safe input"
-                        " handling and polished styling. Never minify or truncate to fit."
-                        " Report the result in one short sentence unless more detail is needed."
-                    ),
+                    content=protocol.COMPACT_GUIDANCE,
                 ),
             )
     else:
@@ -104,7 +163,7 @@ def prepare(chat, body, *, retry=False, compact=False, flash=False):
         tools=[dict(type="function", function=f) for f in tools.values()],
         tokenize=True,
         add_generation_prompt=True,
-        enable_thinking=False,
+        **options,
         return_dict=False,
     )
     if choice == "required":

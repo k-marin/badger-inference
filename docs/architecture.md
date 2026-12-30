@@ -73,7 +73,9 @@ For the full model porting workflow, resident Swift path, speculative decoding a
 
 ## Native Flash Next
 
-The [Flash Next adapter](../native/flash-next/README.md) keeps its experts resident. Its disk-backed component is the 32 GB n-gram embedding table. The text worker maps the checkpoint shards and gathers only the packed rows selected by the recent token history. The model's own MTP head supplies draft tokens. Strict mode checks proposals against the full target. The [experimental fast path](../native/flash-next/RESULTS.md#earlier-flash-next-throughput-on-24-december-2026) reduces the routed count and relaxes acceptance, which can change the answer. A rejection restores the attention cache, recurrent states, convolution history and n-gram window at the same accepted prefix.
+The Q8 Flash Next worker uses the [Q8 paging plan](../native/flash-next/README.md) for the full mlx-community oQ8e MTP model. It maps 57.60 GB of PLE and keeps a bounded LRU cache of expert rows per layer. It runs all ten target routes using MLX Metal gathers. It excludes the Q4-only approximate and fused expert paths. MLX owns the slot buffers. The launcher refreshes residency requests every 500 ms to limit compression after GPU idle. Inspect the worker footprint and Swift cache counters after both idle and active periods.
+
+The Q4 [Flash Next adapter](../native/flash-next/README.md) keeps its experts resident. Its disk-backed component is the 32 GB n-gram embedding table. The text worker maps the checkpoint shards and gathers only the packed rows selected by the recent token history. The model's own MTP head supplies draft tokens. Strict mode checks proposals against the full target. The [experimental fast path](../native/flash-next/RESULTS.md#earlier-flash-next-throughput-on-24-december-2026) reduces the routed count and relaxes acceptance, which can change the answer. A rejection restores the attention cache, recurrent states, convolution history and n-gram window at the same accepted prefix.
 
 ### Reusing a prefix between requests
 

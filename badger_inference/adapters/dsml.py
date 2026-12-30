@@ -1,6 +1,7 @@
 """DeepSeek V4.1 editor protocol. The client alone executes validated calls."""
 
 import json
+import os
 import re
 
 from . import protocol
@@ -29,6 +30,76 @@ def system_end(ids, marker, cap=12288):
     return min(end, cap) if 512 <= end < len(ids) else 0
 
 
+def system_cuts(early, end):
+    """Avoid a second prefill for a short, volatile system tail."""
+    if 0 < early < end:
+        return (early, end) if end - early >= 1024 else (early,)
+    return (end,)
+
+
+def verification_guidance(messages, start, task):
+    """Replay stable reminders at completed tool groups, never in a call/result pair."""
+    expected = set(re.findall(r"(?i)\b[\w-]+\.(?:html|css|js)\b", task))
+    result = messages[:start + 1]
+    pending = {}
+    written = set()
+    attempted = set()
+    reads = {}
+    planned = False
+    reminded = False
+    review_due = False
+    check_returned = False
+    due = False
+    for msg in messages[start + 1:]:
+        result.append(msg)
+        for call in msg.get("tool_calls", []):
+            pending[call["id"]] = call["function"]
+        if msg["role"] != "tool":
+            continue
+        func = pending.pop(msg["tool_call_id"], None)
+        if not func:
+            continue
+        args = func["arguments"]
+        if review_due and func["name"] in ("bash", "run_in_terminal"):
+            check_returned = True
+        path = args.get("path") or args.get("filePath")
+        if isinstance(path, str) and path:
+            if func["name"] == "create":
+                written.add(path)
+                attempted.add(os.path.basename(path))
+            elif func["name"] in ("view", "read_file") and path in written:
+                reads[path] = reads.get(path, 0) + 1
+                if reads[path] == 2 and not reminded:
+                    due = True
+        if pending:
+            continue
+        if check_returned:
+            result.append(dict(role="system", content=(
+                "Review the actual tool results now. If the requested checks passed, give the "
+                "final response now. Do not repeat checks already covered by a combined command. "
+                "Report unavailable checks honestly. Continue only for a concrete failure, "
+                "missing deliverable or outstanding required check that can still be performed.")))
+            check_returned = review_due = False
+        if due:
+            result.append(dict(role="system", content=(
+                "Repeated file inspection detected. Use the code and results already in context. "
+                "Read more only for a specific unresolved issue. Finish remaining requested checks "
+                "and report verified results and limitations briefly.")))
+            review_due = True
+            reminded = True
+            due = False
+        elif expected <= attempted and not planned:
+            result.append(dict(role="system", content=(
+                "Check the editor results for failures and missing files first. Once the requested "
+                "writes succeed, group related checks into one focused pass where possible. "
+                "Test interactions directly when permitted. Avoid rereading generated files in "
+                "sections or repeating denied checks. Respect user constraints and approvals. "
+                "Stop when done and distinguish observed results from untested behavior.")))
+            review_due = True
+            planned = True
+    return result
+
+
 def prepare(chat, body, *, compact=False):
     messages, choice, tools = protocol.normalize(body)
     # Streamed DSML includes a blank line before the calls block. The
@@ -43,7 +114,22 @@ def prepare(chat, body, *, compact=False):
             "Never print pseudo-calls such as shell tags. Wait for the editor's result "
             "before reporting success. Respect refusals and the user's constraints."
         )
-        if "create" in tools:
+        focused = False
+        if compact and "create" in tools and os.getenv("BADGER_DEEPSEEK_WEB") == "1":
+            request = protocol.creation_request(body, tools, application=True)
+            if request and request[1] == "create":
+                task = protocol.request_text(body["messages"][request[0]])
+                focused = all(re.search(r"(?i)\b[\w-]+\." + ext + r"\b", task)
+                              for ext in ("html", "css", "js"))
+        if focused:
+            if (os.getenv("BADGER_DEEPSEEK_VERIFY_GUIDE") == "1"
+                    and not protocol.only_new_files(body, request)
+                    and re.search(r"(?i)\b(?:verify|test|check)\b", task)
+                    and not re.search(r"(?i)\b(?:do not|don't|never|no)\b[^.\n]*\b(?:verify|test|check)\b", task)):
+                messages = verification_guidance(messages, request[0], task)
+            guide += (" Use create with absolute paths for new files. Respect existing work. "
+                      "Use view to check the workspace if necessary.")
+        elif "create" in tools and not compact:
             guide += (
                 " For a new, small standalone web app in an empty workspace, prefer one "
                 "self-contained index.html in the workspace root unless directed otherwise. "
@@ -55,22 +141,21 @@ def prepare(chat, body, *, compact=False):
             guide += " Call only one function per response."
         # Keep tool schemas in the initial system message. Preserve client instructions.
         messages.insert(0, dict(role="system", content=guide))
-        if compact and "create" in tools:
+        if compact:
             # Keep this hint near the task, after long tool definitions. Never
             # change user text or insert a message between a call and its result.
             first = next((i for i, msg in enumerate(messages) if msg["role"] != "system"),
                          len(messages))
-            hint = (
-                "Compact mode. Follow the user and workspace instructions first. "
-                "For a simple standalone web exercise use a single short index.html "
-                "unless otherwise requested. Use native HTML controls and plain JS. "
-                "Use the smallest complete implementation, aiming for 15 short lines "
-                "and under 250 tokens of readable code if feasible. No CSS or optional "
-                "features unless requested. Use safe DOM text and persist user data "
-                "locally where relevant. If a new file can be created safely at a known "
-                "path, call create directly. After success reply in 10 words or fewer "
-                "unless the user asks for details. Never omit requested functionality or required checks."
-            )
+            hint = protocol.COMPACT_GUIDANCE
+            if "create" in tools:
+                hint += " For authorized new files at known paths, use create with absolute paths."
+            if focused:
+                hint += (
+                    " Keep requested files separate. Call exactly ONE create per response."
+                    " End the DSML calls block immediately after that file. Wait for the editor"
+                    " result before continuing. Avoid repeating successful writes."
+                    " Check actual results against independent expected values when verifying."
+                )
             messages.insert(first, dict(role="system", content=hint))
     elif any(m["role"] == "system" for m in messages):
         guide = (

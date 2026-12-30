@@ -5,6 +5,8 @@ import time
 from collections import OrderedDict
 from concurrent.futures import ThreadPoolExecutor
 
+from .deepseek_slots import Lease, StagingSlots
+
 
 class NextLayer:
     """Use a repeated verification route to predict one missing row, off-bank."""
@@ -141,10 +143,11 @@ class SuffixRoutes:
 
 
 class DraftRoutes(NextLayer):
-    """Predict a layer from earlier DSpark blocks, using private CPU buffers.
+    """Predict a layer from earlier DSpark blocks or a next-layer gate.
 
     Only route IDs are learned. The target always computes and checks its own
-    route. Never read from an in-flight buffer or write to live MLX slots.
+    route. Predictions use private CPU buffers or fenced, unmapped MLX slots.
+    Never read from an in-flight buffer or write to a live mapping.
     """
     def __init__(self, banks):
         super().__init__(banks)
@@ -153,6 +156,8 @@ class DraftRoutes(NextLayer):
             raise ValueError("BADGER_DEEPSEEK_PREFETCH_LAYERS must be 1..4")
         self.depth = int(depth)
         self.suffix = SuffixRoutes(banks) if os.getenv("BADGER_DEEPSEEK_SUFFIX") == "1" else None
+        self.router = None
+        self.direct = StagingSlots() if os.getenv("BADGER_DEEPSEEK_ZERO_COPY") == "1" else None
         self.partial = set()
         self.partial_sent = self.partial_hits = self.rejected = 0
         self.future_banks = {id(b): tuple(banks[i+1:i+1+self.depth])
@@ -171,6 +176,8 @@ class DraftRoutes(NextLayer):
             raise ValueError("BADGER_DEEPSEEK_DRAFT_ROWS must be auto or 0..6")
         self.width = 2 if self.policy == "auto" else int(self.policy)
         self.window_start = (0, 0)
+        self.backoff = os.getenv("BADGER_DEEPSEEK_BACKOFF") == "1"
+        self.skip = 0
 
     def row_limit(self):
         # Exclude rows still in flight from the accuracy window.
@@ -184,10 +191,18 @@ class DraftRoutes(NextLayer):
                     self.width = min(6, self.width + 1)
                 elif useful * 4 < total * 3:
                     self.width = max(1, self.width - 1)
+                if self.backoff and useful * 2 < total:
+                    # Pause speculation on unfamiliar routes, then sample again.
+                    self.skip = 512
                 self.window_start = resolved, self.used
+            if self.skip:
+                self.skip -= 1
+                return 0
         return self.width
 
     def begin(self, context, root, draft):
+        if self.router:
+            self.router.clear()
         if self.pipeline:
             self.drain()
         key = hash((tuple(context[-16:]), root, tuple(draft)))
@@ -224,13 +239,20 @@ class DraftRoutes(NextLayer):
         for _, buf, work in self.pipeline.values():
             if not work.cancelled():
                 work.exception()
-            self.scratch.append(buf)
+            if isinstance(buf, Lease):
+                buf.release()
+            else:
+                self.scratch.append(buf)
         self.pipeline.clear()
         self.partial.clear()
 
     def finish(self):
         super().finish()
         self.drain()
+        if self.direct:
+            self.direct.clear()
+        if self.router:
+            self.router.clear()
         self.block = None
 
     def observe(self, bank, flat, needed, reader):
@@ -258,15 +280,27 @@ class DraftRoutes(NextLayer):
                             self.wait_seconds += time.perf_counter() - start
                     else:
                         work.result()
-                    ready = {row: [a[j:j+1] for a in buf]
-                             for j, row in enumerate(rows)
-                             if row in needed and row not in bank.slot_of}
+                    if isinstance(buf, Lease):
+                        if bank._views_current():
+                            ready = {rows[0]: buf}
+                    else:
+                        ready = {row: [a[j:j+1] for a in buf]
+                                 for j, row in enumerate(rows)
+                                 if row in needed and row not in bank.slot_of}
                 elif not work.cancel():
                     work.exception()
             except OSError:
                 self.failed += 1
             finally:
-                self.returned = buf
+                if isinstance(buf, Lease):
+                    # No CPU writer may outlive the reservation, even on cancellation.
+                    if not work.done():
+                        work.exception()
+                    buf.release()
+                else:
+                    self.returned = buf
+        if self.router:
+            self.router.observe(bank, needed, ready)
         if self.block is None:
             return ready
         if self.suffix:
@@ -295,6 +329,11 @@ class DraftRoutes(NextLayer):
             if not prediction and self.suffix and not target._ahead:
                 prediction = self.suffix.predict(target)
                 partial = True
+            forecast = False
+            if not prediction and self.router:
+                prediction = self.router.offer(ident)
+                forecast = True
+                partial = False
             if not prediction or target._ahead:
                 continue
             rows = [i for i in prediction if i not in target.slot_of][:self.row_limit()]
@@ -304,15 +343,27 @@ class DraftRoutes(NextLayer):
             if parts is None:
                 continue
             specs, views = parts
-            buf = self.scratch[-1]
-            if buf is None or len(buf) != len(views) or any(
-                    a.shape != v[:6].shape or a.dtype != v.dtype
-                    for a,v in zip(buf, views)):
-                buf = [np.empty_like(v[:6]) for v in views]
-            jobs = [(row, i) for i, row in enumerate(rows)]
-            work = self.pool.submit(read_rows, reader, specs, buf, jobs)
-            self.scratch.pop()
+            buf = self.direct.lease(target, views) if self.direct and len(rows) == 1 else None
+            if buf is not None:
+                try:
+                    work = self.pool.submit(read_rows, reader, specs, views, [(rows[0], buf.slot)])
+                except BaseException:
+                    buf.release()
+                    raise
+                self.direct.submitted += 1
+            else:
+                buf = self.scratch[-1]
+                if buf is None or len(buf) != len(views) or any(
+                        a.shape != v[:6].shape or a.dtype != v.dtype
+                        for a,v in zip(buf, views)):
+                    buf = [np.empty_like(v[:6]) for v in views]
+                jobs = [(row, i) for i, row in enumerate(rows)]
+                work = self.pool.submit(read_rows, reader, specs, buf, jobs)
+                self.scratch.pop()
             self.pipeline[ident] = rows, buf, work
+            if forecast:
+                self.router.sent[ident] = rows[0]
+                self.router.reads += 1
             if partial:
                 self.partial.add(ident)
                 self.partial_sent += len(rows)

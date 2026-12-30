@@ -15,6 +15,28 @@ class Range(c.Structure):
     ]
 
 
+class CopySpan(c.Structure):
+    _fields_ = [("dst", c.c_void_p), ("src", c.c_void_p), ("n", c.c_size_t)]
+
+
+def copy_expert(copy, views, slot, buffers):
+    """The caller owns disjoint live slots and independent scratch allocations."""
+    if len(views) != 6 or len(buffers) != 6:
+        raise ValueError("Expected six expert slabs")
+    parts = (CopySpan * 6)()
+    for i, (view, data) in enumerate(zip(views, buffers)):
+        if (not 0 <= slot < len(view) or not view.flags.writeable
+                or not view.flags.c_contiguous or not data.flags.c_contiguous
+                or data.shape != (1, *view.shape[1:]) or data.dtype != view.dtype
+                or data.dtype.hasobject or data.nbytes != view.strides[0]
+                or np.shares_memory(view, data)):
+            raise ValueError("Invalid staged expert buffer")
+        parts[i] = CopySpan(view.ctypes.data + slot * data.nbytes, data.ctypes.data, data.nbytes)
+    error = copy(parts, len(parts))
+    if error:
+        raise OSError(error, "Native expert transfer failed")
+
+
 def load_reader():
     path = Path(__file__).resolve().parents[1] / "native/.build-muse/rows.dylib"
     if sys.platform != "darwin" or not path.is_file():
@@ -36,6 +58,11 @@ def load_reader():
         join.argtypes = [c.c_void_p]
         join.restype = c.c_int
         fn.batch = start, join
+    if os.getenv("BADGER_DEEPSEEK_PARALLEL_COPY") == "1" and hasattr(lib, "copy_expert"):
+        copy = lib.copy_expert
+        copy.argtypes = [c.POINTER(CopySpan), c.c_size_t]
+        copy.restype = c.c_int
+        fn.copy_expert = copy
     return fn
 
 

@@ -31,3 +31,12 @@ class WebBundle(TestCase):
     def test_leave_unrelated_output_alone(self):
         for text in ("No.", "```css\np {}", "```html\n", "```html\ntext\n```\nMore"):
             self.assertFalse(continuation(text, self.files))
+
+    def test_stop_at_third_complete_file(self):
+        from badger_inference.adapters.deepseek_text import complete
+        html = "```html\n<html></html>\n```\n"
+        css = "```css\nbody {}\n```\n"
+        js = "```js\nrun()\n```"
+        self.assertTrue(complete(html+css+js, self.files))
+        for bad in (html+css, html+css+js[:-1], html*3, html+css+js.replace("run()", "")):
+            self.assertFalse(complete(bad, self.files))

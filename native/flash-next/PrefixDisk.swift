@@ -47,12 +47,13 @@ final class PrefixDisk {
     guard env["BADGER_PREFIX_CACHE"] != "0", env["BADGER_FLASH_FAST"] != "1",
       (env["BADGER_FLASH_DISK_PREFIX"] ?? env["BADGER_FLASH_REPORT_LIMITS"]) == "1"
     else { return nil }
+    let namespace = env["BADGER_FLASH_Q8_SLOTS"] == nil ? "flash-next-v1" : "flash-next-q8-v1"
     // Offline regression tests can use a unique temporary directory.
     if let test = env["BADGER_FLASH_TEST_CACHE"], env["BADGER_FLASH_REPORT_LIMITS"] == nil {
-      directory = URL(fileURLWithPath: test).appendingPathComponent("flash-next-v1")
+      directory = URL(fileURLWithPath: test).appendingPathComponent(namespace)
     } else {
       directory = fm.homeDirectoryForCurrentUser
-        .appendingPathComponent("Library/Caches/BadgerInference/flash-next-v1")
+        .appendingPathComponent("Library/Caches/BadgerInference").appendingPathComponent(namespace)
     }
     do {
       let files = try fm.contentsOfDirectory(at: root, includingPropertiesForKeys: nil)

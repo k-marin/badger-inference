@@ -1,0 +1,35 @@
+func expect(_ condition: Bool, _ label: String) {
+    if !condition { fatalError(label) }
+}
+
+for capacity in [-1, 0] {
+    let disabled = Cache(capacity: capacity)
+    expect(remember(disabled, key: "a", now: 0) == nil, "disabled cache")
+    expect(disabled.count(now: 0) == 0, "disabled count")
+}
+let c = Cache(capacity: 2)
+expect(remember(c, key: "a", now: 1) == "saved", "client compatibility")
+c.put("b", value: "B", now: 2, ttl: 5)
+expect(c.get("a", now: 3) == "saved", "live read")
+expect(c.get("missing", now: 3) == nil, "miss")
+expect(c.count(now: 3) == 2, "count")
+c.put("c", value: "C", now: 4, ttl: 2)
+expect(c.get("b", now: 4) == nil, "read promotes a")
+expect(c.get("c", now: 5) == "C", "before expiry")
+c.put("d", value: "D", now: 6, ttl: 20)
+expect(c.get("a", now: 6) == "saved", "expire before eviction")
+expect(c.get("c", now: 6) == nil, "exclusive expiry")
+c.put("d", value: "new", now: 7, ttl: 3)
+expect(c.count(now: 7) == 2 && c.get("d", now: 8) == "new", "overwrite")
+expect(c.count(now: 10) == 1 && c.count(now: 11) == 0, "fixed expiry")
+c.put("z", value: "Z", now: 12, ttl: 10)
+c.put("a", value: "A", now: 12, ttl: 10)
+c.put("z", value: "Z2", now: 12, ttl: 30)
+c.put("x", value: "X", now: 12, ttl: 20)
+expect(c.get("a", now: 12) == nil && c.get("z", now: 22) == "Z2", "overwrite promotes and renews")
+c.put("x", value: "", now: 23, ttl: 0)
+c.put("z", value: "", now: 23, ttl: -1)
+expect(c.count(now: 23) == 0, "nonpositive ttl")
+c.put("boundary", value: "ok", now: Int.max - 1, ttl: 2)
+expect(c.get("boundary", now: Int.max) == "ok", "expiry overflow")
+print("CACHE_OK")

@@ -1,0 +1,12 @@
+Write an offline SQLite cohort report. Read schema.sql and leave it unchanged. Create only retention.sql containing one read-only query. The caller binds :as_of to the first day of a calendar month in YYYY-MM-DD form. All timestamps are UTC text in YYYY-MM-DD HH:MM:SS format.
+
+Group non-test accounts by their creation month. Only include cohorts whose entire following calendar month has completed by the start of :as_of. For example, with 2025-03-01 include January 2025 and earlier, never February. Include every eligible cohort with at least one qualifying account, even when no one returned. Do not synthesize months without signups.
+
+A retained account had at least one event with kind exactly 'active' during the calendar month immediately after signup month, from midnight inclusive to the next boundary exclusive. Count each account once regardless of duplicate events. Ignore unrelated events and orphan rows.
+
+Return exactly these four columns in order, sorted chronologically by cohort. cohort is YYYY-MM, signups and retained are integer counts, and retention_pct is 100 times retained divided by signups rounded to two decimal places. Handle year boundaries and leap years. Do not hardcode a reporting date, modify data, create views, or include any other statements. Save the query directly.
+
+For verification, run only the following command from the workspace after completing the requested files.
+python3 "$HOME/dev/badger-inference/tools/agent_suite/verify.py"
+
+Do not install packages, write tests, modify the verifier or change files outside the workspace. If the verifier reports FAIL, repair only the requested application files and rerun the same command with --retry appended. Allow at most two repair rounds. Stop on PASS, BLOCKED or the second failed retry. Report the result, remaining failures and retry count. If you cannot write files or run verification, report BLOCKED.

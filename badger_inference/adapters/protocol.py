@@ -10,6 +10,20 @@ import jsonschema
 from referencing import Registry
 
 
+# Keep this prefix independent of task content so it can be reused across requests.
+COMPACT_GUIDANCE = (
+    "Follow the user and workspace instructions. Complete the requested work without "
+    "adding unrelated features. Preserve functionality, design, accessibility, safety "
+    "and project conventions. Write maintainable, readable code. Reuse existing "
+    "abstractions where appropriate. Never sacrifice quality for brevity. "
+    "Use exact paths and identifiers from the current workspace and tool schemas. "
+    "Group related edits when safe. Reuse valid results and avoid repeating successful "
+    "work. Follow the specified verification procedure for all requested behavior. "
+    "Fix defects and repeat affected checks as permitted. Keep narration brief and "
+    "report failures or unverified behavior honestly."
+)
+
+
 def dump(x):
     return json.dumps(x, ensure_ascii=False, allow_nan=False, separators=(",", ":"))
 
@@ -138,7 +152,7 @@ Required arguments by function: {clean(dump(required))}
 # Valid recipients: {", ".join([*tools, "commentary", "user"])}."""
 
 
-def creation_request(body, tools):
+def creation_request(body, tools, *, application=False):
     """Identify an editor file request for guidance only. Never select a tool here."""
     if not tools or (body.get("tool_choice") or "auto") != "auto":
         return None
@@ -163,6 +177,13 @@ def creation_request(body, tools):
         return None
     if not re.search(r"(?i)\bfiles?\b|[\w-]+\.[a-z]{1,10}\b", text):
         return None
+    if application:
+        # A prohibition on changing the tests still permits writing the app.
+        # Match only a complete tests-only restriction, leaving file bans intact.
+        text = re.sub(
+            r"(?i)\bdo not write(?:, modify or substitute)? (?:any )?tests(?=[.!?]|$)",
+            "", text,
+        )
     if re.search(
         r"(?i)\b(?:do not|don['’]t|never) (?:actually )?(?:create|write|modify|edit)\b", text
     ):

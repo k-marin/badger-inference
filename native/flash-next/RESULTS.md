@@ -1,5 +1,99 @@
 # Flash Next benchmark
 
+## Prompt-copy verification on Flash Next Q4
+
+Local API, one worker at a time, Jundot/Qwen3.8-Flash-Next-oQ4e-mtp,
+95 GB target, SSD n-grams, adaptive MTP up to four, strict shortlist,
+temperature zero, thinking and compact mode off. Prefix reuse disabled.
+One arithmetic warmup before each suite. Four repetitions per case,
+384 visible tokens per result. Pooled rates divide tokens after the initial
+chunk by the total first-to-last chunk interval. Timing excludes model load.
+
+| Workload | MTP only (t/s) | Prompt copy (t/s) | Change |
+|---|---:|---:|---:|
+| HTML, Swift and CSV coding combined | 117.31 | 116.14 | −1.0% |
+| Counting | 153.88 | 157.55 | +2.4% |
+| Copy Python with request ID | 149.28 | 200.31 | +34.2% |
+| Copy Python, dedicated fixture | 154.48 | 203.53 | +31.8% |
+| Change one expression and reproduce the source | 153.10 | 188.26 | +23.0% |
+
+All 28 response pairs were byte-identical across settings. The dedicated
+copy and edit outputs also matched the expected source prefixes. Their mean
+request times fell from 3.027 to 2.401 seconds and 3.078 to 2.572 seconds.
+The worker accepted 327/327 copy proposals on each pure copy and 313/321 on
+each edit. No copy attempts occurred in the ordinary coding or counting cases.
+These are short, truncated samples. The two settings ran sequentially, enabled
+first, so small differences can reflect system load. No VS Code task timing
+or new oMLX measurement is implied.
+
+See [the reproduction steps](README.md#prompt-copy-speculation).
+
+## VS Code subscription follow-up, 27 December 2026
+
+These trials used open-ended verification for the pricing task, new empty folders,
+27 tools, manual permissions, strict depth four, 131,072 context. Times below
+include approval delays. Cancelled trials measure file creation and throughput
+only. They cannot establish a successful end-to-end improvement.
+
+| Model and trial | Initial reuse | All files | Wall time to outcome | Requests | Output | Worker t/s |
+|---|---:|---:|---|---:|---:|---:|
+| Jundot Q4, prior compact baseline | 11,598 | 4m18s | 5m39s complete | 8 | 18,017 | 63.9 |
+| mlx-community Q8, 100 GB | 0 | 8m48s | 15m28s tool error | 14 | 15,017 | 27.4 |
+| Jundot Q4, shorter guidance | 11,598 | 1m58s | Cancelled after 5m | 26 | 13,875 | 86.9 |
+| Jundot Q4, two-path DOM helper | 11,598 | 2m31s | Cancelled after 6m | 25 | 19,523 | 76.4 |
+| Jundot Q4, single import | 11,598 | 3m03s | Cancelled after 7m | 20 | 20,480 | 68.4 |
+
+The three new Q4 trials used the 95 GB plan and 500 ms Metal residency refresh.
+Timing differences include output length, client tool behavior and cache state.
+No new kernel speedup has been isolated. Trial one retained an inline SVG style
+and looped on simulated focus. Trial two confused the jsdom and helper paths.
+In trial three, 3m03s to file creation was 29% less than the prior baseline,
+but the agent kept dispatching keyboard events on the document. Independent
+jsdom checks passed for links, billing, totals, storage, dialogs, Escape and
+confirmation. Dispatching on the focused control passed for both arrow keys.
+The helper gained a focused keydown method after this trial. Browser layout
+and the agent's use of that new method remain unverified.
+
+Q8 used 328 resident experts per layer. Two invalid edits led to a terminal
+tool failure. The original retry changed the shared system prefix, causing
+19,210 fresh tokens and 126.94 seconds of prefill. No Q4 trial above triggered
+that Badger retry. Client-side tool failures are a separate cost.
+
+### Q4 controlled retry replay
+
+The [retry-only test](check_prefix.py) used a synthetic long tool result, a
+single view tool, compact mode with the single-import helper, depth four,
+default standalone draft head and no disk cache. In the first experiment
+the suffix retry took 0.446s but its cold replay tried another view call
+instead of answering 42. That trial failed output equivalence. After adding
+guidance to use existing results, the repeated comparison measured:
+
+| Feedback location | Reused | Fresh | Time to first token | Answer |
+|---|---:|---:|---:|---|
+| System header | 0 | 18,896 | 22.095s | 42 |
+| Separate final turn | 18,760 | 140 | 0.508s | 42 |
+| Final turn, cold reference | 0 | 18,900 | 23.286s | 42 |
+
+The final warm and cold token IDs matched on this fixture. This measures
+one retry case, not general generation speed or VS Code task latency.
+
+## VS Code subscription prompt test, 26 December 2026
+
+Jundot/Qwen3.8-Flash-Next-oQ4e-mtp on the 128 GB M5 Max, AC power, one local engine, Swift Metal strict target verification, grouped experts, draft shortlist, mapped n-grams (0 of 128 shards preloaded), 95 GB target. Each trial used a new chat in an empty `pricing-page` folder, VS Code Agent, 27 tools and the subscription task with open-ended verification. The 131,072-token window reserves 16,384 for output and 8,192 for formatting, leaving VS Code 106,496 input tokens.
+
+| Trial | Initial prefix reused | Files present | Final response | Requests | Output tokens | Peak input | Worker t/s |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| Adaptive MTP up to 6 | 0 | 5m 04s | 8m 52s | 28 | 29,780 | 56,797 | 73.9 |
+| Fixed 4, first compact experiment | 11,598 | 2m 44s | Cancelled at 10m 17s | 52 | 34,618 | 66,550 | 77.2 |
+| Fixed 4, single-pass guidance | 11,598 | 4m 37s | Cancelled at 5m 38s | 6 | 17,357 | 40,959 | 65.9 |
+| Fixed 4, shorter HTML guidance | 11,598 | 3m 32s | Cancelled after 5m wall time | 10 | 13,911 | 38,079 | 67.4 |
+
+Time starts at Send. File time uses the last creation timestamp among the three required files. The editor reports final elapsed time. Worker speed pools emitted tokens after the first token of each chunk over draft, verification and other round time. It excludes prefill, tool execution and editor latency. Counts come from the server log, including the last request of a cancelled trial. These are individual runs with different generated implementations and cache states. They do not isolate the effect of context length or MTP depth.
+
+The earlier 64K run finished in 17m 52s with 70 requests. Adaptive 128K kept most of the prefix across tool calls, spent 48.15s in prefill and 334.26s in target verification, and reported 36 passing browser checks. The first compact experiment generated fewer tokens for the initial files but ran separate simulated DOM and browser suites, then repeatedly adjusted a billing control and processed screenshots. Its initial 64 passing checks did not establish end-to-end completion. The revised compact preference asks for one focused verification strategy and text-based layout measurements on this text-only endpoint.
+
+The next run paused for a tool approval. Its displayed annual savings equaled the full undiscounted price, so the run failed correctness too. A subsequent template experiment failed before generation because Flash Next rejects a second system message. Keep all preferences inside the leading system message and validate with the checkpoint tokenizer. The shorter HTML trial fixed its initial JS syntax error, but paused for syntax and package probes. Two checks received one-time approval. A redundant package installation was skipped. The editor reported 4m 18s when cancelled, excluding approval waits. Use wall time for the five-minute goal and reject all cancelled runs.
+
 ## Strict verification follow-up on 24 December
 
 The four changes cover paired Q8 shared-expert input loads, sparse KV block traversal, adaptive MTP and asynchronous submission during CPU embedding work. The worker used all ten experts, strict verification, the draft shortlist, a maximum depth of four and no prefix reuse. Each worker ran an arithmetic warmup, one rotation of the three standard 384-token prompts, an 11,299-token prompt with a 192-token output, then the same rotation again.
@@ -368,3 +462,11 @@ Same todo prompt, three empty-folder starts at the same path, installed Swift bu
 | repeat | 2.42 | 28.90 | 3117 | 131.87 |
 
 Startup preparation took 0.48 seconds for 1.25 GB on the restart. The first request reused 20,480 of 22,626 IDs. All runs mapped the entire 32 GB n-gram table from SSD. The prompt cache reduces prefill work. Output length and decode speed still vary.
+
+## December 26, 2026 · mlx-community/Qwen3.8-Flash-Next-oQ8e-mtp
+
+VS Code Agent in a new empty folder, 100 GB plan, 334 slots per target layer, all 128 PLE shards on SSD, adaptive depth up to four, shortlist drafts and full ten-expert verification. The live request was “Use the view tool once to list the workspace root. Do not run shell commands or change files. If the folder is empty, reply only EMPTY.”
+
+The client sent 27 tools. The cold 22,637-token request emitted 33 tokens in 125.9 seconds including prefill. The verifier accepted 25 of 36 draft tokens. The editor executed one directory read. The follow-up reused 22,637 of 22,690 input tokens, evaluated 53 new tokens and returned EMPTY in 2.2 seconds. Editor total was 2m 8s. The worker reported 98.7 GB resident after the test. It saved five SSD prefix boundaries. This test did not exercise restoration after a restart or sustained coding throughput.
+
+Keep the MLX residency refresh interval at 500 ms for this profile. Before that change the OS compressed tens of GB of Metal allocations after idle. After enabling it, the short arithmetic probe took 1.4 seconds, and a 393-token simulated function request returned valid arguments in 5.2 seconds. Different cache conditions prevent attribution of the entire timing change to refresh.

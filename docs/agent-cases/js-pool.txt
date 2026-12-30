@@ -1,0 +1,12 @@
+Fix the concurrency bug in pool.mjs. The current import job starts every task at once and loses input order. Edit only this existing module. Preserve the named async export runPool(tasks, limit) and use no dependencies.
+
+Assume tasks is an array of zero-argument functions that may return plain values, promises or throw synchronously. Reject with RangeError for any limit that is not a positive integer, even for an empty array, before starting work. With a valid limit, resolve an empty array to [].
+
+Start tasks in input order, once each. Fill up to limit slots promptly, then start the next queued task whenever any slot frees up. Do not wait for an entire batch. Preserve result order even if completions are reversed. Accept limits larger than the queue. Never mutate the caller's array.
+
+Reject promptly with the original error on the first observed failure. Once failure is observed, start no further queued tasks. Already running tasks may finish and their later failures must be handled. Do not use sleeps, polling or timers to schedule work. Apply the change directly in the workspace.
+
+For verification, run only the following command from the workspace after completing the requested files.
+python3 "$HOME/dev/badger-inference/tools/agent_suite/verify.py"
+
+Do not install packages, write tests, modify the verifier or change files outside the workspace. If the verifier reports FAIL, repair only the requested application files and rerun the same command with --retry appended. Allow at most two repair rounds. Stop on PASS, BLOCKED or the second failed retry. Report the result, remaining failures and retry count. If you cannot write files or run verification, report BLOCKED.

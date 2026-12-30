@@ -91,3 +91,26 @@ class DirectRead(unittest.TestCase):
                 gc.collect()
                 with self.assertRaises(OSError):
                     os.fstat(own)
+
+
+class ContextChange(unittest.TestCase):
+    def test_pricing_context_rewrite(self):
+        from badger_inference.adapters.dsml import system_cuts
+        self.assertEqual(system_cuts(3072, 3541), (3072,))
+        self.assertEqual(system_cuts(3072, 7168), (3072, 7168))
+        self.assertEqual(system_cuts(3072, 0), (0,))
+        self.assertEqual(system_cuts(0, 7168), (7168,))
+        b = Boundaries(30, early=3072)
+        state = [NS(state=([NS(nbytes=10)], None, None))]
+        ids = list(range(30448))
+        for n in system_cuts(3072, 7168):
+            b.add(ids[:n], state, system=True)
+        for n in range(4):
+            b.add(ids[:13063+n], state)
+        edited = ids[:3396] + [99] * (23491-3396)
+        self.assertEqual(len(b.match(edited, 0)[0]), 3072)
+        b.add(edited[:5000], state, system=True)
+        self.assertEqual(len(b.match(ids[:6000], 0)[0]), 3072)
+        self.assertIsNone(b.match(edited, 5000))
+        edited[3071] += 1
+        self.assertIsNone(b.match(edited, 0))

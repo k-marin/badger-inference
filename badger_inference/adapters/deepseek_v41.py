@@ -231,6 +231,22 @@ def load(store, alias, plan, live):
     budget = available - RESERVE
     depth = getattr(store, "mtp_depth", 0)
     check_depth(store, depth)
+    forecast = os.getenv("BADGER_DEEPSEEK_NEXT_ROUTER", "off")
+    direct = os.getenv("BADGER_DEEPSEEK_ZERO_COPY", "0")
+    if direct not in ("0", "1"):
+        raise ValueError("BADGER_DEEPSEEK_ZERO_COPY must be 0 or 1")
+    if direct == "1" and (not depth or os.getenv("BADGER_DEEPSEEK_PREFETCH") != "draft"
+                          or os.getenv("BADGER_DEEPSEEK_OVERLAP") != "1"):
+        raise ValueError("Direct slots require draft prefetch, overlap and DSpark")
+    if forecast not in ("off", "shadow", "auto"):
+        raise ValueError("BADGER_DEEPSEEK_NEXT_ROUTER must be off, shadow or auto")
+    if forecast != "off":
+        if (not depth or os.getenv("BADGER_DEEPSEEK_PREFETCH") != "draft"
+                or os.getenv("BADGER_DEEPSEEK_OVERLAP") != "1"):
+            raise ValueError("Next router requires draft prefetch, overlap and DSpark")
+        from omlx.patches.deepseek_v41 import decode_moe
+        if not callable(getattr(decode_moe, "route", None)):
+            raise ValueError("This oMLX build lacks the next-layer gate")
     if depth and not getattr(store, "prefill_width", None):
         raise ValueError("DeepSeek DSpark requires the optimized prefill path")
     layout = {"mtp_resident": True} if depth else {}
@@ -293,11 +309,19 @@ def load(store, alias, plan, live):
                 predictor = DraftRoutes if mode == "draft" else NextLayer
                 store.ahead = predictor([layer.ffn.experts.slots
                                          for layer in model.language_model.layers])
+                if forecast != "off":
+                    from .deepseek_forecast import NextRouter
+                    store.ahead.router = NextRouter(model.language_model.layers, forecast)
             print("V4.1 overlapping resident Metal projections and SSD reads", file=sys.stderr)
         if lookup:
             print(f"V4.1 verified prompt lookup up to {lookup} tokens", file=sys.stderr)
     if os.getenv("BADGER_PROFILE") == "1":
         store.expert_profile = ExpertProfile(model._moe_offload_slots)
+        router = getattr(getattr(store, "ahead", None), "router", None)
+        if router is not None:
+            # The joint evaluation moves the actual ID readback outside bank.route.
+            # Keep that wait in the same profiling bucket as the control.
+            router.predict = store.expert_profile._timed(router.predict, "route_seconds")
     store.budget = Budget(store, alias, plan.gb, live)
     store.budget.tick(force=True)
     capacities = [b.capacity for b in model._moe_offload_slots]
