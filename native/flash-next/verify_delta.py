@@ -14,9 +14,10 @@ def kernel(path, name):
     def extract(key):
         return text.split("private let " + key + ' = """')[1].split('    """')[0]
 
+    tree = "TREE" in extract("gatedDeltaNetSource")
     return mx.fast.metal_kernel(
         name=name,
-        input_names="qkv z b a conv_state conv_w a_log dt_bias state_in norm_w scales params".split(),
+        input_names="qkv z b a conv_state conv_w a_log dt_bias state_in norm_w scales params".split() + (["tree"] if tree else []),
         output_names="y new_conv_state state_out checkpoint_conv_state checkpoint_state".split(),
         source=extract("gatedDeltaNetSource"),
         header=extract("mlxOperationsHeader"),
@@ -29,6 +30,7 @@ def check(before, after):
     ks, dk, dv, hk, hv = 4, 128, 128, 16, 48
     c = 2 * hk * dk + hv * dv
     kernels = [kernel(before, "delta_original"), kernel(after, "delta_staged")]
+    tree_args = ["TREE" in path.read_text() for path in (before, after)]
     replay = mx.fast.metal_kernel(
         name="delta_replay",
         input_names=["base", "updates"],
@@ -63,7 +65,7 @@ def check(before, after):
 
             def run(index, compact=False):
                 return kernels[index](
-                    inputs=inputs,
+                    inputs=inputs + ([mx.array([0])] if tree_args[index] else []),
                     template=[
                         ("T", mx.float16),
                         ("HK", hk),
@@ -75,7 +77,7 @@ def check(before, after):
                         ("SPLIT", int(s > 1)),
                         ("PACK", pack),
                         ("COMPACT", int(compact)),
-                    ],
+                    ] + ([("TREE", 0), ("Q", mx.float32)] if tree_args[index] else []),
                     grid=(1024 * hv, 1, 1),
                     threadgroup=(1024, 1, 1),
                     output_shapes=[

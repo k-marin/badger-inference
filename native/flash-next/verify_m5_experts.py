@@ -31,7 +31,15 @@ experts = kernel(
 combine = kernel("badger_m5_combine", "rows shared_gate logits hyper inject", "out", sigmoid)
 
 
-def check():
+chain = kernel(
+    "badger_chain_v1",
+    "x order gw gs gb uw us ub shw shs shb suw sus sub sgw sgs sgb dw ds db sdw sds sdb",
+    "result gates",
+    "#include <MetalPerformancePrimitives/MetalPerformancePrimitives.h>\n" + sigmoid,
+)
+
+
+def check(chained=False):
     rng = np.random.default_rng(602)
     mx.random.seed(815)
     d, i, k, g = 2560, 640, 10, 4
@@ -47,24 +55,29 @@ def check():
     sg, su = [weights(i, d, 8, 128) for _ in range(2)]
     sd, scalar = weights(d, i, 8, 128), weights(1, d, 8, 64)
 
-    for s in range(2, 9):
+    for s in range(2, 17 if chained else 9):
         logits = np.full((s, 512), -100, dtype=np.float32)
         for t in range(s):
-            ids = rng.choice(k if s in (2, 8) else bank, k, replace=False)
+            ids = rng.choice(k if s in (2, 8, 16) else bank, k, replace=False)
             logits[t, ids] = np.arange(k)
         ids, scores, order = route(
             inputs=[mx.array(logits)],
-            template=[("S", s), ("K", k), ("PAIR", 0), ("MOE", 1)],
+            template=[("S", s), ("K", k), ("PAIR", 0), ("MOE", 2 if chained else 1)],
             grid=(32 * s, 1, 1),
             threadgroup=(32 * s, 1, 1),
-            output_shapes=[(s, k), (s, k), (s * k + 1, 2)],
+            output_shapes=[(s, k), (s, k), (s * k + 1, 3 if chained else 2)],
             output_dtypes=[mx.uint32, mx.float32, mx.uint32],
         )
         expected = {}
         for t, row in enumerate(ids.tolist()):
             for rank, expert in enumerate(row):
                 expected[expert] = expected.get(expert, 0) | ((rank + 1) << (4 * t))
-        slots = [(e, mask) for e, mask in order.tolist() if mask]
+        if chained:
+            count, y, z = order[0].tolist()
+            assert (count, y, z) == (1+len(expected), 1, 1)
+            slots = sorted((e, lo | hi << 32) for e, lo, hi in order[1:count].tolist())
+        else:
+            slots = [(e, mask) for e, mask in order.tolist() if mask]
         assert sorted(expected.items()) == slots
 
         def project(x, a, b, shared, other, first):
@@ -80,8 +93,15 @@ def check():
             )
 
         x = mx.random.uniform(-0.3, 0.3, (s, d), dtype=mx.float16)
-        act, gates = project(x, gate, up, sg, su, True)
-        rows, _ = project(act, down, down, sd, sd, False)
+        if chained:
+            rows, gates = chain(
+                inputs=[x, order, *gate, *up, *sg, *su, *scalar, *down, *sd],
+                template=[("D", d), ("I", i), ("K", k), ("S", s), ("GS", 64)],
+                grid=((s*k+1)*512, 1, 1), threadgroup=(512, 1, 1),
+                output_shapes=[(s, k+1, d), (s,)], output_dtypes=[mx.float16]*2)
+        else:
+            act, gates = project(x, gate, up, sg, su, True)
+            rows, _ = project(act, down, down, sd, sd, False)
         hyper = mx.random.uniform(-1, 1, (s, g, d), dtype=mx.float16)
         inject = mx.random.uniform(-1, 1, (s, g), dtype=mx.float16)
         out = combine(
@@ -113,10 +133,14 @@ def check():
                 a = mat(x[t], gate, sg, i)
                 b = mat(x[t], up, su, i)
                 target = a * mx.sigmoid(a) * b
-                np.testing.assert_allclose(
-                    np.asarray(act[t, slot]), np.asarray(target), rtol=0.004, atol=0.002
-                )
-                target = mat(act[t, slot], down, sd, d)
+                if chained:
+                    aa = a.astype(mx.float16)
+                    activation = (aa * mx.sigmoid(aa)) * b.astype(mx.float16)
+                else:
+                    activation = act[t, slot]
+                    np.testing.assert_allclose(
+                        np.asarray(activation), np.asarray(target), rtol=0.004, atol=0.002)
+                target = mat(activation, down, sd, d)
                 np.testing.assert_allclose(
                     np.asarray(rows[t, slot]), np.asarray(target), rtol=0.005, atol=0.002
                 )
@@ -133,3 +157,4 @@ if __name__ == "__main__":
     if not __debug__ or not mx.metal.is_available():
         raise SystemExit("Requires Apple GPU family 10 and assertions")
     check()
+    check(chained=True)

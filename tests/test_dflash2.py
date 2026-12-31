@@ -84,6 +84,24 @@ class DFlash2Tests(unittest.TestCase):
             with self.assertRaises(ValueError):
                 check_worker(line, 131072, dflash2=requested)
 
+    def test_tree_needs_adaptive_rows_and_overlap_needs_draft(self):
+        store = SimpleNamespace(family="qwen4_exp", dflash2=None)
+        with patch.object(Path, "is_file", return_value=True):
+            for flag in ("BADGER_DFLASH_TREE", "BADGER_DFLASH_OVERLAP"):
+                with patch.dict(os.environ, {flag: "1"}), self.assertRaisesRegex(ValueError, flag):
+                    SwiftWorker(store, "flash-next", None, 1)
+            store.dflash2 = Path("/draft/model.safetensors")
+            with patch.dict(os.environ, BADGER_DFLASH_TREE="1"), self.assertRaisesRegex(ValueError, "auto"):
+                SwiftWorker(store, "flash-next", None, 1)
+
+    def test_tree_row_budget(self):
+        store = SimpleNamespace(family="qwen4_exp", dflash2=Path("/draft"), adaptive_rows=True)
+        for enabled, limit in [("0", "16"), ("1", "3"), ("1", "17"), ("1", "x")]:
+            with patch.dict(os.environ, BADGER_DFLASH_TREE=enabled, BADGER_DFLASH_TREE_ROWS=limit), \
+                 patch.object(Path, "is_file", return_value=True), \
+                 self.assertRaisesRegex(ValueError, "4 to 16"):
+                SwiftWorker(store, "flash-next", None, 1)
+
     def test_explicit_draft_overrides_inherited_environment(self):
         for draft, auto in [(None, False), (Path("/draft/model.safetensors"), False),
                             (Path("/draft/model.safetensors"), True)]:
@@ -123,10 +141,24 @@ class DFlash2MetalTests(unittest.TestCase):
         prompts = [(sequence, 32), (sequence, 3), (sequence + [20, 11], 15),
                    (code, 32), (code, 1), (code, 32)]
 
-        def generate(depth, auto=False, measured=False, tensor=None):
+        def generate(depth, auto=False, measured=False, tensor=None, tree=False, overlap=False,
+                     rows=None, reuse=False, grouped=False, pipeline=False, direct=False,
+                     chain=False, split=False, defer_path=False):
             env = dict(os.environ, BADGER_PREFIX_CACHE="1", BADGER_FLASH_DISK_PREFIX="0",
                        BADGER_FLASH_FAST="0", MLX_MAX_MB_PER_BUFFER="128",
                        MLX_MAX_OPS_PER_BUFFER="16")
+            env.update(BADGER_PROFILE="1", BADGER_DFLASH_TREE=str(int(tree)),
+                       BADGER_TREE_CHECK="isolated" if rows else str(int(tree)),
+                       BADGER_DFLASH_OVERLAP=str(int(overlap)))
+            env.update(BADGER_CHAIN_EXPERTS=str(int(chain)), BADGER_SPLIT_HEAD=str(int(split)),
+                       BADGER_DEFER_PATH=str(int(defer_path)), BADGER_CALIBRATE="0")
+            env["BADGER_DIRECT_METAL"] = str(int(direct))
+            env["BADGER_GROUP_FORK"] = str(int(grouped))
+            env["BADGER_VERIFY_PIPELINE"] = str(int(pipeline))
+            env["BADGER_VERIFY_STRIDE"] = "4"
+            env.pop("BADGER_DFLASH_TREE_ROWS", None)
+            if rows:
+                env["BADGER_DFLASH_TREE_ROWS"] = str(rows)
             env.pop("BADGER_FLASH_DFLASH2_FILE", None)
             env.pop("BADGER_FLASH_M5", None)
             env.pop("BADGER_FLASH_M5_DRAFT", None)
@@ -145,7 +177,8 @@ class DFlash2MetalTests(unittest.TestCase):
             env["BADGER_Q4_CONTIGUOUS"] = "1" if measured else "0"
             env["BADGER_DFLASH_LOOKUP"] = "1" if measured else "0"
             env.pop("BADGER_DFLASH_POWER", None)
-            if measured:
+            env["BADGER_FUSE_MIX"] = env["BADGER_MOE_REUSE"] = str(int(reuse))
+            if measured or reuse or grouped:
                 env["BADGER_FLASH_PAIR"] = "1"
             if depth:
                 env["BADGER_FLASH_DFLASH2_FILE"] = str(draft)
@@ -155,7 +188,10 @@ class DFlash2MetalTests(unittest.TestCase):
             ) as proc:
                 self.assertEqual(proc.stdout.readline().strip(), "ready")
                 results = []
-                for ids, count in prompts:
+                # Cross the 2048-token sparse attention boundary and repeat
+                # the request to exercise the saved prefix under tree rollback.
+                sparse = [([16, 11] * 1019 + code, 32)] * 2 if rows else []
+                for ids, count in prompts + sparse:
                     proc.stdin.write(json.dumps(dict(prompt=ids, stops=[], count=count, depth=depth, adaptiveRows=auto)) + "\n")
                     proc.stdin.flush()
                     tokens = []
@@ -164,23 +200,64 @@ class DFlash2MetalTests(unittest.TestCase):
                             break
                         if not line.startswith("prefill "):
                             tokens.append(int(line))
-                    self.assertEqual(len(tokens), count)
+                    if len(tokens) != count:
+                        log.seek(0)
+                        self.fail(f"Expected {count} tokens, received {len(tokens)}. {log.read()[-1600:]}")
                     results.append(tokens)
                 proc.stdin.close()
                 self.assertEqual(proc.wait(timeout=60), 0)
                 if depth:
                     log.seek(0)
                     detail = log.read()
+                    # A matching replay alone could mean the encoder fell back.
+                    self.assertEqual("Badger direct Metal verification active: 4 dispatches" in detail,
+                                     direct or chain)
+                    self.assertEqual("Badger indirect expert dispatch active" in detail, chain)
+                    self.assertEqual("Flash split Q8 target head active" in detail, split)
+                    if tree:
+                        self.assertRegex(detail, r"forks=[1-9]")
+                    if rows:
+                        self.assertIn(f"maxTreeRows={rows}", detail)
+                    if overlap:
+                        self.assertRegex(detail, r"prelaunches=[1-9]")
                     if tensor:
                         self.assertIn("Metal 4 tensor matmul", detail)
                     self.assertIn("reused=8 fresh=2", detail)
                     self.assertRegex(detail, r"accepted=[1-9]\d*/")
                     counts = re.findall(r"accepted=(\d+)/(\d+)", detail)
                     self.assertTrue(any(int(a) < int(b) for a, b in counts))
-                return results
+                if sparse:
+                    self.assertEqual(results[-2], results[-1])
+                    self.assertRegex(detail.split("Flash prefix prompt=2044")[-1], r"forks=[1-9]")
+                    self.assertIn("reused=2044 fresh=0", detail)
+                return results[:len(prompts)]
 
         reference = generate(0)
         self.assertEqual(reference, generate(7))
+        self.assertEqual(reference, generate(7, auto=True, direct=True))
+        self.assertEqual(reference, generate(7, overlap=True))
+        self.assertEqual(reference, generate(7, auto=True, tree=True, overlap=True))
+        # The explicit wide budget changes projection shapes. Require
+        # greedy counting, cached replay and exact off-path isolation on
+        # every row, including the code and sparse-attention probes.
+        wide = generate(7, auto=True, tree=True, overlap=True, rows=16)
+        self.assertEqual(wide, generate(7, auto=True, tree=True, overlap=True, rows=16, reuse=True))
+        # Compare the same wide trace both ways, including rollback, sparse
+        # attention and the off-path perturbation check in the worker.
+        grouped = generate(7, auto=True, tree=True, overlap=True, rows=16, grouped=True)
+        self.assertEqual(grouped, generate(7, auto=True, tree=True, overlap=True, rows=16,
+                                           grouped=True, pipeline=True))
+        self.assertEqual(grouped, generate(7, auto=True, tree=True, overlap=True, rows=16,
+                                           grouped=True, direct=True))
+        self.assertEqual(reference[:3], grouped[:3])
+        self.assertEqual(grouped[3], grouped[5])
+        self.assertEqual(grouped[3][:1], grouped[4])
+        self.assertEqual(wide, generate(7, auto=True, tree=True, overlap=True, rows=16,
+                                        defer_path=True))
+        self.assertEqual(reference[:3], wide[:3])
+        self.assertEqual(wide[3], wide[5])
+        self.assertEqual(wide[3][:1], wide[4])
+        self.assertEqual(reference[4], wide[4])
         self.assertEqual(reference, generate(7, auto=True))
         self.assertEqual(reference, generate(7, auto=True, measured=True))
         if os.getenv("BADGER_TEST_M5") == "1":
@@ -196,3 +273,7 @@ class DFlash2MetalTests(unittest.TestCase):
             short = generate(7, auto=True, tensor="BADGER_FLASH_M5_HEADS")
             self.assertEqual(reference[0][:8], short[0][:8])
             self.assertEqual(short[3], short[5])
+            self.assertEqual(short, generate(7, auto=True, tensor="BADGER_FLASH_M5_HEADS", split=True))
+            chained = generate(7, auto=True, tensor="BADGER_FLASH_M5_HEADS", chain=True)
+            self.assertEqual(reference[0][:8], chained[0][:8])
+            self.assertEqual(chained[3], chained[5])

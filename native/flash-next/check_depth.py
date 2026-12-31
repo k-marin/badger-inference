@@ -12,6 +12,42 @@ controller = "import Foundation\n" + controller + "struct Width {\n" + draft[
     draft.index("  struct Schedule"):draft.index("  // One SIMD group")
 ] + "}\n"
 checks = """
+var packed = [Int32](repeating: 0, count: 71)
+packed[0...3] = [1, 2, 3, 4]
+packed[8] = 9000
+packed[16] = 9
+packed[23] = 4000
+packed[38] = 10
+packed[59] = 9000
+func plan(_ depth: Int, stops: [Int] = [], budget: Int? = nil) -> [FlashFork] {
+    FlashFork.plan(packed, depth: depth, stops: stops, budget: budget)
+}
+let fork = plan(3)[0]
+precondition(fork.common == 2 && fork.suffix == [9, 10])
+precondition(fork.selected([2, 9, 5, 6, 10, 11], block: [1, 2, 3, 4]))
+precondition(!fork.selected([6, 9, 5, 6, 10, 11], block: [1, 2, 3, 4]))
+precondition(!fork.selected([2, 3, 5, 6, 10, 11], block: [1, 2, 3, 4]))
+precondition(plan(6,budget: 8).first?.suffix == [9])
+precondition(plan(7,budget: 8).isEmpty)
+precondition(plan(3, stops: [9]).isEmpty)
+precondition(plan(3, stops: [2]).isEmpty)
+packed[8] = 1000
+precondition(plan(3).isEmpty)
+packed[8] = 8000
+packed[9] = 8000
+packed[15] = 20
+packed[17] = 21
+packed[22] = 2000
+packed[24] = 4000
+for i in 50..<71 { packed[i] = 8000 }
+for width in 8...16 {
+    let branches = plan(7, budget: width)
+    precondition(branches.reduce(8) { $0+$1.suffix.count } == width)
+    precondition(branches.allSatisfy { $0.common+$0.suffix.count <= 8 })
+}
+precondition(plan(7,budget: 16).count == 3)
+print("Tree selection, prefix rejection, stop handling and row bounds passed")
+
 for limit in 1...7 {
     precondition(Width.depth(ArraySlice(repeating: 10000, count: 7), limit: limit) == limit)
     precondition(Width.depth(ArraySlice(repeating: 0, count: 7), limit: limit) == min(limit, 2))
@@ -29,6 +65,16 @@ for _ in 0..<64 {
 precondition(fit.probability(3000) > low && fit.probability(9000) < high)
 precondition(fit.probability(7000) == unseen)
 precondition(fit.slope > 3 && fit.overhead > 0)
+var calibrated = Width.Schedule()
+let prior = calibrated.cost(8)
+calibrated.record(rows: 8, scores: [8000,8000,8000], accepted: 1, ms: 9999)
+precondition(calibrated.cost(8) == prior)
+for _ in 0..<20 {
+    calibrated.record(rows: 8, scores: [8000,8000,8000], accepted: 1, ms: 40)
+}
+precondition(calibrated.cost(8) > prior && calibrated.samples == 21)
+precondition(calibrated.chance(8000, depth: 0) > calibrated.chance(8000, depth: 1))
+precondition(calibrated.chance(8000, depth: 2) == calibrated.probability(8000))
 let before = fit.slope
 fit.observe([3000,9000], accepted: 0, ms: .nan)
 precondition(fit.slope == before)

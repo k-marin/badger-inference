@@ -1,0 +1,18 @@
+diff --git a/mlx/backend/metal/device.h b/mlx/backend/metal/device.h
+index c0ff6a3c5..d70a434ca 100644
+--- a/mlx/backend/metal/device.h
++++ b/mlx/backend/metal/device.h
+@@ -56,6 +56,13 @@ class MLX_API CommandEncoder {
+   void dispatch_threadgroups(MTL::Size grid_dims, MTL::Size group_dims);
+   void dispatch_threads(MTL::Size grid_dims, MTL::Size group_dims);
+   void maybeInsertBarrier();
++  // args is already tracked as a kernel input by set_input_array.
++  void badger_dispatch(const array& args, size_t offset, MTL::Size group) {
++    maybeInsertBarrier();
++    ++buffer_ops_;
++    auto buffer = static_cast<const MTL::Buffer*>(args.buffer().ptr());
++    get_command_encoder()->dispatchThreadgroups(buffer, args.offset() + offset, group);
++  }
+
+   void set_compute_pipeline_state(MTL::ComputePipelineState* kernel) {
+     get_command_encoder()->setComputePipelineState(kernel);

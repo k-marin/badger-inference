@@ -25,6 +25,48 @@ Add `--verify-rows auto` to use adaptive Swift verification. A Metal kernel scor
 
 For an experimental request-local scheduler, use `--verify-rows measured` with Swift DFlash2. It starts from the same timing estimates as `auto`, then fits round duration against width and adjusts confidence with observed matches up to the first rejection. Timing noise can change the selected width and generated output across runs. With Splash, use its own `--verify-rows auto` for measured costs.
 
+### Experimental branching and overlap
+
+After rebuilding the native Q4 worker, enable either switch independently. Both default to off. See the [cycle comparison and GPU trace](RESULTS.md#fused-tree-verification).
+
+```sh
+BADGER_DFLASH_TREE=1 BADGER_DFLASH_OVERLAP=1 BADGER_COMPACT_DELTA=1 BADGER_PROFILE=1 ./badger serve flash-next \
+  --dflash2 "$HOME/.cache/badger-inference/flash-next-dflash2" \
+  --verify-rows auto --paired-experts --m5-matmul heads --draft-q8 --draft-shortlist
+```
+
+- `BADGER_DFLASH_TREE=1` requires `auto` or `measured`. The selector ranks runner-up paths from the first three draft positions. It scores each continuation using its own predecessor and reserves a row only after its parent has one. The default probability thresholds are 0.25 for opening a branch and 0.16 for extending it. Up to 16 unique rows include the anchor, the main path and up to three suffixes. Each path has at most seven proposals. The measured scheduler excludes fork rounds from its linear width fit.
+- For a width experiment, add `BADGER_DFLASH_TREE_ROWS=16` (range 4–16). This keeps the calibrated depth but caps it to reserve at least one alternative row. When the best alternative has estimated probability of at least 0.05, the worker fills the remaining budget in descending probability order. Stop IDs, insufficient continuations and the remaining output length can leave rows unused. Omit this override for the more selective adaptive policy. Wider verification can change generated text.
+- One recurrent Metal dispatch per linear layer walks the packed tree. It saves full state at branch points and leaves, and compact updates for partial rollback. One attention dispatch per attention layer reads the shared KV prefix and only the query’s ancestors. Sparse attention uses each path’s selected key blocks. Cache updates, sparse block selection and the n-gram embedding remain path-specific. M5 vocabulary projection tiles cover all 16 rows. The eight-row M5 expert format falls back to grouped expert execution for larger trees.
+- `BADGER_DFLASH_OVERLAP=1` starts draft cache projections on a separate MLX stream when the fifth target tap is available. Only selected rows receive positions and enter the draft cache. The next proposal can run while the host commits target state and streams output. Fixed width also lets the host construct the target graph before reading proposal IDs. Adaptive width still waits for confidence. Lookup hits skip neural drafting.
+- `BADGER_PROFILE=1` reports forks, sibling selections, accepted tokens on sibling suffixes (`rescued`), early launches and peak tree width. Rescued tokens are local to a fork. A serial decoder may recover them on its next round. With overlap, host phase timings include shifted work and waits. Use total streaming time per round for comparisons.
+- `BADGER_TREE_CHECK=1` reruns every path separately from the same cache and fails on a differing target winner. Changing matrix widths can change close decisions. `BADGER_TREE_CHECK=isolated` preserves the width, replaces every off-path token and requires the path’s target winners and all five feature taps to match exactly. Both diagnostics add a target pass per path. Leave them off for timing.
+
+The [tree kernel check](verify_tree.py) reads the patched `Qwen4ExpKernels.swift` file from the MLX Swift LM checkout. Run it with an MLX-enabled Python on the Mac. It checks independent recurrent paths and checkpoints, plus FP32 reference attention before, across and beyond the 2,048-token sparse threshold. `python3 native/flash-next/check_depth.py` tests the actual Swift selection policy without model weights.
+
+### Direct Metal verification
+
+Rebuild with `./native/flash-next/build`. The build installs a C++ encoder and a small MLX bridge in the isolated Swift package checkout. No system MLX installation changes. To run the experimental path on Flash Next Q4, use the following command.
+
+```sh
+BADGER_DIRECT_METAL=1 BADGER_PROFILE=1 BADGER_COMPACT_DELTA=1 ./badger serve flash-next \
+  --dflash2 "$HOME/.cache/badger-inference/flash-next-dflash2" \
+  --verify-rows auto --paired-experts --m5-matmul heads --draft-q8 --draft-shortlist
+```
+
+On eligible FP16 verification blocks with ten experts, Badger records the router, top-k selector, gate/up and down/combine kernels as one MLX operation when tracing each shape. The C++ encoder caches the four Metal pipelines and their argument bindings. On replay it binds the current inputs, allocates one scratch buffer with 256-byte aligned offsets and issues four dispatches through MLX's Metal command encoder. The stream retains the scratch allocation until the GPU finishes. Only the final residual goes back to the surrounding graph. Attention, recurrent state, vocabulary projection, DFlash2 and rollback still use the existing runtime.
+
+With profiling enabled, look for `Badger direct Metal verification active: 4 dispatches` after generation starts. This message prints once per worker and includes the first scratch size. Unsupported kernel chains keep the regular MLX path. Trees above eight rows retain the existing attention-layer fallback unless `BADGER_GROUP_FORK=1` is also set. Remove `BADGER_DIRECT_METAL` to restore the default. See [the measured runs](RESULTS.md#direct-metal-verification).
+
+### Wide expert grouping and GPU submission
+
+Two independent experiments are available in the native Flash Next Q4 worker. Both default to off. See the [matched coding runs](RESULTS.md#wide-expert-grouping-and-gpu-submission) before enabling them.
+
+- `BADGER_GROUP_FORK=1` routes the MoE following attention through the compiled verification path for 9–16 tree rows. Recurrent layers already use it. This keeps all ten experts and uses grouped gate, up and down projections when the layer supports them. It leaves smaller trees, single-path decoding, the original expert backend and reduced-expert mode unchanged. The projection and reduction order can change generated tokens.
+- `BADGER_VERIFY_PIPELINE=1` calls MLX asynchronous evaluation after layer one and then every `BADGER_VERIFY_STRIDE` layers, leaving the last group for the output head. With 48 layers and stride 12, submission points are 1, 13, 25 and 37. With the original schedule and default stride 4, they are 4, 8, …, 48. These are host submission points. MLX can split each group across several Metal command buffers. Setting the stride to zero disables intermediate submissions under either schedule.
+
+To reproduce the grouped tree run, add `BADGER_GROUP_FORK=1 BADGER_DFLASH_TREE_ROWS=16` to the [branching command](#experimental-branching-and-overlap). To test scheduling alone, add `BADGER_VERIFY_PIPELINE=1 BADGER_VERIFY_STRIDE=12` to the [single-path command](#recurrent-checkpoints).
+
 ### DFlash2 history lookup
 
 For source edits and repeated text, try the following configuration after rebuilding the Swift worker.
@@ -81,6 +123,22 @@ These options require native Swift Q4 DFlash2 with grouped routing. The worker c
 The INT8 path uses ordinary Metal arithmetic. It does not use M5 tensor operations. With Splash use `--activations auto` for its separate prefill implementation. See the [kernel measurements](RESULTS.md#swift-verification-kernels).
 
 Run `python3 native/flash-next/verify_int8.py` with MLX and NumPy to compare quantization and affine projections against a CPU reference. Run `verify_routes.py --kernels PATH` with the patched `Qwen4ExpKernels.swift` to check paired gate and up outputs.
+
+### Shared expert reads and projection fusion
+
+The following switches are independent and off by default. Add either or both to the [compact checkpoint command](#recurrent-checkpoints) or the [tree command](#experimental-branching-and-overlap).
+
+- With `--paired-experts`, `BADGER_MOE_REUSE=1` lets four tokens share the same Q8 gate and up weights for the always-active expert in blocks of eight to sixteen rows. The router finds each Q4 partner while ranking the routes. Unsorted calls, smaller blocks and the alternative contiguous layout keep their original paths.
+- `BADGER_FUSE_MIX=1` folds the scaled SiLU into the FP16 store of the Q8 hyperconnection down projection. The up projection reads the first 320 columns directly. Any four injection columns remain unmodified. The original grouped RMS normalization stays in place. The optimization applies to eligible three-to-eight-row blocks, extending to sixteen in tree mode.
+
+To check the embedded Metal kernels, point `KERNELS` at the patched `MLXLMCommon/Models/Qwen4ExpKernels.swift` in the build checkout and run the following commands with MLX on Metal.
+
+```sh
+python3 native/flash-next/verify_routes.py --kernels "$KERNELS" --bench
+python3 native/flash-next/verify_mix.py --kernels "$KERNELS" --bench
+```
+
+The [measurements](RESULTS.md#shared-expert-reads-and-projection-fusion) separate projection time from HTTP throughput.
 
 ### M5 tensor multiplication
 

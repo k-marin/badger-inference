@@ -87,6 +87,7 @@ private final class FlashPrefix {
   private(set) var sharedEnd = 0
   private var points = [Slot: Point]()
   private(set) var target = [KVCache]()
+  func adopt(_ selected: [KVCache]) { target = selected }
   private(set) var draft = [KVCache]()
   private(set) var tokens = [Int32]()
 
@@ -382,6 +383,55 @@ struct FlashHistory {
   }
 }
 
+// Rank the next unused row on each path by its probability of being
+// reached. A suffix cannot be expanded before its parent has a row.
+struct FlashFork {
+  let common: Int
+  var suffix: [Int32]
+
+  static func plan(_ values: [Int32], depth: Int, stops: [Int], budget: Int?) -> [FlashFork] {
+    guard values.count == 71, depth >= 2 else { return [] }
+    let limit = budget ?? 16
+    var scores = [Double](repeating: 0, count: min(depth, 3))
+    var paths = scores.indices.map { FlashFork(common: $0+1, suffix: []) }
+    var reach = 1.0
+    for i in scores.indices {
+      let id = values[15+i]
+      if id != values[i+1] && id < 248044 && !stops.contains(Int(id)) {
+        scores[i] = reach * Double(values[22+i]) / 10000
+      }
+      if stops.contains(Int(values[i+1])) { break }
+      reach *= Double(values[8+i]) / 10000
+    }
+    // A larger budget is a ceiling. Avoid paying for an entire tree
+    // when the best divergence has negligible probability.
+    guard let peak = scores.max(), peak >= 0.05 else { return [] }
+    var used = depth + 1
+    while used < limit, let i = scores.indices.max(by: { scores[$0] < scores[$1] }) {
+      let j = i + paths[i].suffix.count
+      guard scores[i] > 0, budget != nil || scores[i] >= (j == i ? 0.25 : 0.16) else { break }
+      let id = j == i ? values[15+i] : values[29+7*i+j]
+      paths[i].suffix.append(id)
+      used += 1
+      if j+1 == depth || id >= 248044 || stops.contains(Int(id)) {
+        scores[i] = 0
+      } else {
+        scores[i] *= Double(values[50+7*i+j+1]) / 10000
+      }
+    }
+    return paths.filter { !$0.suffix.isEmpty }
+  }
+
+  func selected(_ winners: [Int32], block: [Int32]) -> Bool {
+    winners.prefix(common-1).elementsEqual(block[1..<common]) && winners[common-1] == suffix[0]
+  }
+}
+
+private let treeEnabled = ProcessInfo.processInfo.environment["BADGER_DFLASH_TREE"] == "1"
+private let treeBudget = ProcessInfo.processInfo.environment["BADGER_DFLASH_TREE_ROWS"].flatMap(Int.init)
+private let treeDiagnostic = ProcessInfo.processInfo.environment["BADGER_TREE_CHECK"] ?? "0"
+private let treeCheck = treeDiagnostic != "0"
+private let overlapEnabled = ProcessInfo.processInfo.environment["BADGER_DFLASH_OVERLAP"] == "1"
 private let copyEnabled = !fastVerification
   && ProcessInfo.processInfo.environment["BADGER_FLASH_Q8_SLOTS"] == nil
   && ProcessInfo.processInfo.environment["BADGER_FLASH_COPY"] != "0"
@@ -394,7 +444,7 @@ private func speculate(
 ) throws {
   let startTime = ProcessInfo.processInfo.systemUptime
   let point = try prefix.start(req.prompt, model: model, head: head)
-  let target = prefix.target
+  var target = prefix.target
   let dflash = prefix.dflash
   let confidence = dflash != nil && req.adaptiveRows == true
   let draft = prefix.draft
@@ -420,13 +470,12 @@ private func speculate(
     defer { if pipeline != nil { model.badgerBack(rows.gather) } }
     let (first, features, _) = try model.badgerForward(
       ids, target, prefill: true, step: prefix.step,
-      boundary: boundary
-    ) { end, streams in
+      boundary: boundary, onChunk: { end, streams in
       prefix.chunk(n + end, streams: streams)
       if n + end < req.prompt.count && ProcessInfo.processInfo.environment["BADGER_FLASH_Q8_SLOTS"] != nil {
         emit("prefill \(n + end)")
       }
-    }
+    })
     current = first.item(Int32.self)
     if let pipeline, env["BADGER_PROFILE"] == "1" {
       log("Flash rows hits=\(pipeline.hits) wait=\(pipeline.wait)s")
@@ -453,12 +502,27 @@ private func speculate(
   var fd = pollfd(fd: STDIN_FILENO, events: Int16(POLLIN), revents: 0)
   let profile = ProcessInfo.processInfo.environment["BADGER_PROFILE"] == "1"
   let measured = confidence && ProcessInfo.processInfo.environment["BADGER_REQUIRE_AUTO_ROWS"] == "measured"
-  var schedule = DFlash2.Schedule()
+  guard !treeEnabled || confidence else {
+    log("BADGER_DFLASH_TREE requires --verify-rows auto or measured")
+    throw AdapterError.request
+  }
+  let tree = treeEnabled
+  var ready: MLXArray?
+  var forks = 0, selected = 0, rescued = 0, launches = 0, maxRows = 0
+  let calibrated = confidence && ProcessInfo.processInfo.environment["BADGER_CALIBRATE"] == "1"
+  var schedule = calibrated ? (dflash?.calibration ?? DFlash2.Schedule()) : DFlash2.Schedule()
+  defer {
+    if calibrated {
+      dflash?.calibration = schedule
+      if profile { log("Flash hardware calibration samples=\(schedule.samples)") }
+    }
+  }
   var plan = FlashDepth(maximum: req.depth)
   var copy = dflash == nil && copyEnabled && req.prompt.count >= 16 ? FlashCopy(req.prompt) : nil
   copy?.record([current], copied: nil)
   var history = dflash != nil && copyEnabled && lookupEnabled ? FlashHistory(req.prompt) : nil
   history?.record([current])
+  var nextLookup = history?.propose(limit: min(plan.current, req.count - count))
   // Copied rounds still produce target features needed by future drafts.
   // Project these in batches before the next draft or prefix snapshot.
   var deferred = [MLXArray]()
@@ -482,6 +546,7 @@ private func speculate(
       if let copy {
         log("Flash copy attempts=\(copy.attempts) accepted=\(copy.accepted)/\(copy.proposed)")
       }
+      log("Flash forks=\(forks) selected=\(selected) rescued=\(rescued) prelaunches=\(launches) maxTreeRows=\(maxRows)")
       log("Flash depth counts \(widths)")
       let ms = 1000 / Double(rounds)
       // Count tokens actually emitted after the initial token. The last
@@ -501,7 +566,7 @@ private func speculate(
       break
     }
     let begin = ProcessInfo.processInfo.systemUptime
-    let lookup = history?.propose(limit: min(plan.current, req.count - count))
+    let lookup = nextLookup
     let copied = lookup ?? copy?.propose(remaining: req.count - count, mtp: plan.current)
     var depth = copied?.count ?? min(plan.current, req.count - count)
     let proposals: MLXArray?
@@ -509,7 +574,9 @@ private func speculate(
       proposals = nil
     } else if let dflash {
       flushFeatures()
-      let path = dflash.propose(model, anchor: current, confidence: confidence)
+      let path = ready ?? dflash.propose(model, anchor: current, confidence: confidence, tree: tree)
+      ready = nil
+      if overlapEnabled && !confidence { asyncEval(path) }
       proposals = confidence ? path : path[0...depth]
     } else if let head {
       // Teacher-force the accepted prefix on the MTP head, then chain
@@ -550,15 +617,23 @@ private func speculate(
       prefix.save(.generated, at: lastSaved, streams: hidden, next: current, retainPrevious: req.agent == true)
     }
     var scores = ArraySlice<Int32>()
-    let block: [Int32]
+    var branches = [FlashFork]()
+    var block: [Int32]
+    let lazyTarget = overlapEnabled && dflash != nil && !confidence && copied == nil
     if let copied {
       block = [current] + copied
+    } else if lazyTarget {
+      block = [] // Submit the target graph before reading draft IDs on the host.
     } else if let proposals {
       let values = proposals.asArray(Int32.self)
       if confidence {
-        scores = values.suffix(7)
+        scores = values[8..<15]
+        // Keep the calibrated primary depth. The row budget only caps
+        // verification work and never forces a longer primary path.
         depth = DFlash2.depth(scores, limit: depth, schedule: schedule)
+        if let treeBudget, tree { depth = min(depth, treeBudget - 2) }
         block = Array(values.prefix(depth + 1))
+        if tree { branches = FlashFork.plan(values, depth: depth, stops: req.stops, budget: treeBudget) }
       } else {
         block = values
       }
@@ -567,11 +642,89 @@ private func speculate(
       }
     } else { throw AdapterError.request }
     let verify = ProcessInfo.processInfo.systemUptime
-    let (winners, streams, gaps) = try model.badgerForward(
-      MLXArray(block).reshaped(1, -1), target, prefill: false)
-    if let gaps { eval(winners, gaps) }
-    var predicted = winners.asArray(Int32.self)
-    let margins = gaps?.asArray(Float.self)
+    var predicted: [Int32]
+    let streams: MLXArray
+    let margins: [Float]?
+    var projection: DFlash2.Projection?
+    var sibling: (common: Int, split: Int)?
+    var prepare: ((MLXArray) -> Void)?
+    if overlapEnabled, let dflash, lookup == nil, count + 1 < req.count {
+      prepare = { projection = dflash.prepare($0) }
+    }
+    if !branches.isEmpty {
+      forks += 1
+      var packed = block
+      var ends = [block.count]
+      var caches = [target]
+      for branch in branches {
+        packed += branch.suffix
+        ends.append(packed.count)
+        caches.append(target.map { $0.copy() })
+      }
+      maxRows = max(maxRows, packed.count)
+      let reference = treeCheck ? target.map { $0.copy() } : []
+      let common = [0] + branches.map(\.common)
+      let (winners, taps, commitPath) = model.badgerFork(MLXArray(packed).reshaped(1, -1),
+        caches: caches, common: common, ends: ends, onDraft: prepare)
+      let all = winners.asArray(Int32.self)
+      if treeCheck {
+        for i in ends.indices {
+          let indices = i == 0 ? Array(0..<ends[0]) :
+            Array(0..<branches[i-1].common) + Array(ends[i-1]..<ends[i])
+          let ids = indices.map { packed[$0] }
+          let expected = indices.map { all[$0] }
+          if treeDiagnostic == "isolated" {
+            // Preserve the numerical kernel shape. Every other suffix changes,
+            // including the main path after the last shared ancestor.
+            let changed = packed.enumerated().map { j, token -> Int32 in
+              indices.contains(j) ? token : (token == 33 ? 34 : 33)
+            }
+            let copies = ends.map { _ in reference.map { $0.copy() } }
+            let (testIDs, testTaps, _) = model.badgerFork(MLXArray(changed).reshaped(1, -1),
+              caches: copies, common: common, ends: ends)
+            let rows = MLXArray(indices.map { Int32($0) })
+            let original = take(taps, rows, axis: 1)
+            let perturbed = take(testTaps, rows, axis: 1)
+            guard take(testIDs, rows, axis: 1).asArray(Int32.self) == expected,
+                  (original .== perturbed).all().item(Bool.self) else {
+              log("Flash tree isolation failure on path \(i) of \(ends.count)")
+              throw AdapterError.checkpoint
+            }
+            continue
+          }
+          let serial = try model.badgerForward(MLXArray(ids).reshaped(1, -1),
+            reference.map { $0.copy() }, prefill: false)
+          guard serial.tokens.asArray(Int32.self) == expected else {
+            log("Flash tree mismatch ids=\(ids) serial=\(serial.tokens.asArray(Int32.self)) packed=\(expected)")
+            throw AdapterError.checkpoint
+          }
+        }
+      }
+      if let i = branches.firstIndex(where: { $0.selected(all, block: block) }) {
+        let fork = branches[i]
+        commitPath(i + 1)
+        sibling = (fork.common, ends[i])
+        selected += 1
+        target = caches[i+1]
+        prefix.adopt(target)
+        block = Array(block.prefix(fork.common)) + fork.suffix
+        predicted = Array(all.prefix(fork.common)) + all[ends[i]..<ends[i+1]]
+        streams = concatenated([taps[0..., ..<fork.common], taps[0..., ends[i]..<ends[i+1]]], axis: 1)
+      } else {
+        commitPath(0)
+        predicted = Array(all.prefix(ends[0]))
+        streams = taps[0..., ..<ends[0]]
+      }
+      margins = nil
+    } else {
+      let ids = lazyTarget ? proposals! : MLXArray(block)
+      let result = try model.badgerForward(ids.reshaped(1, -1), target, prefill: false, onDraft: prepare)
+      if let gaps = result.gaps { eval(result.tokens, gaps) }
+      predicted = result.tokens.asArray(Int32.self)
+      if lazyTarget { block = ids.asArray(Int32.self) }
+      margins = result.gaps?.asArray(Float.self)
+      streams = result.streams
+    }
     draftTime += verify - begin
     verifyTime += ProcessInfo.processInfo.systemUptime - verify
     var kept = 1
@@ -590,7 +743,14 @@ private func speculate(
       kept += 1
       if req.stops.contains(Int(block[kept - 1])) { break }
     }
-    if measured && lookup == nil {
+    if let sibling { rescued += kept - sibling.common }
+    if calibrated && copied == nil {
+      let rows = depth + 1 + branches.reduce(0) { $0 + $1.suffix.count }
+      // Only the primary path up to its first mismatch has target labels.
+      schedule.record(rows: rows, scores: scores.prefix(depth),
+                      accepted: sibling.map { $0.common - 1 } ?? (kept - 1),
+                      ms: 1000 * (ProcessInfo.processInfo.systemUptime - begin))
+    } else if measured && lookup == nil && branches.isEmpty {
       schedule.observe(scores.prefix(depth), accepted: kept - 1,
                        ms: 1000 * (ProcessInfo.processInfo.systemUptime - begin))
     }
@@ -598,7 +758,24 @@ private func speculate(
     rounds += 1
     if profile { acceptedBins[kept - 1] += 1 }
     accepted += kept - 1
-    proposed += depth
+    proposed += depth + branches.reduce(0) { $0 + $1.suffix.count }
+    history?.record(predicted.prefix(kept), copied: lookup?.count ?? 0)
+    nextLookup = history?.propose(limit: min(plan.current, req.count - count - kept))
+    // The draft only depends on the selected taps and bonus ID. Enqueue
+    // before the host rolls back target caches and streams accepted tokens.
+    if overlapEnabled, let dflash, nextLookup == nil, count + kept < req.count,
+       !predicted.prefix(kept).contains(where: { req.stops.contains(Int($0)) }) {
+      flushFeatures()
+      if let projection {
+        dflash.commit(projection, kept: kept, sibling: sibling)
+      } else {
+        dflash.append(streams[0..., 0..<kept])
+      }
+      let path = dflash.propose(model, anchor: predicted[kept-1], confidence: confidence, tree: tree)
+      asyncEval(path)
+      ready = path
+      launches += 1
+    }
     if dflash == nil && copied == nil && adaptive { plan.observe(proposed: depth, accepted: kept - 1) }
     for layer in target {
       if let rec = layer as? MambaCache {
@@ -609,7 +786,6 @@ private func speculate(
     }
     prefix.commit(block.prefix(kept))
     copy?.record(predicted.prefix(kept), copied: copied?.count)
-    history?.record(predicted.prefix(kept), copied: lookup?.count ?? 0)
     for id in predicted.prefix(kept) {
       if count >= req.count || req.stops.contains(Int(id)) { return }
       emit(String(id))
@@ -617,10 +793,10 @@ private func speculate(
     }
     current = predicted[kept - 1]
     hidden = streams[0..., 0..<kept]
-    if history != nil {
+    if history != nil && ready == nil {
       deferred.append(hidden)
       if deferred.count >= 16 { flushFeatures() }
-    } else {
+    } else if ready == nil {
       dflash?.append(hidden)
     }
     pending = MLXArray(Array(predicted.prefix(kept))).reshaped(1, -1)
@@ -637,13 +813,28 @@ private func serve(_ root: URL) throws {
                  "BADGER_FLASH_SHORT", "BADGER_FLASH_DRAFT_Q8"]
   let enabled = kernels.filter { ProcessInfo.processInfo.environment[$0] == "1" }
   for key in kernels + ["BADGER_ADAPTIVE_MTP", "BADGER_OVERLAP_ROWS", "BADGER_FLASH_COPY",
-                        "BADGER_COMPACT_DELTA", "BADGER_Q4_CONTIGUOUS", "BADGER_DFLASH_LOOKUP"] {
+                        "BADGER_COMPACT_DELTA", "BADGER_Q4_CONTIGUOUS", "BADGER_DFLASH_LOOKUP",
+                        "BADGER_DFLASH_TREE", "BADGER_DFLASH_OVERLAP"] {
     if let setting = ProcessInfo.processInfo.environment[key], !["0", "1"].contains(setting) {
       log("\(key) must be 0 or 1")
       throw AdapterError.request
     }
   }
   let draftPath = ProcessInfo.processInfo.environment["BADGER_FLASH_DFLASH2_FILE"]
+  if ProcessInfo.processInfo.environment["BADGER_DFLASH_TREE_ROWS"] != nil,
+     !treeEnabled || !(4...16).contains(treeBudget ?? 0) {
+    log("BADGER_DFLASH_TREE_ROWS requires tree mode and a row budget from 4 through 16")
+    throw AdapterError.request
+  }
+  if !["0", "1", "isolated"].contains(treeDiagnostic) {
+    log("BADGER_TREE_CHECK must be 0, 1 or isolated")
+    throw AdapterError.request
+  }
+  if ((treeEnabled || overlapEnabled) && draftPath == nil) || (treeEnabled && fastVerification)
+      || (treeCheck && !treeEnabled) {
+    log("Overlap requires DFlash2. Tree checking requires strict DFlash2 tree verification.")
+    throw AdapterError.request
+  }
   if let value = ProcessInfo.processInfo.environment["BADGER_DFLASH_POWER"] {
     guard let power = Double(value), (0.5...2.0).contains(power) else {
       log("BADGER_DFLASH_POWER must be between 0.5 and 2.0")
@@ -660,6 +851,7 @@ private func serve(_ root: URL) throws {
   }
   let compactDelta = ProcessInfo.processInfo.environment["BADGER_COMPACT_DELTA"] == "1"
   log("Flash compact recurrent checkpoints enabled=\(compactDelta)")
+  log("Flash DFlash2 tree=\(treeEnabled) check=\(treeDiagnostic) overlap=\(overlapEnabled)")
   log("Flash DFlash2 lookup enabled=\(draftPath != nil && copyEnabled && lookupEnabled)")
   log("Flash prompt copy enabled=\(draftPath == nil && copyEnabled)")
   log("Flash adaptive MTP enabled=\(draftPath == nil && adaptive)")
@@ -719,6 +911,7 @@ private func serve(_ root: URL) throws {
   eval(model)
   Memory.clearCache()
   try model.prepare()
+  if model.badgerSplitActive { log("Flash split Q8 target head active") }
   eval(model)
   Memory.clearCache()
   // Zero defers all work to the final logits read. A positive stride lets

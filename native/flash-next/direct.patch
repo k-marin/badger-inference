@@ -1,0 +1,32 @@
+diff --git a/Source/Cmlx/include/mlx.h b/Source/Cmlx/include/mlx.h
+index 76eaec36..8e3004eb 100644
+--- a/Source/Cmlx/include/mlx.h
++++ b/Source/Cmlx/include/mlx.h
+@@ -2,3 +2,8 @@
+ #include "mlx/c/transforms_impl.h"
+ #include "mlx/c/linalg.h"
+ #include "mlx/c/fast.h"
++
++#ifdef __cplusplus
++extern "C"
++#endif
++mlx_array mlx_badger_verification(const mlx_array *outputs, int count);
+diff --git a/Source/MLX/MLXFast.swift b/Source/MLX/MLXFast.swift
+index 94db0275..0810c7d7 100644
+--- a/Source/MLX/MLXFast.swift
++++ b/Source/MLX/MLXFast.swift
+@@ -447,3 +447,14 @@ public func layerNorm(
+ }
+
+ // Note: crossEntropy() requires MLXFast.crossEntropy() to avoid collision with MLXNN
++
++extension MLXFast {
++    /// Lower the Flash Next routing and projection chain during shape tracing.
++    public static func badgerVerification(_ stages: [MLXArray]) -> MLXArray? {
++        withExtendedLifetime(stages) {
++            let handles = stages.map { $0.ctx }
++            let result = mlx_badger_verification(handles, Int32(handles.count))
++            return result.ctx == nil ? nil : MLXArray(result)
++        }
++    }
++}

@@ -43,7 +43,7 @@ def check(benchmark):
         ref = dequant.astype(np.float16).reshape(-1, d).astype(np.float32)
         args = [mx.array(weights.view(np.uint32)), mx.array(scales), mx.array(offsets)]
         del weights
-        for s in range(3, 9):
+        for s in range(3, 17):
             x = rng.uniform(-1, 1, (s, d)).astype(np.float16)
             x[0] = 0
             inputs = [mx.array(x), *args]
@@ -51,7 +51,7 @@ def check(benchmark):
 
             def run(tensor=True):
                 return (kernel if tensor else baseline)(
-                    inputs=inputs, template=[*template, ("SKIP", 0)] if tensor else [("T", mx.float16), *template],
+                    inputs=inputs, template=[*template, ("SKIP", 0)] if tensor else [("ACT", 0), ("T", mx.float16), *template],
                     grid=(n if tensor else 32*n, 1, 1), threadgroup=(64, 1, 1),
                     output_shapes=[(s, n)], output_dtypes=[mx.float16])[0]
 
@@ -76,7 +76,7 @@ def check(benchmark):
                 before = timing(lambda: run(False), repeats)
                 after = timing(run, repeats)
                 print(f"{d=} {n=} {s=} baseline {before:.4f} ms, tensor {after:.4f} ms")
-        print(f"Passed M5 affine Q8 projection D={d} N={n} widths 3 through 8")
+        print(f"Passed M5 affine Q8 projection D={d} N={n} widths 3 through 16")
 
 
 if __name__ == "__main__":

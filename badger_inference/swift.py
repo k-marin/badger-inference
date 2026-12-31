@@ -39,6 +39,14 @@ class SwiftWorker:
             environment.update(dict.fromkeys(kernels, "1"))
             environment.pop("BADGER_FLASH_DFLASH2_FILE", None)
             auto_rows = bool(dflash2 and getattr(store, "adaptive_rows", False))
+            if environment.get("BADGER_DFLASH_TREE") == "1" and not auto_rows:
+                raise ValueError("BADGER_DFLASH_TREE requires --dflash2 and --verify-rows auto or measured")
+            rows = environment.get("BADGER_DFLASH_TREE_ROWS")
+            if rows is not None and (environment.get("BADGER_DFLASH_TREE") != "1"
+                                     or rows not in {str(n) for n in range(4, 17)}):
+                raise ValueError("BADGER_DFLASH_TREE_ROWS requires BADGER_DFLASH_TREE=1 and 4 to 16 rows")
+            if environment.get("BADGER_DFLASH_OVERLAP") == "1" and not dflash2:
+                raise ValueError("BADGER_DFLASH_OVERLAP requires --dflash2")
             environment.pop("BADGER_REQUIRE_AUTO_ROWS", None)
             if auto_rows:
                 measured = getattr(store, "measured_rows", False)

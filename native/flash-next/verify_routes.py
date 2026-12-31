@@ -36,7 +36,7 @@ def check_routes(patch, k):
         return b ^ (0xFFFFFFFF if b >> 31 else 0x80000000)
 
     rows = 0
-    for s in range(2, 9):
+    for s in range(2, 17):
         for case in range(18):
             if case == 0:
                 r = [[0.0] * 512] * s
@@ -89,7 +89,7 @@ def check_routes(patch, k):
                 assert mx.array_equal(scores.view(mx.uint32), paired_scores.view(mx.uint32)).item()
                 assert paired_order.tolist() == expected, (s, case, k)
             rows += s
-    print(f"Passed {rows} top-{k} router rows in 126 blocks with 2 through 8 positions")
+    print(f"Passed {rows} top-{k} router rows in 270 blocks with 2 through 16 positions")
 
 
 def check_activations(filename, k, baseline=None, bench=False):
@@ -143,7 +143,7 @@ def check_activations(filename, k, baseline=None, bench=False):
         reference = extract("moeExpertsUpSource")
         original = build("up_reference", reference)
     mx.random.seed(5312)
-    # Limit the test bank to 80 experts. The selector still sees 512 logits.
+    # Limit the test bank to 160 experts. The selector still sees 512 logits.
     random.seed(532)
     dim = 2560
     width = 640
@@ -158,26 +158,26 @@ def check_activations(filename, k, baseline=None, bench=False):
 
     def up_bank():
         return [
-            *weights(80 * width, 4, 64),
-            *weights(80 * width, 4, 64),
+            *weights(160 * width, 4, 64),
+            *weights(160 * width, 4, 64),
             *weights(width, 8, 128),
             *weights(width, 8, 128),
             *weights(1, 8, 64),
         ]
 
     def down_bank():
-        return [*weights(80 * width, 4, 64), *weights(width, 8, 128)]
+        return [*weights(160 * width, 4, 64), *weights(width, 8, 128)]
 
     w = up_bank()
     mx.eval(*w)
     if bench:
         from verify_down import kernel as down_kernel
 
-        down = [down_kernel(path, f"combined_{i}") for i, path in enumerate((baseline, filename))]
+        down = [down_kernel(path, f"combined_{i}") for i, path in enumerate((baseline or filename, filename))]
         banks = [(w, down_bank())] + [(up_bank(), down_bank()) for _ in range(7)]
         mx.eval(*[a for pair in banks for arrays in pair for a in arrays])
     count = 0
-    for n in range(1, 9):
+    for n in range(1, 17):
         for variant in ["shared", "disjoint", "partial", "random"]:
             logits = []
             for t in range(n):
@@ -225,7 +225,7 @@ def check_activations(filename, k, baseline=None, bench=False):
                 )
 
             expected = run(0, original)
-            for mode in (1, 2):
+            for mode in (1, 2, 3):
                 for orig, new in zip(expected, run(mode)):
                     assert mx.array_equal(orig.view(mx.uint16), new.view(mx.uint16)).item(), (
                         variant,
@@ -234,13 +234,13 @@ def check_activations(filename, k, baseline=None, bench=False):
                     )
                     count += orig.size
 
-            if not bench or n not in (3, 5, 8) or k != 10:
+            if not bench or n not in (4, 8, 12, 16) or k != 10:
                 continue
             hyper = mx.random.uniform(-1, 1, (n * dim * 4,), dtype=mx.float16)
 
             def combined(i, pair):
                 up_weights, down_weights = pair
-                outputs = run(i + 1, (original, kernel)[i], up_weights)
+                outputs = run(3 if i else 1, (original, kernel)[i], up_weights)
                 inputs = [*outputs, ids.flatten(), scores.flatten(), *down_weights, hyper, inject]
                 threads = 32 * (k + 1)
                 return down[i](
@@ -262,7 +262,7 @@ def check_activations(filename, k, baseline=None, bench=False):
             left, right = [combined(i, banks[0]).view(mx.uint16) for i in (0, 1)]
             assert mx.array_equal(left, right).item(), (variant, n, "combined")
             samples = [[], []]
-            for trial in range(20):
+            for trial in range(10):
                 for i in (trial % 2, 1 - trial % 2):
                     batch = [combined(i, pair) for pair in banks]
                     start = time.perf_counter()
@@ -271,7 +271,7 @@ def check_activations(filename, k, baseline=None, bench=False):
             print(
                 n, variant, "combined us (old, new)", *[round(statistics.median(t), 2) for t in samples]
             )
-    print("Exact FP16 match for", count, "activations and gates across both paired modes in 32 blocks")
+    print("Exact FP16 match for", count, "activations and gates across paired and four-way modes in 64 blocks")
 
 
 if __name__ == "__main__":
@@ -283,11 +283,11 @@ if __name__ == "__main__":
     )
     parser.add_argument("--baseline", type=Path, help="compare against an earlier kernel source")
     parser.add_argument(
-        "--bench", action="store_true", help="time both paired projections with eight weight banks"
+        "--bench", action="store_true", help="time paired Q4 projections with and without four-token Q8 reuse"
     )
     args = parser.parse_args()
-    if args.bench and not args.baseline:
-        parser.error("--bench requires --baseline")
+    if args.bench and not args.kernels:
+        parser.error("--bench requires --kernels")
     if args.baseline and not args.kernels:
         parser.error("--baseline requires --kernels")
     if not mx.metal.is_available():
