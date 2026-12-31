@@ -24,6 +24,55 @@ See [the local oMLX comparison](Badger-vs-oMLX.md) for streaming timings and rep
 
 See [the Q8 Agent benchmark](Agent-Q8.md) for the optional `--compact-agent` setting, timings and trade-offs.
 
+## Local SwiftMetal expert projections
+
+When the sibling checkout contains `../swift-metal/Sources/SwiftMetal/AffineExpertGEMV.swift`
+(relative to the Badger repository root), `native/build` links that package locally.
+Rebuild after adding or updating the sibling checkout. Without it the built-in kernels
+remain available. The optional kernel computes the routed and shared expert down
+projections in single-token Qwen decode. MLX owns the buffers and dispatches the
+shader with packed Q4 or Q8 weights. Prefill and block verification are unchanged.
+
+Run from the Badger repository root with the selected server stopped.
+
+```sh
+native/build
+native/bench qwen-coder-fast --compare-metal --tokens 128 --repeats 8
+native/bench qwen-coder --compare-metal --tokens 128 --repeats 8
+```
+
+The benchmark compares all 22,528 first-layer projection values on a deterministic
+input with the original kernel before timing. Each variant uses the same loaded
+weights and a fresh cache for every run. The first round warms up all variants.
+Timed rounds rotate the starting variant. The benchmark reports 127 divided by
+median decode seconds for a 128-token run and fails on any token ID difference.
+Use `--output` with a fresh JSON filename to keep timings and IDs.
+
+For an individual run set `BADGER_SWIFT_METAL_ROWS` to 2, 4 or 8. Zero or unset
+uses the built-in kernel. For example, from the repository root run
+
+```sh
+BADGER_SWIFT_METAL_ROWS=2 ./badger serve qwen-coder --swift --vscode
+```
+
+### M5 Max results, 31 December 2026
+
+The commands above used the default 76-token prompt on a 128 GiB Mac.
+Numbers are decode tokens per second. Both checkpoints passed the projection
+check. All 36 sequences per checkpoint, including warm-ups, matched that
+checkpoint's baseline token IDs.
+
+| Checkpoint | Built-in | 2 rows | 4 rows | 8 rows |
+| --- | ---: | ---: | ---: | ---: |
+| qwen-coder-fast Q4 | 149.85 | 149.74 | 149.84 | 149.33 |
+| qwen-coder Q8 | 102.67 | 103.12 | 102.57 | 101.36 |
+
+Q8 with two rows won four of eight rounds against the built-in kernel.
+Its median within-round change was −0.05%. The difference between the two
+overall median rates (+0.43%) did not translate to a consistent gain. Keep
+the original kernels as defaults. This comparison covers a single prompt
+and measures full decode throughput, excluding prefill.
+
 ## Q8 prompt lookup for code edits
 
 Use this when the prompt contains source code and the answer will include substantial unchanged sections. The current worker uses the original 8-bit checkpoint with the same in-memory FP16 conversion as fused decode. No external draft model is needed.

@@ -13,6 +13,7 @@ struct Job: Decodable {
   let fp16: Bool?
   let fused: Bool?
   let profile: Bool?
+  let compareMetal: Bool?
   let stops: [Int32]?
 }
 
@@ -20,6 +21,7 @@ struct Sample: Encodable {
   let first: Double
   let decode: Double
   let tokens: [Int32]
+  var metalRows: Int? = nil
   var depth: Int? = nil
   var graph: Double? = nil
   var submit: Double? = nil
@@ -27,7 +29,7 @@ struct Sample: Encodable {
   var cpu: Double? = nil
 }
 
-enum Failure: Error { case invalidJob, unsupportedModel }
+enum Failure: Error { case invalidJob, unsupportedModel, projectionMismatch, swiftMetalUnavailableOrInvalidRows }
 
 func now() -> Double { ProcessInfo.processInfo.systemUptime }
 
@@ -52,15 +54,24 @@ func benchmark(_ job: Job, worker: Bool) throws {
     Memory.clearCache()
   }
   model.train(false)
-  let decoder = job.fused == true ? try Decoder(model) : nil
+  let compare = job.compareMetal == true
+  let setting = ProcessInfo.processInfo.environment["BADGER_SWIFT_METAL_ROWS"] ?? "0"
+  let variants = compare ? [0, 2, 4, 8] : [Int(setting) ?? -1]
+  if compare { try verifyProjections(model, variants: variants) }
+  let decoders = try variants.map { rows in
+    job.fused == true ? try Decoder(model, rows: rows) : nil
+  }
   if worker {
-    guard let decoder else { throw Failure.unsupportedModel }
+    guard let decoder = decoders[0] else { throw Failure.unsupportedModel }
     return try serveTokens(model, decoder: decoder)
   }
   // Keep a one-token dependency chain on the GPU. Only read the previous ID
   // after submitting the next step. Drain the final step before stopping time.
   let depths = job.profile == true ? [1, 2, 4, 0] : [1]
-  for iteration in 0...(job.repeats * depths.count) {
+  // Warm every variant once, then rotate the first variant each round.
+  for iteration in 0..<((1 + job.repeats * depths.count) * variants.count) {
+    let index = (iteration + iteration / variants.count) % variants.count
+    let decoder = decoders[index]
     let depth = depths[max(0, iteration - 1) % depths.count]
     let cache = model.makeCache()
     var prefill = true
@@ -119,6 +130,7 @@ func benchmark(_ job: Job, worker: Bool) throws {
     let end = now()
     let cpu = Double(clock() - cpuStart) / Double(CLOCKS_PER_SEC)
     var sample = Sample(first: first - begin, decode: end - first, tokens: ids)
+    if compare { sample.metalRows = variants[index] }
     if job.profile == true {
       sample.depth = depth
       sample.graph = graph

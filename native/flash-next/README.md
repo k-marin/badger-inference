@@ -1,6 +1,130 @@
 # Qwen3.8 Flash Next on Badger
 
-This adapter supports the full Jundot Qwen3.8-Flash-Next-oQ4e-mtp and mlx-community Qwen3.8-Flash-Next-oQ8e-mtp checkpoints on Apple Silicon. It supports text chat, client-provided functions, one active request, greedy sampling and optional multi-token prediction (MTP). Thinking is off by default. Use `./badger serve flash-next --reasoning-effort xhigh --compact-agent --mtp-depth 4` to enable it. The server accepts `low`, `medium` and `xhigh`. Compact mode is independent of reasoning effort. Explicitly forced tool calls start inside the XML envelope and skip thinking. The adapter counts hidden tokens in usage and logs only their count before parsing visible text or calls. When a thinking request omits the output limit, the worker allows up to 32,768 generated tokens within the configured total context. Explicit limits still use the profile output cap. Vision, sampling controls and the pruned or repacked variants are outside this adapter.
+The default Swift adapter supports the full Jundot Qwen3.8-Flash-Next-oQ4e-mtp and mlx-community Qwen3.8-Flash-Next-oQ8e-mtp checkpoints on Apple Silicon. It supports text chat, client-provided functions, one active request, greedy sampling and optional multi-token prediction (MTP). Thinking is off by default. Use `./badger serve flash-next --reasoning-effort xhigh --compact-agent --mtp-depth 4` to enable it. The server accepts `low`, `medium` and `xhigh`. Compact mode is independent of reasoning effort. Explicitly forced tool calls start inside the XML envelope and skip thinking. The adapter counts hidden tokens in usage and logs only their count before parsing visible text or calls. When a thinking request omits the output limit, the worker allows up to 32,768 generated tokens within the configured total context. Explicit limits still use the profile output cap. Vision, sampling controls and the pruned or repacked variants are outside this adapter.
+
+For two to four concurrent requests or experimental Neural Engine prefill on Q4, see [Flash Next MLX settings](../../docs/qwen-batching.md#flash-next-q4). This uses the same local checkpoint and maps the n-gram table. The Swift MTP and prefix caches remain available with the default flags.
+
+For experimental four- to eight-layer predictive reads on Q8 and Q4, see [the MLX SSD pager](../../docs/flash-ssd.md).
+
+## DFlash2 on Flash Next Q4
+
+The Swift Q4 worker can replace MTP with the [Flash Next DFlash2 draft](https://huggingface.co/incoai/Qwen3.8-Flash-Next-DFlash2/tree/99c1a314258760758f7a3a0a40172da1029d7289). It uses the same full Jundot target and runs on the GPU. Download the 1.21 GB draft once or use an existing directory containing its `model.safetensors`. Badger checks the exact weights by SHA-256. The architecture and mask ID are fixed for this revision.
+
+```sh
+./native/flash-next/build
+draft="$HOME/.cache/badger-inference/flash-next-dflash2"
+mkdir -p "$draft"
+curl -fL https://huggingface.co/incoai/Qwen3.8-Flash-Next-DFlash2/resolve/99c1a314258760758f7a3a0a40172da1029d7289/model.safetensors -o "$draft/model.safetensors"
+./badger plan flash-next --dflash2 "$draft"
+BADGER_PROFILE=1 ./badger serve flash-next --dflash2 "$draft"
+```
+
+The option also works with `./badger run flash-next "Write a Python CSV parser" --dflash2 "$draft"`. Omit it to use embedded MTP. Run `python3 native/flash-next/smoke.py` against the local server to check short answers and a long prompt. With profiling enabled, compare emitted tokens per round, accepted proposals, draft time and verification time. At the output limit the worker can verify a bonus token that it does not emit.
+
+Add `--verify-rows auto` to use adaptive Swift verification. A Metal kernel scores the draft path and returns confidence estimates with the token IDs. The worker selects a prefix of two to seven proposals, capped by the remaining output budget, using timings measured on an M5 Max. It also enables fused draft convolution unless you set `BADGER_DFLASH_FUSED=0`. The target still checks every selected proposal with all ten experts. Different block sizes can change floating-point results and generated text. Omit the flag or pass `--verify-rows all` for fixed width. See the [coding benchmark](RESULTS.md#adaptive-dflash2-verification).
+
+For an experimental request-local scheduler, use `--verify-rows measured` with Swift DFlash2. It starts from the same timing estimates as `auto`, then fits round duration against width and adjusts confidence with observed matches up to the first rejection. Timing noise can change the selected width and generated output across runs. With Splash, use its own `--verify-rows auto` for measured costs.
+
+### DFlash2 history lookup
+
+For source edits and repeated text, try the following configuration after rebuilding the Swift worker.
+
+```sh
+BADGER_DFLASH_LOOKUP=1 BADGER_COMPACT_DELTA=1 BADGER_PROFILE=1 ./badger serve flash-next \
+  --dflash2 "$HOME/.cache/badger-inference/flash-next-dflash2" \
+  --verify-rows auto --paired-experts --m5-matmul heads --draft-q8 --draft-shortlist
+```
+
+The worker indexes only this request’s prompt and target-confirmed output. A match of at least 16 tokens with a complete continuation can skip the neural draft for that round. The target verifies each proposed token as usual. After a mismatch the worker follows the target correction. A poor match suspends lookup for three rounds. The worker batches draft cache updates for up to 16 rounds and flushes pending features before the next neural draft or prefix snapshot. Profile logs include lookup attempts and accepted tokens. Omit `BADGER_DFLASH_LOOKUP` to disable the index. `BADGER_FLASH_COPY=0` disables both this path and MTP copying.
+
+For experiments with `--verify-rows auto` or `measured`, `BADGER_DFLASH_POWER` sets the exponent applied to draft probabilities before estimating acceptance. The range is 0.5 to 2.0. Lower values favor longer blocks. Keep the default 1.5 for the measured coding workload. Changing block widths can change text through floating-point rounding. See [throughput and acceptance results](RESULTS.md#dflash2-acceptance-and-splash).
+
+### Recurrent checkpoints
+
+The Swift DeltaNet kernel stages convolution and normalization for up to eight tokens together. Only the recurrent state update needs to run in token order. This uses three threadgroup barriers per block.
+
+To try compact checkpoints, rebuild with `./native/flash-next/build` and run the following command.
+
+```sh
+BADGER_COMPACT_DELTA=1 BADGER_PROFILE=1 ./badger serve flash-next \
+  --dflash2 "$HOME/.cache/badger-inference/flash-next-dflash2" \
+  --verify-rows auto --paired-experts --m5-matmul heads --draft-q8 --draft-shortlist
+```
+
+For verification blocks of four to eight tokens with a checkpoint after the first token, each intermediate recurrent checkpoint stores two 128-element vectors and a scalar decay in FP32 per value head. A partial acceptance replays the retained updates from the original state. Full acceptance uses the final state directly. The original state must remain available until acceptance. Shorter blocks use full checkpoints. This setting is independent of compact agent prompts. Set `BADGER_COMPACT_DELTA=0` to use full checkpoints at every width.
+
+To compare two patched versions of `MLXLMCommon/Models/Qwen4ExpKernels.swift`, run `python3 native/flash-next/verify_delta.py BEFORE.swift AFTER.swift` in a Metal-enabled MLX environment. The check compares FP16 outputs, FP32 states and every rollback position with packed and separate projections. The isolated kernel timings exclude replay. See [HTTP results](RESULTS.md#recurrent-checkpoints) for end-to-end measurements.
+
+### Experimental Swift Metal kernels
+
+Rebuild with `./native/flash-next/build` and start with the paired expert path alone.
+
+```sh
+./badger serve flash-next --dflash2 "$HOME/.cache/badger-inference/flash-next-dflash2" \
+  --verify-rows auto --paired-experts
+```
+
+These options require native Swift Q4 DFlash2 with grouped routing. The worker confirms the selection at startup. Omit the options to restore the original kernels.
+
+| Option | Scope |
+|---|---|
+| `--m5-matmul draft` | Use Metal 4 tensor multiplication for the DFlash2 vocabulary projection. Leave target math unchanged. |
+| `--m5-matmul heads` | Use tensor multiplication for both draft and target vocabulary projections. |
+| `--m5-matmul full` | Also use tensor multiplication for eligible recurrent projections of six through eight rows. Includes wide packing. Incompatible with `--activations int8`. |
+| `--m5-experts` | Group all tokens routed to each Q4 expert and evaluate gate, up and down projections with M5 tensor operations. Also covers the shared Q8 expert. Choose this or `--paired-experts`. |
+| `--draft-q8` | Pack eligible DFlash2 draft projections to affine Q8 in RAM during startup. Keeps the draft files and target weights unchanged. |
+| `--draft-shortlist` | Use an M5 draft vocabulary of 65,536 common IDs and the last 288 IDs, including all control tokens. Requires `--m5-matmul`. The target still scores the full vocabulary. |
+| `--paired-experts` | Pairs tokens that selected the same routed expert. A SIMD group computes both Q4 gate and up projections for each pair. Each token keeps its original route order and activation slot. Unpaired routes use the usual path. |
+| `--wide-verify` | Extends the packed recurrent input projection from five to eight rows. This can change rounding and output tokens. |
+| `--activations int8` | Quantizes input activations in groups of 64 for eligible Q8 recurrent projections during verification. The output projection supports three through eight rows. The input projection uses the packed width limit. Products accumulate in INT32 before affine correction. The draft, prefill, routed experts and vocabulary projection retain their original precision. Output can change. |
+
+The INT8 path uses ordinary Metal arithmetic. It does not use M5 tensor operations. With Splash use `--activations auto` for its separate prefill implementation. See the [kernel measurements](RESULTS.md#swift-verification-kernels).
+
+Run `python3 native/flash-next/verify_int8.py` with MLX and NumPy to compare quantization and affine projections against a CPU reference. Run `verify_routes.py --kernels PATH` with the patched `Qwen4ExpKernels.swift` to check paired gate and up outputs.
+
+### M5 tensor multiplication
+
+```sh
+./badger serve flash-next --dflash2 "$HOME/.cache/badger-inference/flash-next-dflash2" \
+  --verify-rows auto --paired-experts --m5-matmul heads
+```
+
+Requires macOS 26 or newer and an Apple GPU supporting family 10. This path uses Metal Performance Primitives `matmul2d` on the GPU. It expands 64-element affine Q8 groups into FP16 register tiles and accumulates in FP32. A SIMD group handles 32 output channels and pads unused activation rows with zeros. Eligible blocks have three to eight rows. Other shapes retain the existing implementation. Prefill, the recurrent state update and routed Q4 expert math are unchanged.
+
+All modes can change draft proposals. The heads and full modes also change target rounding. To compare with the reference, omit `--m5-matmul` and keep other options identical. See the [M5 measurements](RESULTS.md#m5-tensor-multiplication).
+
+Run `python3 native/flash-next/verify_m5.py` with MLX and NumPy on an M5 to compare sampled output channels with a CPU reference. Add `--bench` for isolated timings. Set `BADGER_TEST_M5=1` alongside `BADGER_TEST_FLASH_Q4` and `BADGER_TEST_DFLASH2` to include draft and full modes in live replay and cache tests.
+
+### Expert grouping and draft experiments
+
+Set `BADGER_Q4_CONTIGUOUS=1` with `--paired-experts` to try the experimental Q4 layout. Leave the variable unset for the faster measured coding configuration. In the experimental path the router finds the rank and next candidate in one scan. It pairs adjacent routes only when the expert IDs match. At five to eight verification rows the gate and up kernels assign consecutive projection rows to each routed Q4 entry. Smaller blocks and the shared Q8 expert keep the interleaved layout.
+
+To compare the two paired layouts, set both paths below to the current patched `Qwen4ExpKernels.swift`. You can also supply an older baseline with the same paired route encoding and eight-feature down kernel.
+
+```sh
+python3 native/flash-next/verify_routes.py --bench --baseline "$OLD_KERNELS" --kernels "$NEW_KERNELS"
+```
+
+The benchmark alternates versions over eight weight banks and checks the final FP16 output. It measures the gate, up and down projections including the fused combine. Routing and allocation of the weight banks happen before timing. Compare with the [full coding runs](RESULTS.md#paired-q4-routing).
+
+Use `--m5-experts` with the native DFlash2 worker to evaluate the grouped path. The router stores each token’s selected slot in four bits per expert. Only the first occurrence launches useful matrix work. Four SIMD groups split the reduction over 64-element chunks and combine FP32 partials before activation. The final mix uses the original ten logits in their original order. Grouping saves weight reads on overlapping routes, but partially filled tiles and an extra combine pass cost time.
+
+Run `python3 native/flash-next/verify_m5_experts.py` with MLX and NumPy on an M5 to check synthetic routing, sampled expert projections, shared gates and the final mix against separate reference operations.
+
+To try the smaller draft while keeping paired experts, run
+
+```sh
+./badger serve flash-next --dflash2 "$HOME/.cache/badger-inference/flash-next-dflash2" \
+  --verify-rows auto --paired-experts --m5-matmul heads --draft-q8 --draft-shortlist
+```
+
+The draft can miss uncommon identifiers or non-English text more frequently. The target corrects rejected proposals. Different verification widths and tensor rounding can change generated text. The [paired benchmark](RESULTS.md#grouped-experts-and-draft-bandwidth) reports both initial and warm timings.
+
+### Target verification
+
+The target exposes the mean residual stream after layers 5, 15, 25, 35 and 45 (zero-based). The BF16 draft keeps 2,048 committed positions, uses noncausal attention over the anchor and seven mask rows, and selects a greedy path from 16 candidates per position. The target checks the selected rows together using all ten routed experts. On disagreement it discards the speculative suffix and supplies its own next token. Target and draft state are restored together at live prompt and generation checkpoints. Disk prefix reuse, intermediate prefill checkpoints and adaptive MTP are disabled in this mode. DFlash2 history lookup is optional.
+
+Use one request at a time with Swift Q4 auto placement. Explicit MTP depth, approximate verification, ANE, MLX batching and SSD expert paging are incompatible. This implementation does not use Splash at runtime.
 
 ## Q8 with SSD expert paging
 

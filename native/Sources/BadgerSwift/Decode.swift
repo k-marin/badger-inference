@@ -40,7 +40,9 @@ final class Decoder {
   let head: Linear
   var segments = [([MLXArray]) -> [MLXArray]]()
   var attention = [Qwen3NextAttention]()
-  init(_ model: Qwen3NextModel) throws {
+  init(_ model: Qwen3NextModel, rows: Int) throws {
+    let q4 = try DownProjection(bits: 4, rows: rows)
+    let q8 = try DownProjection(bits: 8, rows: rows)
     let modules = Dictionary(uniqueKeysWithValues: model.namedModules())
     let weights = Dictionary(uniqueKeysWithValues: model.parameters().flattened())
     guard let e = modules["model.embed_tokens"] as? Embedding,
@@ -50,7 +52,7 @@ final class Decoder {
     embed = e
     norm = n
     head = h
-    let experts = try (0..<48).map { try ExpertLayer($0, modules, weights) }
+    let experts = try (0..<48).map { try ExpertLayer($0, modules, weights, q4: q4, q8: q8) }
     let norms = (0..<48).compactMap { modules["model.layers.\($0).input_layernorm"] as? RMSNorm }
     guard norms.count == 48 else { throw Failure.unsupportedModel }
     for block in 0..<12 {

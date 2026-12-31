@@ -19,7 +19,7 @@ class FlashProfile(unittest.TestCase):
         lines = [
             profile(2, 5, 3, [0, 1, 1]),
             "unrelated server log",
-            profile(1, 1, 6, [1, 0, 0]),
+            profile(1, 1, 6, [1, 0, 0]).replace("150 t/s", "200 t/s"),
         ]
         count, rounds, emitted, times, histogram = aggregate(lines)
         self.assertEqual((count, rounds, emitted), (2, 3, 6))

@@ -8,7 +8,7 @@ from pathlib import Path
 
 LINE = re.compile(
     r"Flash profile \| (\d+) rounds \| draft ([\d.]+) ms \| verify ([\d.]+) ms "
-    r"\| other ([\d.]+) ms \| budget at 150 t/s [\d.]+ ms \| emitted (\d+) "
+    r"\| other ([\d.]+) ms \| budget at (?:150|200) t/s [\d.]+ ms \| emitted (\d+) "
     r"\| accepted histogram (\[[0-9, ]+\])"
 )
 
@@ -83,7 +83,7 @@ def main():
     for key, ms in times.items():
         print(f"{key:>7} {ms / rounds:7.3f} ms/round  {100 * ms / elapsed:5.1f}%")
     print(
-        f"Observed {elapsed / rounds:.3f} ms/round, budget at 150 tokens/s {1000 * tokens / (rounds * 150):.3f} ms"
+        f"Observed {elapsed / rounds:.3f} ms/round, budget at 200 tokens/s {1000 * tokens / (rounds * 200):.3f} ms"
     )
     print("Accepted drafts per round and counts", dict(sorted(histogram.items())))
 

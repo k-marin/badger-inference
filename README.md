@@ -16,6 +16,12 @@ For the model-specific tuning and test procedure, see the [architecture guide](a
 
 For large Muse checkpoints, the [native reader and verified edit guide](native/muse/README.md) covers the optional build, `--muse-draft 6`, fallback switches and measured rates for new code and small edits.
 
+For Flash Next Q4, `./badger serve flash-next --splash` selects the optional [Splash Metal backend](docs/flash-splash.md) with Badger compact mode. It needs the local 1.9.3 release and draft. Add `--splash-api` for the upstream API and scheduler.
+
+Flash Next Q4 can use [DFlash2 parallel drafting](native/flash-next/README.md#dflash2-on-flash-next-q4) with full target verification. Pass `--dflash2 DIR` to select a local draft. The default remains MTP.
+
+For Flash Next Q8 or Q4, see [predictive SSD reads and independent ANE drafting](docs/flash-ssd.md) for the opt-in MLX pager and measured results.
+
 ## Start here
 
 On the Mac where this was built, the models and the Python environment bundled with oMLX are already available. Start with Qwen for a quick test.
@@ -118,7 +124,7 @@ Run these in another Terminal from the project directory while serving.
 python3 examples/client.py muse-spark --stream
 ```
 
-Targets saved with `set-ram` are decimal GB and persist across restarts. In hybrid mode the cache fills on demand and contracts under memory pressure. Expect the first large Agent request to take minutes. Each process handles one request at a time. Running multiple servers can exhaust unified memory. Budget each process separately.
+Targets saved with `set-ram` are decimal GB and persist across restarts. In hybrid mode the cache fills on demand and contracts under memory pressure. Expect the first large Agent request to take minutes. Each process handles one request at a time by default. Resident Qwen3-Next and Flash Next Q4 support [continuous batching and experimental Neural Engine prefill](docs/qwen-batching.md). Running multiple servers can exhaust unified memory. Budget each process separately.
 
 | Goal | Guide |
 |---|---|

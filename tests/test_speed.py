@@ -52,3 +52,18 @@ class MeterTest(TestCase):
             self.meter.finish(2)
         self.assertEqual(self.meter.history[0]["tokens"], 1)
 
+
+    def test_pooled_decode_outlives_history_and_excludes_failed_calls(self):
+        for i in range(8):
+            self.meter.begin(0, 10)
+            self.meter.token(1, 1)
+            self.meter.token(201, 2 if i < 4 else 4)
+            self.meter.finish(8)
+        self.meter.begin(0, 1)
+        self.meter.token(1, 1)
+        self.meter.token(99, 8)
+        self.meter.finish(9, failed=True)
+        self.assertEqual(self.state()["totals"], {
+            "requests": 9, "failures": 1, "output_tokens": 1608,
+            "decode_tokens": 1600, "decode_seconds": 16, "decode_tokens_per_second": 100,
+        })

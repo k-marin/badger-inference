@@ -114,10 +114,18 @@ def main():
         action="store_true",
         help="opt into Qwen Coder 4-bit or 8-bit Metal decode, FP16 and tuned buffers for both workers",
     )
+    parser.add_argument(
+        "--compare-metal", action="store_true",
+        help="compare fused Swift baseline with local SwiftMetal expert projections",
+    )
     parser.add_argument("--prompt", default=PROMPT)
     parser.add_argument("--output", type=Path)
     parser.add_argument("--python-worker", action="store_true", help=argparse.SUPPRESS)
     args = parser.parse_args()
+    if args.compare_metal:
+        if args.profile or args.generate or args.python_worker:
+            parser.error("--compare-metal needs a standalone benchmark")
+        args.fused = True
     if args.fused:
         args.fp16 = True
         args.tune_metal = True
@@ -204,7 +212,29 @@ def main():
             command, input=json.dumps(job), text=True, env=env
         )
 
-    if args.profile:
+    mismatch = False
+    if args.compare_metal:
+        job["compareMetal"] = True
+        samples = [json.loads(line) for line in execute([BINARY]).splitlines()
+                   if line.startswith("{")]
+        results = {"swift-metal": samples}
+        if not samples or samples[0].get("metalRows") != 0:
+            raise ValueError("Missing SwiftMetal baseline. Rebuild the native binary.")
+        reference = samples[0]["tokens"]
+        print("rows   tok/s    change   token IDs vs. baseline")
+        for width in (0, 2, 4, 8):
+            runs = [r for r in samples if r["metalRows"] == width]
+            if len(runs) != args.repeats + 1 or any(len(r["tokens"]) != args.tokens for r in runs):
+                raise ValueError("Missing SwiftMetal samples or token IDs")
+            speed = (args.tokens - 1) / median(r["decode"] for r in runs[1:])
+            if width == 0:
+                baseline = speed
+            match = all(r["tokens"] == reference for r in runs)
+            mismatch |= not match
+            label = str(width) if width else "base"
+            print(f"{label:>4} {speed:7.2f} {speed / baseline - 1:+9.2%}   "
+                  f"{'match' if match else 'DIFFER'}")
+    elif args.profile:
         job["profile"] = True
         samples = [
             json.loads(line)
@@ -248,6 +278,8 @@ def main():
                 f,
                 indent=2,
             )
+    if mismatch:
+        raise SystemExit("Token mismatch in SwiftMetal comparison")
 
 
 def compare(execute, args, s, p, chat):

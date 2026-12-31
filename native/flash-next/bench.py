@@ -106,7 +106,13 @@ for i in range(int(sys.argv[2])):
             expected = source if k == "copy" else source.replace(" * 5 + 6", " * 5 + 900")
             if (a["visible"] != 384 or not expected.startswith(a["text"])
                     or (k == "edit" and " * 5 + 900" not in a["text"])):
-                raise ValueError(f"{k} output did not match the expected source prefix")
+                actual = a["text"]
+                offset = next((j for j, (left, right) in enumerate(zip(expected, actual))
+                               if left != right), min(len(expected), len(actual)))
+                reason = (f"first difference at character {offset}, "
+                          f"expected {expected[offset:offset+40]!r}, got {actual[offset:offset+40]!r}"
+                          if not expected.startswith(actual) else "text matches the source prefix")
+                raise ValueError(f"{k} failed with {a['visible']}/384 visible tokens, {reason}")
         rows.append(dict(task=k, repeat=i + 1, **a))
         print(
             k,

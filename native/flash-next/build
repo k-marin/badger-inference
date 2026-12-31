@@ -7,7 +7,7 @@ mkdir -p "$out"
 project=$(mktemp -d "$out/project.XXXXXXXX")
 cp ../Package.swift ../Package.resolved ../build "$project/"
 mkdir -p "$project/Sources/BadgerSwift"
-cp main.swift PrefixDisk.swift Rows.swift "$project/Sources/BadgerSwift/"
+cp main.swift DFlash2.swift PrefixDisk.swift Rows.swift "$project/Sources/BadgerSwift/"
 patch="$PWD/flash.patch"
 cd "$project"
 xcodebuild -resolvePackageDependencies -scheme BadgerSwift -derivedDataPath "$PWD/.build-xcode"

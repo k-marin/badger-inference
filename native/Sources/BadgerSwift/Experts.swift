@@ -1,7 +1,41 @@
 import Foundation
 import MLX
+import MLXLLM
 import MLXLMCommon
 import MLXNN
+#if canImport(SwiftMetal)
+import SwiftMetal
+#endif
+
+struct DownProjection {
+  let kernel: MLXFast.MLXFastKernel
+  let threads: Int
+
+  func callAsFunction(_ inputs: [MLXArray]) -> MLXArray {
+    kernel(inputs, grid: (threads, 1, 1), threadGroup: (64, 1, 1),
+           outputShapes: [[11, 2048]], outputDTypes: [.float16])[0]
+  }
+
+  init(bits: Int, rows: Int) throws {
+    if rows == 0 {
+      kernel = bits == 4 ? downKernel4 : downKernel
+      threads = 2048 * 11 * (bits == 4 ? 16 : 32)
+      return
+    }
+    #if canImport(SwiftMetal)
+    if let plan = AffineExpertGEMV(bits: bits, rows: 2048, columns: 512, routes: 10,
+                                  rowsPerGroup: rows) {
+      kernel = MLXFast.metalKernel(
+        name: "badger_sm_q\(bits)_r\(rows)",
+        inputNames: ["x", "ids", "w", "s", "b", "w2", "s2", "b2"], outputNames: ["y"],
+        source: plan.source)
+      threads = plan.threadCount
+      return
+    }
+    #endif
+    throw Failure.swiftMetalUnavailableOrInvalidRows
+  }
+}
 
 // One SIMD group computes both affine 8-bit projections for a row.
 // Routes 0...9 are selected by the router. Route 10 is the shared expert.
@@ -154,19 +188,22 @@ private let combine = MLXFast.metalKernel(
     """)
 
 struct ExpertLayer {
+  let projection: DownProjection
   let four: Bool
   let norm: RMSNorm
   let router: Linear
   let sharedGate: Linear
   let up: [MLXArray]
   let down: [MLXArray]
-  init(_ i: Int, _ m: [String: Module], _ w: [String: MLXArray]) throws {
+  init(_ i: Int, _ m: [String: Module], _ w: [String: MLXArray],
+       q4: DownProjection, q8: DownProjection) throws {
     let p = "model.layers.\(i)."
     guard let n = m[p + "post_attention_layernorm"] as? RMSNorm,
       let r = m[p + "mlp.gate"] as? Linear,
       let sg = m[p + "mlp.shared_expert_gate"] as? Linear
     else { throw Failure.unsupportedModel }
     let packed = w[p + "mlp.switch_mlp.gate_proj.weight"]?.shape.last == 256
+    projection = packed ? q4 : q8
     four = packed
     norm = n
     router = r
@@ -198,11 +235,30 @@ struct ExpertLayer {
     let h = (four ? fused4 : fused)(
       [x, routes[0]] + up, grid: (512 * 11 * 32, 1, 1), threadGroup: (64, 1, 1),
       outputShapes: [[11, 512]], outputDTypes: [.float16])[0]
-    let z = (four ? downKernel4 : downKernel)(
-      [h, routes[0]] + down, grid: (2048 * 11 * (four ? 16 : 32), 1, 1), threadGroup: (64, 1, 1),
-      outputShapes: [[11, 2048]], outputDTypes: [.float16])[0]
+    let z = projection([h, routes[0]] + down)
     return combine(
       [z, routes[1], r, sharedGate(x)], grid: (2048, 1, 1), threadGroup: (128, 1, 1),
       outputShapes: [[1, 1, 2048]], outputDTypes: [.float16])[0]
+  }
+}
+
+// Check the first layer with nonuniform activations, boundary IDs and the shared expert.
+func verifyProjections(_ model: Qwen3NextModel, variants: [Int]) throws {
+  let layer = try ExpertLayer(
+    0, Dictionary(uniqueKeysWithValues: model.namedModules()),
+    Dictionary(uniqueKeysWithValues: model.parameters().flattened()),
+    q4: DownProjection(bits: 4, rows: 0), q8: DownProjection(bits: 8, rows: 0))
+  let activations: [Float] = (0..<5632).map { i in
+    let value = (i * 17) % 127 - 63
+    return Float(value) / 64
+  }
+  let x = MLXArray(activations).reshaped(11, 512).asType(.float16)
+  let ids = MLXArray([UInt32(511), 0, 128, 4, 32, 10, 7, 91, 332, 465])
+  let inputs = [x, ids] + layer.down
+  let reference = layer.projection(inputs).asArray(Float.self)
+  for rows in variants where rows != 0 {
+    let candidate = try DownProjection(bits: layer.four ? 4 : 8, rows: rows)
+    let values = candidate(inputs).asArray(Float.self)
+    guard values == reference else { throw Failure.projectionMismatch }
   }
 }

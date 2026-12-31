@@ -65,6 +65,15 @@ def choose(store, profile, requested, gb, memory=None, *, optimize=False):
     # Two 16-bit vectors per KV head per token. Count sliding layers conservatively.
     kv = 4 * heads * dim * layers * (profile["input"] + profile["output"])
     resident = store.total + kv + 6 * G
+    # One full context plus recurrent state per extra decode lane. Prompt
+    # processing is limited to a single lane to bound temporary activations.
+    extra = getattr(store, "concurrency", 1) - 1
+    if extra:
+        recurrent = (cfg["num_hidden_layers"] - layers) * cfg["linear_num_value_heads"]
+        recurrent *= cfg["linear_key_head_dim"] * cfg["linear_value_head_dim"] * 4
+        resident += extra * (kv + recurrent + 256 * 2**20)
+    if getattr(store, "ane_layers", 0):
+        resident += 2 * G + store.ane_layers * 32 * 2**20
     hybrid = store.base + max(12 * G, store.total // 25, kv + 4 * G)
     if optimize:
         from .optimization import routing
@@ -84,6 +93,8 @@ def choose(store, profile, requested, gb, memory=None, *, optimize=False):
             if mode == "resident" and usable >= hybrid
             else "Free memory, increase the target or reduce context."
         )
+        if extra or getattr(store, "ane_layers", 0):
+            hint = "Free memory, increase the target, or reduce concurrency, ANE layers or context."
         raise MemoryError(
             f"{mode} needs an estimated {need / GB:.2f} GB, usable {usable / GB:.2f} GB. {hint}"
         )

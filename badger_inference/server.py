@@ -1,4 +1,4 @@
-"""One authenticated, single-flight loopback server per model."""
+"""One authenticated, loopback server per model."""
 
 import json
 import os
@@ -6,6 +6,8 @@ import secrets
 import time
 import uuid
 from http.server import BaseHTTPRequestHandler, HTTPServer
+from socketserver import ThreadingMixIn
+from threading import BoundedSemaphore, Thread
 
 import mlx.core as mx
 import psutil
@@ -327,6 +329,8 @@ def generate(ids, limit, recipients=("user",), tools=None, lookup=0, pattern=0, 
     if store.family == "inkling_mm_model":
         yield from model.generate(ids, limit, tools or {}, recipients, meter)
         return
+    batch = getattr(store, "scheduler", None)
+    speed = None if batch else meter
     started = time.monotonic()
     old = store.reads, store.hits
     track = getattr(store, "history_enabled", False)
@@ -356,10 +360,20 @@ def generate(ids, limit, recipients=("user",), tools=None, lookup=0, pattern=0, 
     visible_start = 0
     stream = None
     failed = False
-    if meter:
-        meter.begin(started, len(ids))
+    if speed:
+        speed.begin(started, len(ids))
     try:
-        if worker is not None:
+        if getattr(store, "flash_ssd", False):
+            from .ane_trials import generate as paged_generate
+            stats = {}
+            store.budget.phase = "prefill"
+            stream = paged_generate(model, ids, limit, stops, stats, model.draft,
+                                    chunk=BATCH, pulse=prefix.heartbeat)
+            target = "user"
+        elif batch:
+            stream = batch.tokens(ids, limit)
+            target = "user"
+        elif worker is not None:
             stream = worker.tokens(ids, limit, stops, lookup, pattern, **({"agent": True} if agent else {}))
             target = "user"
         elif store.family != "muse_spark":
@@ -457,8 +471,8 @@ def generate(ids, limit, recipients=("user",), tools=None, lookup=0, pattern=0, 
             result.append(i)
             if store.family == "deepseek_v4" and len(result) % 512 == 0:
                 mx.clear_cache()
-            if meter:
-                meter.token(len(result), last[0] if profile else time.monotonic())
+            if speed:
+                speed.token(len(result), last[0] if profile else time.monotonic())
             if reasoning:
                 # Count the private prefix in usage, never decode it as visible
                 # content or parse a proposed tool call from inside it.
@@ -529,14 +543,16 @@ def generate(ids, limit, recipients=("user",), tools=None, lookup=0, pattern=0, 
         failed = True
         raise
     finally:
-        if meter:
-            meter.finish(time.monotonic(), failed)
+        if speed:
+            speed.finish(time.monotonic(), failed)
         if track:
             store.tracking = False
         if ahead:
             ahead.finish()
         if stream is not None:
             stream.close()
+            if getattr(store, "flash_ssd", False):
+                log("Flash SSD decode", json.dumps(stats, sort_keys=True))
         if first is not None:
             dt, reads, hits, *costs = (end - begin for begin, end in zip(first, last))
             n = len(result) - 1
@@ -580,21 +596,22 @@ def generate(ids, limit, recipients=("user",), tools=None, lookup=0, pattern=0, 
                 wait, late, failed_reads = previous_wait
                 log(f"Expert pipeline | layers {ahead.depth} | late {ahead.late-late} "
                     f"| wait {ahead.wait_seconds-wait:.4f}s | failed {ahead.failed-failed_reads}")
-        store.budget.phase = "idle"
-        hold = getattr(store, "idle_residency", None)
-        if hold is not None and not failed and result:
-            hold.arm(time.monotonic())
-        store.budget.tick(mx.get_active_memory(), True)
-        log(
-            ("\n" if not store.budget.live else "")
-            + f"{len(result)} generated in {time.monotonic() - started:.1f}s including prompt,",
-            store.reads - old[0],
-            "expert reads,",
-            store.hits - old[1],
-            "cache hits,",
-            round(psutil.Process(worker.proc.pid if worker else None).memory_info().rss / G, 1),
-            "GiB resident",
-        )
+        if not batch:
+            store.budget.phase = "idle"
+            hold = getattr(store, "idle_residency", None)
+            if hold is not None and not failed and result:
+                hold.arm(time.monotonic())
+            store.budget.tick(mx.get_active_memory(), True)
+            log(
+                ("\n" if not store.budget.live else "")
+                + f"{len(result)} generated in {time.monotonic() - started:.1f}s including prompt,",
+                store.reads - old[0],
+                "expert reads,",
+                store.hits - old[1],
+                "cache hits,",
+                round(psutil.Process(getattr(store.budget, "worker_pid", worker.proc.pid) if worker else None).memory_info().rss / G, 1),
+                "GiB resident",
+            )
 
 
 def chat_response(body, ids, limit, recipients, tools, compact=False):
@@ -809,11 +826,52 @@ class Server(HTTPServer):
 
     def service_actions(self):
         if worker is not None and worker.proc.poll() is not None:
-            raise RuntimeError("Swift worker exited. Free memory before restarting Badger.")
+            raise RuntimeError("Inference worker exited. Free memory before restarting Badger.")
         hold = getattr(store, "idle_residency", None)
         if hold is not None and store.budget.phase == "idle":
             hold.poll(mx, time.monotonic(), log)
         store.budget.tick(mx.get_active_memory())
+
+
+class BatchServer(ThreadingMixIn, Server):
+    daemon_threads = True
+
+    def service_actions(self):
+        # The accept thread must never touch MLX or the model budget.
+        pass
+
+    def process_request(self, request, address):
+        if not self.handlers.acquire(blocking=False):
+            self.shutdown_request(request)
+            return
+        try:
+            super().process_request(request, address)
+        except Exception:
+            self.handlers.release()
+            raise
+
+    def process_request_thread(self, request, address):
+        try:
+            super().process_request_thread(request, address)
+        finally:
+            self.handlers.release()
+
+    def run_batches(self, scheduler):
+        self.handlers = BoundedSemaphore(3 * scheduler.capacity + 4)
+        listener = Thread(target=self.serve_forever, args=(0.1,), daemon=True)
+        listener.start()
+        try:
+            while listener.is_alive():
+                if not scheduler.active:
+                    scheduler.ready.wait(0.5)
+                    scheduler.ready.clear()
+                scheduler.step()
+                store.budget.phase = f"batch {len(scheduler.active)}" if scheduler.active else "idle"
+                store.budget.tick(mx.get_active_memory())
+        finally:
+            self.shutdown()
+            listener.join()
+            scheduler.close()
 
 
 class Handler(BaseHTTPRequestHandler):
@@ -826,6 +884,20 @@ class Handler(BaseHTTPRequestHandler):
         self.wfile.write(data)
 
     def do_GET(self):
+        if self.path in ("/health", "/ready"):
+            ready = worker is None or worker.proc.poll() is None
+            return self.reply(200 if ready else 503, dict(ready=ready))
+        if self.path == "/metrics":
+            if not secrets.compare_digest(self.headers.get("Authorization", "").encode(), auth):
+                return self.send_error(401)
+            if isinstance(self.server, BatchServer):
+                return self.send_error(501, "Serial engine counters only")
+            data = "".join(f"badger_{k} {v}\n" for k, v in meter.totals.items()).encode()
+            self.send_response(200)
+            self.send_header("Content-Type", "text/plain; version=0.0.4")
+            self.send_header("Content-Length", str(len(data)))
+            self.end_headers()
+            return self.wfile.write(data)
         if self.path == "/v1/models":
             return self.reply(
                 200,
@@ -837,7 +909,7 @@ class Handler(BaseHTTPRequestHandler):
         self.send_error(404)
 
     def do_POST(self):
-        if self.path != "/v1/chat/completions":
+        if self.path not in ("/v1/chat/completions", "/v1/chat/completions/count_tokens"):
             return self.send_error(404)
         if not any(
             secrets.compare_digest(self.headers.get(k, "").encode(), expected)
@@ -874,6 +946,8 @@ class Handler(BaseHTTPRequestHandler):
             ):
                 raise ValueError("badger_pattern requires Swift and an integer from 0 to 256")
             ids, recipients, tools = prepare(body, self.server.compact)
+            if self.path == "/v1/chat/completions/count_tokens":
+                return self.reply(200, dict(input_tokens=len(ids)))
             # VS Code can omit both token fields for text-only Flash Next chats.
             # A complete file plus the ATEM envelope may exceed 1024 tokens.
             full_budget = store.family in ("qwen4_exp", "deepseek_v4", "deepseek_v41", "inkling_mm_model") or (
@@ -898,20 +972,14 @@ class Handler(BaseHTTPRequestHandler):
                     log("Rejected", message)
                     raise ValueError(message)
                 raise ValueError(f"Limit is {INPUT} input and {OUTPUT} output tokens.")
-            log(
-                "Accepted",
-                len(ids),
-                "input tokens, output limit",
-                limit,
-                "tools",
-                len(tools or {}),
-            )
+            log(f"Accepted {len(ids)} input tokens, output limit {limit} tools {len(tools or {})}")
         except (KeyError, TypeError, ValueError, AttributeError) as e:
             return self.reply(400, dict(error=dict(message=str(e))))
         meta = dict(id="chatcmpl-" + uuid.uuid4().hex, model=NAME, created=int(time.time()))
         stream = body.get("stream", False)
         options = body.get("stream_options")
         include_usage = isinstance(options, dict) and options.get("include_usage") is True
+        batch = getattr(store, "scheduler", None)
         before = meter.history
 
         def send(delta, reason=None):
@@ -933,7 +1001,8 @@ class Handler(BaseHTTPRequestHandler):
                 def pulse():
                     self.wfile.write(b": processing\n\n")
 
-                store.pulse = pulse
+                if not batch:
+                    store.pulse = pulse
             answer = ""
             reason = "stop"
             msg = dict(role="assistant")
@@ -957,7 +1026,7 @@ class Handler(BaseHTTPRequestHandler):
                         send(dict(content=piece))
                     answer += piece
             msg["content"] = answer or None
-            usage = meter.usage_since(before, len(ids))
+            usage = batch.usage() if batch else meter.usage_since(before, len(ids))
             if stream:
                 send({}, reason)
                 if include_usage:
@@ -990,10 +1059,11 @@ class Handler(BaseHTTPRequestHandler):
         except (BrokenPipeError, ConnectionResetError):
             log("Client disconnected")
         except MemoryError as e:
-            if worker is None:
-                prefix.reset()
-            for page in store.budget.pages:
-                page.trim(0)
+            if not batch:
+                if worker is None:
+                    prefix.reset()
+                for page in store.budget.pages:
+                    page.trim(0)
             log(str(e))
             if not stream:
                 self.reply(503, dict(error=dict(message=str(e))))
@@ -1002,7 +1072,8 @@ class Handler(BaseHTTPRequestHandler):
                     ("data: " + json.dumps(dict(error=dict(message=str(e)))) + "\n\n").encode()
                 )
         finally:
-            store.pulse = None
+            if not batch:
+                store.pulse = None
 
 
 def start(
@@ -1049,13 +1120,21 @@ def start(
                 log("Flash Next thinking enabled", store.reasoning_effort)
     if prompt is None:
         auth = ("Bearer " + key).encode()
-        server = Server(("127.0.0.1", p["port"]), Handler)
+        concurrency = getattr(store, "concurrency", 1)
+        batched = concurrency > 1 or plan.mode == "flash-mlx"
+        server_type = BatchServer if batched else Server
+        server = server_type(("127.0.0.1", p["port"]), Handler)
         server.lookup = lookup
         server.pattern = pattern
         server.compact = compact
     if store.family == "inkling_mm_model":
         from .adapters.inkling import Inkling
         model = Inkling(store, alias, plan, BATCH, prompt is None)
+    elif getattr(store, "splash", None):
+        from .swift import SplashWorker
+
+        worker = SplashWorker(store, alias, plan, BATCH, live=prompt is None, window=INPUT + OUTPUT)
+        log("Splash Metal worker ready", store.budget.worker_pid)
     elif swift:
         from .swift import SwiftWorker
 
@@ -1095,8 +1174,35 @@ def start(
                 log("V4.1 disk cache disabled", str(exc))
         prefix.reset()
     else:
-        model = load(store, alias, plan, prompt is None)
-        prefix.reset()
+        if plan.mode in ("flash-mlx", "flash-ssd"):
+            from .adapters import flash_mlx
+            model = flash_mlx.load(store, alias, plan, prompt is None)
+            if plan.mode == "flash-ssd":
+                model.draft = None
+                if store.ane_draft:
+                    from .ane_trials import train_draft
+                    log("Training local Flash Next draft for background verification")
+                    model.draft = train_draft(chat, min_probability=0.5)
+        else:
+            model = load(store, alias, plan, prompt is None)
+        if getattr(store, "ane_layers", 0):
+            from .ane import install
+            install(model, store.ane_layers, mx, log)
+        if prompt is None and batched:
+            from mlx_lm.generate import BatchGenerator
+
+            from .batching import Scheduler
+
+            def engine():
+                return BatchGenerator(
+                    model, stop_tokens=[[t] for t in stops if t is not None],
+                    completion_batch_size=concurrency, prefill_batch_size=1,
+                    prefill_step_size=min(BATCH, 512),
+                )
+
+            store.scheduler = Scheduler(engine, concurrency, log)
+        elif plan.mode != "flash-ssd":
+            prefix.reset()
     if prompt is not None:
         try:
             ids, recipients, tools = prepare(dict(messages=[dict(role="user", content=prompt)]))
@@ -1116,7 +1222,10 @@ def start(
     meter = SpeedMeter(alias)
     log(f"Badger ready: http://127.0.0.1:{p['port']}/v1   model={alias}")
     try:
-        server.serve_forever()
+        if batched:
+            server.run_batches(store.scheduler)
+        else:
+            server.serve_forever()
     except KeyboardInterrupt:
         pass
     finally:

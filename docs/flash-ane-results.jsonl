@@ -1,0 +1,15 @@
+{"trial": "greedy", "match": true, "tokens": 64, "seconds": 1.3668, "rounds": 63, "accepted": 0, "proposed": 0, "reused": 0}
+{"trial": "always", "match": true, "tokens": 64, "seconds": 2.2608, "rounds": 52, "accepted": 11, "proposed": 51, "reused": 22}
+{"trial": "ahead", "match": true, "tokens": 64, "seconds": 1.791, "rounds": 56, "accepted": 7, "proposed": 30, "reused": 30}
+{"trial": "ahead", "match": true, "tokens": 64, "seconds": 1.7605, "rounds": 56, "accepted": 7, "proposed": 30, "reused": 30}
+{"trial": "always", "match": true, "tokens": 64, "seconds": 2.0628, "rounds": 52, "accepted": 11, "proposed": 51, "reused": 22}
+{"trial": "greedy", "match": true, "tokens": 64, "seconds": 1.371, "rounds": 63, "accepted": 0, "proposed": 0, "reused": 0}
+{"trial": "shared", "layers": 0, "prompt": 1054, "times_ms": [844.32, 841.15, 966.41, 964.59], "first_token_match": true}
+{"trial": "shared", "layers": 1, "prompt": 1054, "times_ms": [860.38, 858.54, 947.32, 956.36], "first_token_match": true}
+{"trial": "shared", "layers": 4, "prompt": 1054, "times_ms": [900.69, 905.33, 965.31, 967.56], "first_token_match": true}
+{"trial": "shared", "layers": 8, "prompt": 1054, "times_ms": [954.13, 958.57, 975.27, 988.58], "first_token_match": true}
+{"trial": "routes", "gap": 1, "match": true, "seconds": 1.4796, "rounds": 63, "accepted": 0, "proposed": 0, "reused": 0, "gates": 189, "matches": 1159, "possible": 1890, "previous_matches": 24, "prior_token_hits": 676, "prior_count": 1860, "ready": 0, "timely_hits": 0, "new_hits": 0, "new_count": 1184, "median_lead_ms": -1.019, "median_ms": 1.979}
+{"trial": "routes", "gap": 2, "match": true, "seconds": 1.4837, "rounds": 63, "accepted": 0, "proposed": 0, "reused": 0, "gates": 189, "matches": 934, "possible": 1890, "previous_matches": 67, "prior_token_hits": 550, "prior_count": 1860, "ready": 0, "timely_hits": 0, "new_hits": 0, "new_count": 1310, "median_lead_ms": -0.744, "median_ms": 1.978}
+{"trial": "routes", "gap": 3, "match": true, "seconds": 1.4778, "rounds": 63, "accepted": 0, "proposed": 0, "reused": 0, "gates": 189, "matches": 1031, "possible": 1890, "previous_matches": 31, "prior_token_hits": 661, "prior_count": 1860, "ready": 0, "timely_hits": 0, "new_hits": 0, "new_count": 1199, "median_lead_ms": -0.122, "median_ms": 1.987}
+{"trial": "routes", "gap": 4, "match": true, "seconds": 1.4834, "rounds": 63, "accepted": 0, "proposed": 0, "reused": 0, "gates": 189, "matches": 937, "possible": 1890, "previous_matches": 49, "prior_token_hits": 729, "prior_count": 1860, "ready": 189, "timely_hits": 937, "new_hits": 427, "new_count": 1131, "median_lead_ms": 0.209, "median_ms": 1.988}
+{"trial": "routes", "gap": 8, "match": true, "seconds": 1.4765, "rounds": 63, "accepted": 0, "proposed": 0, "reused": 0, "gates": 189, "matches": 714, "possible": 1890, "previous_matches": 27, "prior_token_hits": 618, "prior_count": 1860, "ready": 189, "timely_hits": 714, "new_hits": 368, "new_count": 1242, "median_lead_ms": 1.475, "median_ms": 1.981}

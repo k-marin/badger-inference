@@ -24,7 +24,27 @@ def editor_input(limit, output=WORKER_OUTPUT):
     return limit - 8192 if limit + output >= 65536 else limit
 
 
-def check_worker(ready, window, shards=0, slots=0):
+def dflash2_weights(directory):
+    import hashlib
+    import os
+
+    if os.getenv("BADGER_FLASH_FAST") == "1":
+        raise ValueError("DFlash2 requires full target verification")
+    path = directory.expanduser().resolve() / "model.safetensors"
+    if not path.is_file():
+        raise ValueError(f"Missing DFlash2 weights at {path}")
+    with path.open("rb") as stream:
+        digest = hashlib.file_digest(stream, "sha256").hexdigest()
+    if digest != "d6723f2a359eaf33ec0c95f22ae8edda896774020c552296a85e1913b4d3186f":
+        raise ValueError("Expected incoai/Qwen3.8-Flash-Next-DFlash2 revision 99c1a314")
+    return path
+
+
+def check_worker(ready, window, shards=0, slots=0, dflash2=False):
+    if dflash2:
+        if not ready.endswith(" dflash2") or slots:
+            raise ValueError("DFlash2 not confirmed. Rebuild with ./native/flash-next/build")
+        ready = ready.removesuffix(" dflash2")
     # A 64K worker remains usable for existing profiles within its limit.
     capacity = 65536 if window <= 65536 and ready.startswith("ready 65536 ") else MAX_CONTEXT
     if window > capacity:
@@ -105,7 +125,13 @@ def validate(store):
 def choose_plan(store, profile, requested, gb, usable):
     from ..planning import GB, G, Plan
 
-    if requested != "auto":
+    lanes = getattr(store, "concurrency", 1)
+    ane = getattr(store, "ane_layers", 0)
+    mlx = lanes > 1 or ane > 0
+    paged = getattr(store, "flash_ssd", False)
+    if paged and requested not in ("auto", "hybrid"):
+        raise ValueError("Flash Next SSD mode requires auto or hybrid")
+    if not paged and requested != "auto" and not (mlx and requested == "resident"):
         raise ValueError("Use --mode auto for Swift Flash Next with mapped PLE")
     # Full KV plus QSA metadata and staging, with headroom for compiled graphs.
     kv = 4 * 2 * 256 * 12 * (profile["input"] + profile["output"])
@@ -114,6 +140,31 @@ def choose_plan(store, profile, requested, gb, usable):
         raise ValueError("Expected 0 to 128 resident PLE shards")
     store.ple_ram_shards = shards
     store.ple_ram_bytes = (store.ple_bytes // 128) * shards
+    if paged:
+        if shards or mlx:
+            raise ValueError("Flash Next SSD requires one request with mapped PLE and no ANE shared layers")
+        mtp = sum(v[2] for k, v in store.index.items() if k.startswith("mtp."))
+        fixed = store.base - store.ple_bytes - mtp
+        # One transient prefill bank, compiled gates, isolated reads and MLX workspace.
+        reserve = fixed + kv + 14 * G
+        row = sum(v[3] for v in store.layouts.values())
+        store.ssd_slots = min(512, (usable - reserve) // row)
+        if store.ssd_slots < 64:
+            raise MemoryError(f"Flash Next SSD needs {(reserve + 64*row)/GB:.2f} GB for 64 slots")
+        need = reserve + store.ssd_slots * row
+        return Plan("flash-ssd", gb, need, need, usable, "MLX expert paging and mapped PLE")
+    if mlx:
+        if store.cfg["quantization"]["bits"] != 4 or shards:
+            raise ValueError("Flash Next MLX requires Q4 and zero preloaded PLE shards")
+        mtp = sum(v[2] for k, v in store.index.items() if k.startswith("mtp."))
+        need = store.total - store.ple_bytes - mtp + lanes * kv + 12 * G
+        need += (lanes - 1) * (G // 2)
+        if ane:
+            need += 2 * G + ane * 32 * 2**20
+        if usable < need:
+            raise MemoryError(f"Flash Next MLX needs {need / GB:.2f} GB, usable {usable / GB:.2f} GB. "
+                              "Reduce concurrency or context, or increase the RAM target.")
+        return Plan("flash-mlx", gb, need, need, usable, "MLX Q4 target and mapped PLE")
     if store.cfg.get("quantization", {}).get("bits") == 8:
         if shards:
             raise ValueError("Q8 reserves RAM for routed experts. Use --ple-shards 0.")

@@ -1,5 +1,137 @@
 # Flash Next benchmark
 
+## DFlash2 acceptance and Splash
+
+On 31 December 2026 the M5 Max with 128 GiB ran one server at a time using the Jundot Flash Next Q4 target and pinned DFlash2 draft. Native runs used [these flags](README.md#dflash2-history-lookup) with lookup disabled unless indicated. Splash used `./badger serve flash-next --splash` and its default automatic scheduling. Each launch ran an arithmetic warmup and `bench.py` with two or four rotations of HTML, Swift and Python, 384 tokens each. The [94 successful request records](../../docs/flash-acceptance.jsonl) include output hashes, counters and timing. Experiments changed the verification width, which can change text. The three coding tasks were capped throughput tests without correctness grading.
+
+| Configuration | Requests | Tokens/s | Tokens/round | Stream ms/round | Baseline text matches |
+|---|---:|---:|---:|---:|---:|
+| Native baseline | 12 | 140.68 | 4.22 | 30.03 | 12 |
+| Native history lookup, 16-token minimum | 12 | 145.52 | 4.22 | 29.03 | 12 |
+| Lookup and confidence exponent 1.0 | 12 | 135.96 | 4.22 | 31.07 | 0 |
+| Exponent 0.85 | 6 | 141.33 | 4.44 | 31.39 | 4 |
+| Exponent 0.55 | 6 | 138.34 | 4.52 | 32.70 | 2 |
+| Splash 1.9.3 | 12 | 190.58 | 4.75 | 24.94 | 0 |
+| Splash second launch | 6 | 188.01 | 4.72 | 25.10 | 0 |
+| Splash `--verify-rows all` | 6 | 194.69 | 4.79 | 24.59 | 0 |
+
+Pooled rates divide visible tokens after the first chunk by stream seconds. Round counts come from the native verifier or Splash’s reported speculative cycles. Milliseconds per round include streaming overhead. The 16-token lookup had zero hits on these coding prompts. The native baseline and lookup both took 1,088 rounds, so the throughput difference does not establish a coding speedup. Lowering the default exponent of 1.5 increased the number of proposals but cost extra target time. Splash checked 8.70 candidates per cycle on the first launch against Badger’s 4.46. Its [branching verifier and scheduler](../../docs/flash-splash.md#what-changes-in-speculative-decoding) make the raw acceptance percentages difficult to compare. With `--verify-rows all`, Splash limited verification to eight rows and still led on this sample. This suggests that raising Badger’s row limit alone would leave part of the gap. Separate launches and different outputs limit causal conclusions.
+
+### Copy and edit
+
+With `BADGER_BENCH_COPY=1`, the same worker ran two repetitions each of source copying and a targeted Python edit. All four outputs had to match the expected 384-token prefix including the requested change. The baseline reached 214.76 tokens/s. An initial eight-token lookup without continuation tracking reached 197.36 and frequently guessed the wrong function. It was replaced. The 16-token lookup reached 233.80 tokens/s and the target accepted 1,160 of 1,168 lookup proposals. It skipped 168 neural drafts over 194 rounds. Both variants reproduced the baseline text. The gain came from reduced drafting time on repeated text. It does not establish 200 tokens/s on general coding prompts.
+
+Splash failed the first copy check in the second automatic run. A fresh automatic run and an eight-row run both returned 384 visible tokens beginning with a Markdown code fence instead of the requested Python definition. The unchanged prefix requirement rejected both responses before the edit task ran. No failed response contributes to the timing table.
+
+## Paired Q4 routing
+
+On 31 December 2026 the 128 GiB M5 Max ran the [compact checkpoint command](README.md#recurrent-checkpoints) on the Jundot Flash Next Q4 target with DFlash2, automatic verification width, paired experts, M5 heads, a Q8 draft and draft shortlist. Each fresh server ran `bench.py OUTPUT_PREFIX 4` after an arithmetic warmup. Four rotations of HTML, Swift and Python at 384 tokens yielded twelve requests per launch. The [72 request records](../../docs/flash-q4-mix.jsonl) include text hashes and profile timings. The launch order was Base, New, New2, Base2, Route and Route2. Rates use total tokens after the first visible chunk divided by total stream time.
+
+| Variant | First launch t/s | Second launch t/s | Pooled t/s | Target ms/round |
+|---|---:|---:|---:|---:|
+| Existing paired path (Base) | 145.71 | 144.87 | 145.29 | 26.26 |
+| Precomputed mixture weights (New, removed) | 142.89 | 144.07 | 143.48 | 26.60 |
+| One routing scan and contiguous Q4 rows (Route, opt-in) | 142.19 | 142.36 | 142.28 | 26.85 |
+
+All generated text matched the corresponding baseline prompt, with 2,176 verification rounds per variant. These throughput tests did not grade the generated code. Each variant ran in its own build before the final runtime switch was added. The last two launches came after the controls, so temperature and system load may affect the comparison. The existing path remains the default.
+
+In the initial combined gate, up and down test with eight tokens, selecting ten experts per token from a pool of 25 reduced the median from 290.08 to 271.24 µs with contiguous rows. With all ten experts shared the median rose from 246.50 to 249.90 µs. Repeating the test after adding the switch gave 297.80 and 275.57 µs for partial overlap and 250.38 and 254.27 µs for full overlap. The microbenchmark excludes routing. The isolated down projection also benefited slightly from precomputed mixture weights, but moving the computation into the up kernel slowed the complete model. The [paired comparison](README.md#expert-grouping-and-draft-experiments) times both projections to capture these tradeoffs.
+
+## Recurrent checkpoints
+
+On 31 December 2026 the M5 Max with 128 GiB ran the [compact checkpoint command](README.md#recurrent-checkpoints) and Splash 1.9.3 via `./badger serve flash-next --splash`. Each set used `bench.py OUTPUT_PREFIX 2` with an arithmetic warmup and two rotations of HTML, Swift and Python capped at 384 tokens per request. Each warm set reused its server. Rates pool visible tokens after the first chunk over stream time. Native draft, verification and other times are weighted by round count. [Request timings and output hashes](../../docs/flash-delta.jsonl) include all 72 requests, including the excluded trial.
+
+| Configuration | First six t/s | Warm six t/s | Pooled t/s | Draft ms | Verify ms | Other ms |
+|---|---:|---:|---:|---:|---:|---:|
+| Previous worker | 135.54 | 134.46 | 135.00 | 2.79 | 27.64 | 0.87 |
+| Staged with compact checkpoints | 141.08 | 135.09 | 138.02 | 2.70 | 27.74 | 0.17 |
+| Splash | 161.44 | 162.55 | 162.00 | — | — | — |
+| Compact with early async replay (removed) | 132.03 | 123.84 | 127.80 | 2.92 | 29.96 | 0.18 |
+| Staged with full checkpoints, retest | 126.63 | — | 126.63 | 2.95 | 29.59 | 0.83 |
+| Previous worker, retest | 118.38 | — | 118.38 | 3.08 | 31.77 | 0.83 |
+
+The first staged-only trial (`deltaStage`, 124.41 and 113.81 t/s) overlapped a build during the warm set. The table uses the clean `deltaStage2` retest. All native requests matched the previous worker’s text for their prompt. Splash matched two of twelve. These capped responses were not graded for correctness. The baseline drift exceeded the 2.2% initial pooled gain. Compact replay stays opt-in. Native verification alone took 27.74 ms against a total budget of 21.12 ms per round at 200 tokens/s (4,596 tokens in 1,088 rounds).
+
+For eight tokens across 36 recurrent layers and 48 value heads, the seven intermediate recurrent checkpoints shrink from 756 MiB to 11.86 MiB. This excludes convolution checkpoints, the final state and the 108 MiB input state retained for replay. The packed eight-row kernel in `verify_delta.py` measured 101.19 µs before and 67.58 µs with staging and compact storage, excluding replay. Every tested output and reconstructed prefix matched bit for bit at widths one through eight with packed and separate inputs.
+
+## Grouped experts and draft bandwidth
+
+On 31 December 2026 the M5 Max with 128 GiB ran the Jundot Flash Next Q4 model and the same pinned DFlash2 draft through the Badger HTTP frontend. Splash used its 1.9.3 Metal runtime. Native Swift used `--verify-rows auto --m5-matmul heads` and paired experts unless marked grouped. Each run of `python3 native/flash-next/bench.py OUTPUT_PREFIX 2` followed an arithmetic warmup with two rotations of HTML, Swift and Python, 384 tokens per prompt, greedy decoding and thinking off. Only one server ran at a time. Warm repeats reused the same loaded process. Pooled rates sum tokens after the first visible chunk and divide by total first-to-last chunk time. [All 66 requests](../../docs/flash-m5-experts.jsonl) include output hashes and client timing.
+
+| Configuration | Tokens/s | Rounds | Draft ms/round | Verify ms/round |
+|---|---:|---:|---:|---:|
+| Native paired baseline | 127.99 | 532 | 4.84 | 28.03 |
+| Grouped tensor prototype | 103.47 | 550 | 4.79 | 34.71 |
+| Grouped tensor, split reduction | 122.28 | 512 | 4.86 | 30.92 |
+| Paired, Q8 draft | 124.38 | 526 | 4.39 | 29.89 |
+| Paired, draft shortlist | 118.95 | 548 | 3.70 | 30.75 |
+| Paired, Q8 draft and shortlist | 121.44 | 544 | 3.29 | 30.66 |
+| Same worker, warm repeat | 135.80 | 544 | 2.78 | 27.43 |
+| Q8 draft and shortlist, verification stride 2 | 123.71 | 544 | 2.97 | 30.39 |
+| Splash first launch | 195.54 | — | — | — |
+| Splash second launch | 175.72 | — | — | — |
+| Splash second launch, warm repeat | 186.59 | — | — | — |
+
+The Q8 draft and shortlist averaged 128.22 tokens/s across the initial and warm sets. Splash averaged 185.60 across its three sets. Launch conditions varied. The warm gain alone does not establish an advantage over the paired baseline. Shortlist and grouped variants changed HTML and Swift output, while the CSV output matched the baseline. These are capped throughput tests without functional grading.
+
+The split kernel combines four SIMD groups per expert tile and unpacks four Q4 values per lane. At eight rows with all routes shared the numerical test covered 80 routes across ten unique experts. Sparse tiles and the separate combine pass still make the grouped path slower on the coding prompts. For the best warm native run, 2,298 emitted tokens in 544 rounds allow 21.12 ms per round at 200 tokens/s. Verification alone took 27.43 ms. The attempted MLX fast synchronization override failed at startup because the bundled library lacked `fence_wait`. It was removed before timing stride 2. All new options remain disabled by default.
+
+## M5 tensor multiplication
+
+On 2026-12-31 the M5 Max ran the Jundot Flash Next Q4 target with native Swift DFlash2, paired experts, adaptive verification, fused draft convolution and no prefix cache. One worker ran at a time. After six short warmups each worker generated 384 tokens twice for each of the HTML, Swift and Python prompts in `bench.py`, with thinking off. Decode speed pools tokens after the first over first-to-last token times. Matching means the output token fingerprint matched the paired baseline for that prompt.
+
+| `--m5-matmul` | Decode tokens/s | Draft ms/round | Verification ms/round | Matches |
+|---|---:|---:|---:|---:|
+| Omitted | 126.77 | 4.92 | 28.14 | 6/6 |
+| `draft` | 128.42 | 4.91 | 27.70 | 6/6 |
+| `heads` | 129.66 | 4.78 | 27.53 | 6/6 |
+| `full` | 128.53 | 4.85 | 29.21 | 2/6 |
+
+The initial prototype used tensor multiplication on recurrent projections at every eligible width and reached 118.51 tokens/s. Full mode now keeps the original path for recurrent blocks under six rows. HTML and Swift outputs still differed from the baseline in full mode. The 2.3% observed gain with `heads` is small enough that launch conditions could matter. One worker launch per mode does not establish a general speedup. These runs measured throughput and token agreement only.
+
+In `python3 native/flash-next/verify_m5.py --bench`, the eight-row vocabulary projection took 6.04 ms with the original Q8 kernel and 1.51 ms with the tensor kernel. These are median isolated dispatch times on synthetic inputs. The worker also performs expert routing, recurrent updates, attention and cache operations. With `heads`, 2,298 timed tokens over 532 rounds give a 21.60 ms total round budget at 200 tokens/s. Verification alone averaged 27.53 ms.
+
+## Swift verification kernels
+
+On 2026-12-31 the M5 Max ran Jundot Flash Next Q4 with Swift DFlash2, adaptive width (`--verify-rows auto`), fused draft convolution, prefix reuse off and all ten routed experts. Each launch warmed up with six short generations, then ran the HTML, Swift and Python prompts from `bench.py` directly with thinking off and 384 output tokens each. Tokens/s pools all tokens after the first over their elapsed time. Each pass used a separate worker per configuration. The second pass reversed the order of the three repeated configurations. Only the experimental INT8 implementation changed between builds among the kernels measured here.
+
+| Additional flags | First pass t/s | Second pass t/s | Pooled t/s | Verification ms/round | Prompts matching baseline |
+|---|---:|---:|---:|---:|---:|
+| None | 126.05 | 115.78 | 120.70 | 29.62 | 6/6 |
+| `--paired-experts` | 128.41 | 121.22 | 124.71 | 28.58 | 6/6 |
+| `--wide-verify` | 125.42 | 126.84 | 126.13 | 28.80 | 2/6 |
+| Both | 126.24 | — | 126.24 | 28.54 | 1/3 |
+| Both and revised `--activations int8` | — | 109.14 | 109.14 | 34.43 | 1/3 |
+
+Pairing improved pooled throughput by 3.3%. Variation between launches exceeded that difference. The comparison used token fingerprints and did not score code quality. Wider packing changed the HTML and Swift completions. The first INT8 prototype achieved 101.15 tokens/s. Four lanes per activation group and limiting quantization to the recurrent verification projections improved that result, but the added work still cost more than it saved. All three options remain off by default.
+
+The paired Metal test matched 985,740 top-ten and 537,740 top-five FP16 activation and gate values bit for bit against the unpaired kernel. The INT8 test checked signed quantization and the affine result against a separate reference at input dimensions 2,560 and 6,144 and widths three through eight. These checks cover kernel arithmetic, not model quality.
+
+## Adaptive DFlash2 verification
+
+On 2026-12-31, one resident Swift worker on the M5 Max ran the three coding prompts from `bench.py` directly with the Jundot Flash Next Q4 chat template, thinking off, prefix reuse off, and fused draft convolution enabled for both modes. Each prompt ran twice per mode with 384 output tokens, alternating which mode ran first across prompts. Rates pool decode time after the first token. These runs measured throughput only. Token IDs were stable across repeats within each mode and differed between modes on all three prompts.
+
+| Verification | Tokens/s | Rounds | Tokens/round | Draft ms/round | Target ms/round |
+|---|---:|---:|---:|---:|---:|
+| Fixed | 117.64 | 494 | 4.65 | 5.07 | 33.93 |
+| Adaptive | 125.74 | 532 | 4.32 | 4.98 | 28.35 |
+
+A second paired run with the same protocol compared the adaptive scheduler with fixed cost estimates (`auto`) against the request-local fit (`measured`). The fit took 524 rounds versus 532 and achieved 128.88 versus 127.44 tokens/s. One Swift LRU output changed between measured repeats. The 1.1% difference is too small to establish a general speedup.
+
+At 4.32 tokens per round, 200 tokens/s requires 21.6 ms for the whole round. Target verification alone exceeds that budget.
+
+## DFlash2 on Flash Next Q4, 2026-12-31
+
+One [subscription prompt](../../docs/benchmark-template.md#subscription-prompt-test) per configuration on an M5 Max with 128 GiB on AC power. Jundot/Qwen3.8-Flash-Next-oQ4e-mtp, 95 GB target, thinking off, greedy decoding, OpenCode 1.19.6, 65,536 context and 16,384 output limit. Compact mode off on Badger. Each run started with a loaded model and zero matching prompt tokens. Both DFlash2 runs used incoai revision 99c1a314. Each app passed all six groups on round zero using the same verifier, Playwright 1.66.1 and Chromium 161.0.8219.4.
+
+| Engine | Three files (s) | Final reply (s) | Requests | Output tokens | Pooled decode (tokens/s) |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Badger MTP depth 4 | 113.62 | 128.15 | 8 | 13,705 | 127.3 |
+| Badger DFlash2 | 111.97 | 128.96 | 9 | 13,902 | 126.0 |
+| Splash 1.9.3 DFlash2 | 60.55 | 75.37 | 7 | 13,165 | 225.8 |
+
+DFlash2 completed a CSS edit at 113.34 s before verification. The three initial file writes emitted 13,466 tokens after the first tokens in 2,283 rounds (5.90 tokens per round). Drafting averaged 6.32 ms and target verification averaged 38.25 ms. MTP emitted 13,451 tokens in 2,940 rounds (4.58 per round). Wider verification consumed the gains from fewer rounds. This trial supports keeping MTP as the default. Different outputs, tool calls and engine timing boundaries limit the comparison.
+
 ## Prompt-copy verification on Flash Next Q4
 
 Local API, one worker at a time, Jundot/Qwen3.8-Flash-Next-oQ4e-mtp,
