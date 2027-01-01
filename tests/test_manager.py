@@ -7,13 +7,12 @@ import threading
 import time
 import unittest
 from concurrent.futures import ThreadPoolExecutor
-from http.server import ThreadingHTTPServer
 from unittest.mock import Mock, patch
 
-from badger_inference.manager import CHAT, HOST, Handler, Manager, launch
+from badger_inference.manager import CHAT, HOST, Handler, LoopbackServer, Manager, launch
 
 CHILD = """
-import http.server, os, json, sys
+import http.server, os, json, socketserver, sys
 from pathlib import Path
 alias=sys.argv[1]
 class Echo(http.server.BaseHTTPRequestHandler):
@@ -26,10 +25,10 @@ class Echo(http.server.BaseHTTPRequestHandler):
         self.send_header("Content-Type","text/event-stream" if stream else "application/json")
         self.end_headers()
         self.wfile.write(b"data: [DONE]\\n\\n" if stream else json.dumps(data).encode())
-s=http.server.HTTPServer(("127.0.0.1",0),Echo)
+s=socketserver.TCPServer(("127.0.0.1",0),Echo)
 ready=Path(os.environ["BADGER_MANAGER_READY"])
 tmp=ready.with_suffix(".tmp")
-tmp.write_text(json.dumps(dict(port=s.server_port,model=alias,pid=os.getpid())))
+tmp.write_text(json.dumps(dict(port=s.server_address[1],model=alias,pid=os.getpid())))
 tmp.replace(ready)
 try: s.serve_forever()
 except KeyboardInterrupt: pass
@@ -39,10 +38,10 @@ except KeyboardInterrupt: pass
 class Switching(unittest.TestCase):
     def setUp(self):
         self.manager = Manager({a: ([sys.executable, "-c", CHILD, a], {}) for a in "ab"}, 60)
-        self.addCleanup(self.manager.stop)
+        self.addCleanup(self.manager.shutdown)
         self.ports = {}
         for alias in "ab":
-            s = self.enterContext(ThreadingHTTPServer((HOST, 0), Handler))
+            s = self.enterContext(LoopbackServer((HOST, 0), Handler))
             s.manager, s.alias, s.key = self.manager, alias, alias.encode()
             self.ports[alias] = s.server_port
             threading.Thread(target=s.serve_forever, args=(.01,), daemon=True).start()
@@ -105,6 +104,33 @@ class Switching(unittest.TestCase):
             self.assertEqual(first.result()[0], 200)
             self.assertEqual(second.result()[0], 200)
             self.assertEqual(self.manager.alias, "b")
+
+    def test_shutdown_during_worker_start(self):
+        started = threading.Event()
+        self.manager.commands["a"] = ([sys.executable, "-c", "import time; time.sleep(30)"], {})
+        original = self.manager.closing.wait
+
+        def wait(timeout):
+            started.set()
+            return original(timeout)
+
+        with patch.object(self.manager.closing, "wait", wait), ThreadPoolExecutor(1) as pool:
+            request = pool.submit(self.request, "a")
+            try:
+                self.assertTrue(started.wait(3))
+                worker = self.manager.proc
+            finally:
+                self.manager.shutdown()
+            self.assertEqual(request.result(timeout=3)[0], 503)
+            self.assertIsNotNone(worker.poll())
+            self.assertIsNone(self.manager.proc)
+            self.assertIsNone(self.manager.alias)
+            self.assertIsNone(self.manager.port)
+
+    def test_loopback_bind_does_not_require_dns(self):
+        with patch("socket.getfqdn", side_effect=AssertionError("unexpected DNS lookup")):
+            with LoopbackServer((HOST, 0), Handler) as server:
+                self.assertEqual((server.server_name, server.server_port), server.server_address)
 
     def test_failed_start_releases_slot(self):
         self.manager.commands["a"] = ([sys.executable, "-c", "exit(1)"], {})

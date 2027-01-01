@@ -12,6 +12,7 @@ import time
 from contextlib import ExitStack
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
+from socketserver import TCPServer
 
 from .config import HOME, resolve_alias
 from .vscode import token
@@ -38,6 +39,14 @@ def launch(alias, options):
     return cmd + args, env
 
 
+class LoopbackServer(ThreadingHTTPServer):
+    def server_bind(self):
+        # The manager always binds a numeric loopback address. Avoid reverse DNS
+        # during startup, which can block for seconds per profile on offline hosts.
+        TCPServer.server_bind(self)
+        self.server_name, self.server_port = self.server_address
+
+
 class Manager:
     def __init__(self, commands, idle):
         self.commands = commands
@@ -47,7 +56,15 @@ class Manager:
         self.proc = self.alias = self.port = None
         self.last = time.monotonic()
 
+    def shutdown(self):
+        self.closing.set()
+        self.stop()
+
     def stop(self):
+        with self.lock:
+            self._stop_locked()
+
+    def _stop_locked(self):
         proc = self.proc
         if proc is None:
             return
@@ -72,7 +89,7 @@ class Manager:
             try:
                 if self.proc and (self.proc.poll() is not None or
                                   (self.idle and time.monotonic() - self.last >= self.idle)):
-                    self.stop()
+                    self._stop_locked()
             finally:
                 self.lock.release()
 
@@ -80,7 +97,7 @@ class Manager:
         if self.alias == alias and self.proc.poll() is None and self.port:
             return
         cmd, extra = self.commands[alias]
-        self.stop()
+        self._stop_locked()
         print("Loading", alias, flush=True)
         self.key = secrets.token_hex(32)
         with tempfile.TemporaryDirectory() as folder:
@@ -103,7 +120,7 @@ class Manager:
                     raise RuntimeError("Unexpected Badger worker identity")
                 self.port = state["port"]
             except BaseException:
-                self.stop()
+                self._stop_locked()
                 raise
 
 
@@ -231,7 +248,7 @@ def serve(profiles, idle_minutes):
     with ExitStack() as stack:
         servers = []
         for alias, profile in profiles.items():
-            server = stack.enter_context(ThreadingHTTPServer((HOST, profile["port"]), Handler))
+            server = stack.enter_context(LoopbackServer((HOST, profile["port"]), Handler))
             server.alias, server.manager, server.key = alias, manager, token(alias).encode()
             servers.append(server)
         signal.signal(signal.SIGTERM, lambda *_: manager.closing.set())
@@ -244,6 +261,4 @@ def serve(profiles, idle_minutes):
         except KeyboardInterrupt:
             pass
         finally:
-            manager.closing.set()
-            with manager.lock:
-                manager.stop()
+            manager.shutdown()
