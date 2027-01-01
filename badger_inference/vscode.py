@@ -81,7 +81,7 @@ def register(alias, p, tools, remove=False, dry=False, path=CODE, *, family=None
     else:
         key = "preview" if dry else token(alias)
         max_input = p["input"]
-        if family == "qwen4_exp":
+        if family in ("qwen4_exp", "qwen4_moe"):
             from .adapters.flash_next import editor_input
 
             max_input = editor_input(max_input, p["output"])

@@ -1,4 +1,4 @@
-"""Flash Next target-only inference with per-request QSA and PLE state."""
+"""Mapped PLE for Flash Next and Qwen4-35B text inference."""
 
 import json
 from pathlib import Path
@@ -19,13 +19,17 @@ def manifest(store):
         entry["row_count"] = entry["weight"]["shape"][0]
         start += entry["row_count"]
         shards.append(entry)
-    return dict(version=2, source_root=str(store.root), row_width=160, shards=shards,
+    width = 128 if getattr(store, "family", None) == "qwen4_moe" else 160
+    return dict(version=2, source_root=str(store.root), row_width=width, shards=shards,
                 quantization=dict(bits=4, group_size=32, mode="affine"))
 
 
 def build(store):
     import mlx.nn as nn
-    from mlx_vlm.models.qwen4_exp.config import ModelConfig
+    if store.family == "qwen4_moe":
+        from mlx_vlm.models.qwen4_moe.config import ModelConfig
+    else:
+        from mlx_vlm.models.qwen4_exp.config import ModelConfig
     from mlx_vlm.models.qwen4_exp.language import LanguageModel
 
     cfg = ModelConfig.from_dict(store.cfg)
@@ -85,14 +89,22 @@ def load(store, alias, plan, live):
     model.eval()
     mx.eval(model.parameters())
     size = sum(w.nbytes for _, w in weights)
+    target = Target(model)
+    target.keep_anchor = store.family == "qwen4_moe" and plan.gb >= 48
+    depth = getattr(store, "mtp_depth", 0)
+    if store.family == "qwen4_moe" and depth:
+        from .qwen4_moe import load_draft
+        target.native_fast = getattr(store, "native_fast", False)
+        target.agent_resume = target.native_fast and plan.gb >= 64
+        target.draft, extra = load_draft(store, model, depth)
+        size += extra
     store.budget = ResidentBudget(alias, plan.gb, size, live)
     if paged:
         store.budget.mode = "flash-ssd"
         store.budget.flash_settings = dict(slots=store.ssd_slots, gap=store.ane_prefetch,
                                            draft=getattr(store, "ane_draft", False))
     store.budget.tick()
-    log(f"Flash Next MLX target {size / 1e9:.2f} GB, PLE mapped, MTP disabled")
-    target = Target(model)
+    log(f"{store.family} MLX target {size / 1e9:.2f} GB, PLE mapped, MTP depth {depth}")
     if paged:
         from .flash_ssd import Pager
         target.pager = Pager(store, model)

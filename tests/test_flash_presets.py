@@ -110,7 +110,7 @@ class FlashPresetTests(unittest.TestCase):
     def test_conflicts(self):
         cli = parser()
         for name, flags in (("normal", ["--dflash2", "/draft"]), ("normal", ["--mtp-depth", "2"]),
-                            ("fast", ["--splash"]), ("fast", ["--ane-prefetch", "0"]),
+                            ("fast", ["--ane-prefetch", "0"]),
                             ("fast", ["--max-concurrent-requests", "2"]),
                             ("fastest", ["--m5-matmul", "full"]), ("fastest", ["--verify-rows", "all"]),
                             ("fastest", ["--mtp-depth", "0"]), ("fastest", ["--optimize", "off"])):

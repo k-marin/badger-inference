@@ -25,7 +25,7 @@ The option also works with `./badger run Jundot-Qwen3.8-Flash-Next-oQ4e-mtp "Wri
 
 Add `--verify-rows auto` to use adaptive Swift verification. A Metal kernel scores the draft path and returns confidence estimates with the token IDs. The worker selects a prefix of two to seven proposals, capped by the remaining output budget, using timings measured on an M5 Max. It also enables fused draft convolution unless you set `BADGER_DFLASH_FUSED=0`. The target still checks every selected proposal with all ten experts. Different block sizes can change floating-point results and generated text. Omit the flag or pass `--verify-rows all` for fixed width. See the [coding benchmark](RESULTS.md#adaptive-dflash2-verification).
 
-For an experimental request-local scheduler, use `--verify-rows measured` with Swift DFlash2. It starts from the same timing estimates as `auto`, then fits round duration against width and adjusts confidence with observed matches up to the first rejection. Timing noise can change the selected width and generated output across runs. With Splash, use its own `--verify-rows auto` for measured costs.
+For an experimental request-local scheduler, use `--verify-rows measured` with Swift DFlash2. It starts from the same timing estimates as `auto`, then fits round duration against width and adjusts confidence with observed matches up to the first rejection. Timing noise can change the selected width and generated output across runs.
 
 ### Profiling GPU stages on Flash Next Q4
 
@@ -249,7 +249,7 @@ BADGER_COMPACT_DELTA=1 BADGER_COMPACT_THREE=1 \
   --verify-rows auto --paired-experts --m5-matmul heads --draft-q8 --draft-shortlist
 ```
 
-For the [latest comparison with Splash](RESULTS.md#aligned-column-reads-on-flash-next-q4), also set `BADGER_WIDE_SHORTLIST=1`. The column kernel reads sixteen Q4 weights per aligned load. The wider list can change output text and stays optional.
+For the [aligned column measurements](RESULTS.md#aligned-column-reads-on-flash-next-q4), also set `BADGER_WIDE_SHORTLIST=1`. The column kernel reads sixteen Q4 weights per aligned load. The wider list can change output text and stays optional.
 
 The following experimental environment variables accept `0` or `1`. They default to off except for the three-row threshold under the conditions below.
 
@@ -387,7 +387,7 @@ BADGER_DFLASH_LOOKUP=1 BADGER_COMPACT_DELTA=1 BADGER_PROFILE=1 ./badger serve Ju
 
 The worker indexes only this request’s prompt and target-confirmed output. Without blending, a match of at least 16 tokens (24 with trimming, reranking or fewer experts) with a complete continuation can skip the neural draft for that round. The target verifies each proposed token as usual. After a mismatch the worker follows the target correction. A poor match suspends lookup for three rounds. The worker batches draft cache updates for up to 16 rounds and flushes pending features before the next neural draft or prefix snapshot. Profile logs include lookup attempts and accepted tokens. Omit `BADGER_DFLASH_LOOKUP` to disable the index. `BADGER_FLASH_COPY=0` disables both this path and MTP copying.
 
-For experiments with `--verify-rows auto` or `measured`, `BADGER_DFLASH_POWER` sets the exponent applied to draft probabilities before estimating acceptance. The range is 0.5 to 2.0. Lower values favor longer blocks. Keep the default 1.5 for the measured coding workload. Changing block widths can change text through floating-point rounding. See [throughput and acceptance results](RESULTS.md#dflash2-acceptance-and-splash).
+For experiments with `--verify-rows auto` or `measured`, `BADGER_DFLASH_POWER` sets the exponent applied to draft probabilities before estimating acceptance. The range is 0.5 to 2.0. Lower values favor longer blocks. Keep the default 1.5 for the measured coding workload. Changing block widths can change text through floating-point rounding. See [throughput and acceptance results](RESULTS.md#dflash2-acceptance).
 
 ### Recurrent checkpoints
 
@@ -428,7 +428,7 @@ These options require native Swift Q4 DFlash2 with grouped routing. The worker c
 | `--wide-verify` | Extends the packed recurrent input projection from five to eight rows. This can change rounding and output tokens. |
 | `--activations int8` | Quantizes input activations in groups of 64 for eligible Q8 recurrent projections during verification. The output projection supports three through eight rows. The input projection uses the packed width limit. Products accumulate in INT32 before affine correction. The draft, prefill, routed experts and vocabulary projection retain their original precision. Output can change. |
 
-The INT8 path uses ordinary Metal arithmetic. It does not use M5 tensor operations. With Splash use `--activations auto` for its separate prefill implementation. See the [kernel measurements](RESULTS.md#swift-verification-kernels).
+The INT8 path uses ordinary Metal arithmetic. It does not use M5 tensor operations. See the [kernel measurements](RESULTS.md#swift-verification-kernels).
 
 Run `python3 native/flash-next/verify_int8.py` with MLX and NumPy to compare quantization and affine projections against a CPU reference. Run `verify_routes.py --kernels PATH` with the patched `Qwen4ExpKernels.swift` to check paired gate and up outputs.
 
@@ -491,7 +491,7 @@ The draft can miss uncommon identifiers or non-English text more frequently. The
 
 The target exposes the mean residual stream after layers 5, 15, 25, 35 and 45 (zero-based). The BF16 draft keeps 2,048 committed positions, uses noncausal attention over the anchor and seven mask rows, and selects a greedy path from 16 candidates per position. The target checks the selected rows together using all ten routed experts. On disagreement it discards the speculative suffix and supplies its own next token. Target and draft state are restored together at live prompt and generation checkpoints. Disk prefix reuse, intermediate prefill checkpoints and adaptive MTP are disabled in this mode. DFlash2 history lookup is optional.
 
-Use one request at a time with Swift Q4 auto placement. Explicit MTP depth, approximate verification, ANE, MLX batching and SSD expert paging are incompatible. This implementation does not use Splash at runtime.
+Use one request at a time with Swift Q4 auto placement. Explicit MTP depth, approximate verification, ANE, MLX batching and SSD expert paging are incompatible.
 
 ## Q8 with SSD expert paging
 

@@ -370,13 +370,23 @@ def generate(ids, limit, recipients=("user",), tools=None, lookup=0, pattern=0,
     result = []
     # Detect Flash Next XML even in chats with no tools. Never leak a
     # fabricated workspace operation as a successful text response.
-    native = store.family == "qwen4_exp" or (store.family == "qwen3_next" and bool(tools))
+    native = store.family in qwen.FLASH_FAMILIES or (store.family == "qwen3_next" and bool(tools))
     file_tools = {name for name, _, _ in protocol.creation_schemas(tools)} if (
         store.family == "deepseek_v41" and agent and tools
     ) else set()
     required = native and recipients == ("required",)
     pending = required
-    reasoning = store.family == "qwen4_exp" and getattr(store, "reasoning_effort", None) and not required
+    # Qwen4-35B registers the XML wrappers as special tokens. Retain them
+    # for schema validation and avoid re-decoding long file bodies per token.
+    q4_xml = store.family == "qwen4_moe"
+    close_id = tok.token_to_id(qwen.CLOSE) if q4_xml else None
+    decoder = None
+    if q4_xml and isinstance(tok, Tokenizer):
+        from tokenizers.decoders import DecodeStream
+
+        decoder = DecodeStream(skip_special_tokens=False)
+    partial = ""
+    reasoning = store.family in qwen.FLASH_FAMILIES and getattr(store, "reasoning_effort", None) and not required
     reasoning_end = tok.token_to_id("</think>") if reasoning else None
     visible_start = 0
     stream = None
@@ -390,6 +400,14 @@ def generate(ids, limit, recipients=("user",), tools=None, lookup=0, pattern=0,
             store.budget.phase = "prefill"
             stream = paged_generate(model, ids, limit, stops, stats, model.draft,
                                     chunk=BATCH, pulse=prefix.heartbeat)
+            target = "user"
+        elif store.family == "qwen4_moe" and worker is None:
+            from .adapters.qwen4_moe import tokens as qwen4_tokens
+
+            stream = qwen4_tokens(
+                model, ids, limit, store.mtp_depth, BATCH, prefix.heartbeat,
+                speed.current if speed else None, agent=agent,
+            )
             target = "user"
         elif batch:
             stream = batch.tokens(ids, limit)
@@ -491,6 +509,8 @@ def generate(ids, limit, recipients=("user",), tools=None, lookup=0, pattern=0,
             if i is None or i in stops:
                 if reasoning:
                     raise ValueError("Flash Next ended before closing its reasoning block")
+                if pending and native:
+                    raise qwen.InvalidCall("Incomplete tool request")
                 if target != "user" or pending:
                     raise ValueError("Incomplete tool request")
                 return
@@ -513,20 +533,42 @@ def generate(ids, limit, recipients=("user",), tools=None, lookup=0, pattern=0,
                 elif len(result) % 256 == 0 and getattr(store, "pulse", None):
                     store.pulse()
                 continue
+            if pending and close_id is not None and i != close_id:
+                continue
+            if decoder is not None and not pending:
+                chunk = decoder.step(tok, i)
+                if not chunk:
+                    continue
+                chunk = partial + chunk
+                partial = ""
+                if qwen.OPEN not in chunk:
+                    # Only the suffix can start a delimiter. A full opener
+                    # falls through for line-start and code-fence checks.
+                    visible = qwen.split(chunk)[0] if "<" in chunk else chunk
+                    partial = chunk[len(visible):]
+                    if visible:
+                        emitted += visible
+                        yield visible
+                    continue
             # Once inside XML there is no text to stream. Decode the entire
             # payload only when the closing marker can be complete. The
             # marker is ASCII, at most one byte per fallback token.
             if (
-                worker is not None
+                worker is not None and not q4_xml
                 and pending
                 and qwen.CLOSE
                 not in tok.decode(result[-(len(qwen.CLOSE) + 1) :], skip_special_tokens=True)
             ):
                 continue
-            text = tok.decode(result[visible_start:] if visible_start else result, skip_special_tokens=True)
+            text = tok.decode(result[visible_start:] if visible_start else result, skip_special_tokens=not q4_xml)
             if native:
-                visible, call = qwen.split((qwen.OPEN if required else "") + text)
+                visible, call = qwen.split(
+                    (qwen.OPEN if required else "") + text,
+                    guard_inline=q4_xml and bool(tools),
+                )
                 pending = call is not None
+                if decoder is not None and not pending:
+                    partial = text[len(visible):]
                 if pending and not tools:
                     raise qwen.InvalidCall("No functions available")
                 if pending and qwen.CLOSE in call:
@@ -571,6 +613,8 @@ def generate(ids, limit, recipients=("user",), tools=None, lookup=0, pattern=0,
                         return
             if step + 1 < limit and stream is None:
                 scores = prefix.feed([i])
+        if pending and native:
+            raise qwen.InvalidCall("Tool request exceeded output budget")
         if target != "user" or pending:
             raise ValueError("Tool request exceeded output budget")
         yield None
@@ -706,7 +750,7 @@ def chat_response(body, ids, limit, recipients, tools, compact=False):
     # A client retry would replay the same greedy output. Retry locally with
     # explicit tool guidance. Flash can stream progress before the XML
     # even with thinking off. Only a dispatched tool may have side effects.
-    retry_after_status = store.family == "qwen4_exp" and bool(tools)
+    retry_after_status = store.family in qwen.FLASH_FAMILIES and bool(tools)
     dispatched = False
     sent = False
     guarded = compact and bool(tools) and store.family in qwen.FAMILIES and recipients == ("auto",)
@@ -721,7 +765,7 @@ def chat_response(body, ids, limit, recipients, tools, compact=False):
                 body.get("badger_lookup", 0),
                 body.get("badger_pattern", 0),
                 file_path=step.path if step else "",
-                agent=compact and bool(tools) and store.family == "qwen4_exp",
+                agent=compact and bool(tools) and store.family in qwen.FLASH_FAMILIES,
             )
             if store.family == "muse_spark" and tools:
                 pieces = protocol.checked_reply(body, tools, pieces)
@@ -823,7 +867,7 @@ def prepare(body, compact=False, *, retry=False):
         return ids, recipients, tools
     if store.family in qwen.FAMILIES:
         return qwen.prepare(
-            chat, body, compact=compact, retry=retry, flash=store.family == "qwen4_exp",
+            chat, body, compact=compact, retry=retry, flash=store.family in qwen.FLASH_FAMILIES,
             effort=getattr(store, "reasoning_effort", None),
         )
     if store.family == "muse_spark":
@@ -1017,11 +1061,11 @@ class Handler(BaseHTTPRequestHandler):
                 return self.reply(200, dict(input_tokens=len(ids)))
             # VS Code can omit both token fields for text-only Flash Next chats.
             # A complete file plus the ATEM envelope may exceed 1024 tokens.
-            full_budget = store.family in ("qwen4_exp", "deepseek_v4", "deepseek_v41", "inkling_mm_model") or (
+            full_budget = store.family in (*qwen.FLASH_FAMILIES, "deepseek_v4", "deepseek_v41", "inkling_mm_model") or (
                 tools and (worker is not None or store.family == "muse_spark")
             )
             default_limit = OUTPUT if full_budget else min(1024, OUTPUT)
-            if (store.family == "qwen4_exp" and getattr(store, "reasoning_effort", None)
+            if (store.family in qwen.FLASH_FAMILIES and getattr(store, "reasoning_effort", None)
                     and not (body.get("max_completion_tokens") or body.get("max_tokens"))):
                 from .adapters.flash_next import MAX_OUTPUT
                 default_limit = min(MAX_OUTPUT, INPUT + OUTPUT - len(ids))
@@ -1029,7 +1073,7 @@ class Handler(BaseHTTPRequestHandler):
                 body.get("max_completion_tokens") or body.get("max_tokens") or default_limit
             )
             if not 1 <= limit <= max(OUTPUT, default_limit) or len(ids) > INPUT:
-                if store.family == "qwen4_exp":
+                if store.family in qwen.FLASH_FAMILIES:
                     message = (
                         f"Flash Next received {len(ids)} input tokens after formatting "
                         f"and a request for {limit} output tokens. "
@@ -1160,7 +1204,8 @@ def start(
     global worker, meter, NAME, INPUT, OUTPUT, BATCH, store, model, tok, stops, chat, auth
     NAME, INPUT, OUTPUT, BATCH = alias, p["input"], p["output"], p["batch"]
     store = checkpoint
-    tok = Tokenizer.from_file(str(store.root / "tokenizer.json"))
+    tokenizer_root = getattr(store, "tokenizer_root", store.root)
+    tok = Tokenizer.from_file(str(tokenizer_root / "tokenizer.json"))
     if store.family == "muse_spark":
         stops = {
             200001,
@@ -1174,12 +1219,12 @@ def start(
         from transformers import AutoTokenizer
 
         chat = AutoTokenizer.from_pretrained(
-            str(store.root), local_files_only=True, trust_remote_code=False
+            str(tokenizer_root), local_files_only=True, trust_remote_code=False
         )
         eos = store.cfg.get("text_config", store.cfg).get("eos_token_id", chat.eos_token_id)
         stops = set(eos if isinstance(eos, list) else [eos])
         stops.add(chat.eos_token_id)
-        if store.family == "qwen4_exp":
+        if store.family in qwen.FLASH_FAMILIES:
             stops.update(store.cfg["eos_token_id"])
             if getattr(store, "reasoning_effort", None):
                 if tok.token_to_id("</think>") is None or tok.token_to_id("</think>") in stops:
@@ -1192,7 +1237,7 @@ def start(
             key = os.environ.pop("BADGER_MANAGER_KEY")
         auth = ("Bearer " + key).encode()
         concurrency = getattr(store, "concurrency", 1)
-        batched = concurrency > 1 or plan.mode == "flash-mlx"
+        batched = concurrency > 1 or (plan.mode == "flash-mlx" and store.family != "qwen4_moe")
         server_type = BatchServer if batched else Server
         server = server_type(("127.0.0.1", p["port"]), Handler)
         server.lookup = lookup
@@ -1201,11 +1246,6 @@ def start(
     if store.family == "inkling_mm_model":
         from .adapters.inkling import Inkling
         model = Inkling(store, alias, plan, BATCH, prompt is None)
-    elif getattr(store, "splash", None):
-        from .swift import SplashWorker
-
-        worker = SplashWorker(store, alias, plan, BATCH, live=prompt is None, window=INPUT + OUTPUT)
-        log("Splash Metal worker ready", store.budget.worker_pid)
     elif swift:
         from .swift import SwiftWorker
 

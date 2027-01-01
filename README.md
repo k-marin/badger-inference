@@ -135,30 +135,46 @@ flowchart LR
     H --> F
 ```
 
-The pinned environment supports experimental [standalone DeepSeek V4.1](docs/configuration.md#deepseek-v41-backends) and Inkling. V4.1 DSpark uses the embedded draft weights, Badger’s SSD pager and MLX-VLM. The oMLX model folder is an optional discovery source. See [standalone DSpark setup and measurements](docs/standalone-dspark.md).
+**Badger runs local inference through its own model adapters.** Each model has a native execution path and its own draft settings.
+
+| Model | What `--preset fast` runs | Draft weights |
+|---|---|---|
+| [Qwen4-35B-A3B oQ4e](docs/qwen4-35b.md) | Badger’s MLX/MLX-VLM decoder with a Metal draft projection and verified copying | MTP included in the checkpoint |
+| [Qwen3.8 Flash Next Q4](docs/flash-presets.md) | Badger’s Swift and Metal worker with all ten experts | Separate [IncoAI DFlash2 weights](docs/flash-presets.md#setup), packed to Q8 locally |
+
+For a registered Qwen4 alias, run `./badger serve qwen4-35b-q4 --preset fast --vscode`. Use `--preset normal` for the baseline. Flash Next also supports an approximate `fastest` preset.
+
+The environment also supports experimental [standalone DeepSeek V4.1](docs/configuration.md#deepseek-v41-backends) and Inkling. V4.1 DSpark uses the embedded draft weights, Badger’s SSD pager and MLX-VLM. The oMLX model folder is an optional discovery source. See [standalone DSpark setup and measurements](docs/standalone-dspark.md).
 
 ## Benchmarks | Badger, oMLX and Splash
 
-### Native Flash Next Q4 performance
+Each engine runs in its own process with its own inference backend. Compare results within a table. The [subscription prompt](docs/benchmark-pricing-page.txt) asks the agent to create three files and pass six offline Playwright checks. Wall time includes model inference, editor tools, approvals and repairs.
 
-**Native Badger reached 191.39 tokens/s and passed all six browser checks on the first attempt** in an OpenCode subscription test with Jundot Qwen3.8 Flash Next Q4. Splash finished that task about 24 seconds sooner. In a separate run, Badger finished first despite decoding more slowly because it generated 1,811 fewer tokens.
+### Qwen4-35B-A3B oQ4e in VS Code
 
-These are historical paired tests on an M5 Max with 128 GiB. We tested oMLX in VS Code and Splash in OpenCode. Compare engines within a row. Client overhead, model settings and builds differ between experiments. Decode speed measures generation. Task time also includes prompt processing, tools and any repairs.
+One [three-engine trial](docs/qwen4-35b.md#vs-code-pricing-page-trial-before-native-copy-optimization) on the same M5 Max with 128 GiB, using the same checkpoint and thinking off. Each engine started warm with no matching prompt cached.
 
-### OpenCode subscription prompt
+| Engine | Decode tokens/s | Three files | Wall time | Result |
+|---|---:|---:|---:|---|
+| Badger MLX, MTP 3 | 73.6 | 194 s | 287 s | Passed on first attempt |
+| Splash 1.9.3, DFlash2 | ~362 | 62 s | 90 s | Passed after one repair |
+| oMLX 0.8.7, MTP 3 and copy | ~158 | 79 s | 188 s to stop | Failed three checks, no valid repair |
 
-The [pricing page task](docs/benchmark-pricing-page.txt) requires three files and six offline Playwright checks. Both engines used a 95 GB memory budget, DFlash2, compact mode and thinking off. Each row shows one pair of runs. Times end at the final response. Both engines passed all checks in each pair shown.
+This trial predates Badger Fast for Qwen4. All chats started with manual permissions. Splash and oMLX switched to Allow All during their runs, so approval time varied. The oMLX stop time measures an incomplete attempt.
 
-| Native Badger configuration | Badger tokens/s | Splash 1.9.3 tokens/s | Badger time | Splash time | Repairs, Badger / Splash |
-|---|---:|---:|---:|---:|---:|
-| [Eight verification rows](native/flash-next/RESULTS.md#agent-turns-and-repeated-code) | **191.39** | 212.69 | 101.56 s | **77.66 s** | 0 / 1 |
-| [History-assisted drafting](native/flash-next/RESULTS.md#history-assisted-verification) | **191.10** | 199.52 | **79.50 s** | 82.12 s | 1 / 1 |
-| [Optimized Q4 projections](native/flash-next/RESULTS.md#subscription-comparison-after-the-kernel-change) | 172.98 | 210.95 | 103.58 s | **94.66 s** | 0 / 0 |
-| [Experimental branch fallback](native/flash-next/RESULTS.md#subscription-test-with-compact-branch-fallback) | 186.66 | 216.06 | 106.49 s | **78.30 s** | 1 / 0 |
+In a [later two-engine trial](docs/qwen4-35b.md#native-fast-vs-standalone-splash) both chats started with Allow All. Badger Fast decoded at 76.6 tokens/s and stopped after two files in 240 s. Splash decoded at about 347.4 tokens/s and passed after one repair in 79 s. This trial predates the parser and cache fixes. No oMLX run was part of that pair.
 
-These experimental Swift runs used approximate verification with ten experts on the first row and five on later rows. This can change output. A separate [16-row experiment](native/flash-next/RESULTS.md#agent-turns-and-repeated-code) reached 188.17 tokens/s but failed billing persistence after two repairs. For all ten experts throughout, choose [`--preset fast`](docs/flash-presets.md#setup). Its performance may differ.
+### Qwen3.8 Flash Next Q4 in OpenCode
 
-**Which backend generated the tokens?** In a separate [OpenCode backend comparison](docs/flash-splash.md#measurements-on-31-december-2026), standalone Splash reached 225.8 tokens/s and finished in 75.37 s. Badger using Splash Metal reached 229.1 and 227.5 tokens/s, finishing in 66.64 and 78.98 s. Those two runs used Splash for inference. The table above measures Badger’s own Swift and Metal worker against Splash.
+[Badger’s Swift and Metal worker](native/flash-next/RESULTS.md#agent-turns-and-repeated-code) reached **191.39 tokens/s** and passed all checks in 101.56 s. [History-assisted verification](native/flash-next/RESULTS.md#history-assisted-verification) reached **191.10 tokens/s** and passed after one repair in 79.50 s. These experiments used ten experts on the first row and five on later rows. This approximation can change output. Use [`--preset fast`](docs/flash-presets.md#setup) to retain all ten experts.
+
+A [separate OpenCode comparison](docs/flash-splash.md#measurements-on-31-december-2026) used the same checkpoint, client and verifier with thinking off and Badger compact mode off. All three configurations passed without repairs.
+
+| Engine and draft | Decode tokens/s | Wall time |
+|---|---:|---:|
+| Badger Swift MTP 4 | 127.3 | 128.15 s |
+| Badger Swift DFlash2 | 126.0 | 128.96 s |
+| Standalone Splash 1.9.3 DFlash2 | 225.8 | 75.37 s |
 
 ### VS Code Agent coding suite
 
@@ -221,7 +237,7 @@ For large Muse checkpoints, the [native reader and verified edit guide](native/m
 
 ## Flash Next Q4 launch presets
 
-Run `./badger presets` to list the modes. **On M5, use `fast` for full-expert coding** once you have the separate DFlash2 checkpoint. Use `normal` with the built-in draft. The Q8 draft in `fast` leaves the main model at Q4. These presets apply only to Flash Next Q4. Choose one server command at a time.
+Run `./badger presets` to list the modes. **On M5, use `fast` for full-expert coding** once you have the separate DFlash2 checkpoint. Use `normal` with the built-in draft. The Q8 draft in `fast` leaves the main model at Q4. The commands in this table apply to Flash Next Q4. Choose one server command at a time.
 
 | Command | When to use it |
 |---|---|
@@ -230,8 +246,6 @@ Run `./badger presets` to list the modes. **On M5, use `fast` for full-expert co
 | `./badger serve Jundot-Qwen3.8-Flash-Next-oQ4e-mtp --preset fastest --vscode` | M5 with DFlash2 Q8 and five experts on later rows. **Approximate. Output can change.** |
 
 The [launch guide and optimization notes](docs/flash-presets.md) cover setup, memory, measurements and experimental options. The same `--preset` names work with `plan` and `run`. Omitting the option preserves the existing defaults and manual flags.
-
-For Flash Next Q4, `./badger serve Jundot-Qwen3.8-Flash-Next-oQ4e-mtp --splash` selects the optional [Splash Metal backend](docs/flash-splash.md) with Badger compact mode. It needs the local 1.9.3 release and draft. Add `--splash-api` for the upstream API and scheduler.
 
 Flash Next Q4 can use [DFlash2 parallel drafting](native/flash-next/README.md#dflash2-on-flash-next-q4) with full target verification. Pass `--dflash2 DIR` to select a local draft. The default remains MTP.
 

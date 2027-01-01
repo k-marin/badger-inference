@@ -9,11 +9,16 @@ from . import protocol, source_checks
 
 OPEN = "<tool_call>"
 CLOSE = "</tool_call>"
-FAMILIES = ("qwen3_next", "qwen4_exp")
+FLASH_FAMILIES = ("qwen4_exp", "qwen4_moe")
+FAMILIES = ("qwen3_next", *FLASH_FAMILIES)
 
 
 class InvalidCall(ValueError):
     pass
+
+
+class InlineCall(InvalidCall):
+    """A tool delimiter was attached to prose. Never dispatch an ambiguous example."""
 
 
 class InvalidArguments(InvalidCall):
@@ -63,8 +68,8 @@ def prepare(chat, body, *, retry=False, compact=False, flash=False, effort=None)
     thinking = flash and effort is not None and choice != "required"
     options = {"enable_thinking": thinking}
     if thinking:
-        if effort not in ("low", "medium", "xhigh"):
-            raise ValueError("Invalid Flash Next reasoning effort")
+        if effort not in ("low", "medium", "high", "xhigh"):
+            raise ValueError("Invalid Qwen reasoning effort")
         options["reasoning_effort"] = effort
     # Preserve the exact template for plain Flash Next prompts and benchmarks.
     if (
@@ -131,6 +136,12 @@ def prepare(chat, body, *, retry=False, compact=False, flash=False, effort=None)
             # Flash only permits a single system turn. Label the adapter's own
             # feedback separately and never replay rejected model arguments.
             detail = ""
+            if isinstance(retry, InlineCall):
+                detail = (
+                    "Start the response with <tool_call> on its own line, without a preamble. "
+                    "Choose only from these available function names: "
+                    + protocol.clean(protocol.dump(list(tools))) + ". "
+                )
             if isinstance(retry, InvalidArguments) and retry.tool in tools:
                 detail = retry.feedback(tools[retry.tool]["parameters"])
                 required = {retry.tool: required.get(retry.tool, [])}
@@ -268,12 +279,18 @@ def parse(text, tools):
         raise InvalidArguments(n, schema, args) from exc
 
 
-def split(text):
+def split(text, *, guard_inline=False):
     """Buffer a partial opener. Leave examples in fenced code as text."""
-    for match in re.finditer(r"(?m)^[ \t]*<tool_call>", text):
+    for match in re.finditer(r"(?m)^[ \t]*<tool_call>|<tool_call>", text):
         before = text[: match.start()]
         if before.count("```") % 2 == 0 and before.count("~~~") % 2 == 0:
-            return before, text[match.end() :]
+            if not before or before.endswith("\n"):
+                return before, text[match.end() :]
+            # A Qwen4 special token can follow a status sentence without a
+            # newline. Don't leak XML, or reinterpret quoted examples as calls.
+            line = before.rsplit("\n", 1)[-1]
+            if guard_inline and line.count("`") % 2 == 0:
+                raise InlineCall("Tool opener attached to prose")
     for n in range(1, len(OPEN)):
         if text.endswith(OPEN[:n]):
             return text[:-n], None

@@ -28,7 +28,7 @@ def launch(alias, options):
     args = options.get("args", [])
     env = options.get("env", {})
     if (not isinstance(args, list) or not all(isinstance(a, str) for a in args)
-            or "--vscode" in args or "--splash-api" in args or not isinstance(env, dict)
+            or "--vscode" in args or any(a.startswith("--splash") for a in args) or not isinstance(env, dict)
             or not all(k.startswith("BADGER_") and isinstance(v, str) for k, v in env.items())):
         raise ValueError(f"Invalid manager settings for {alias}")
     cmd = [str(ROOT / "badger"), "serve", alias]

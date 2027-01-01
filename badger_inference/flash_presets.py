@@ -1,4 +1,4 @@
-"""Named Swift Flash Next Q4 launches. Keep manual launches independent."""
+"""Named Flash Next and Qwen4 Q4 launches. Keep manual launches independent."""
 
 import os
 
@@ -32,13 +32,23 @@ def configure(args, store):
     name = args.preset
     if name is None:
         return
+    if store.family == "qwen4_moe":
+        if (name not in ("normal", "fast")
+                or args.dflash2 or args.mtp_depth not in (None, 3) or args.optimize == "off"
+                or args.ane_draft or args.ane_prefetch is not None or getattr(args, "ane_layers", 0)
+                or getattr(args, "max_concurrent_requests", 1) != 1 or getattr(args, "swift", False)):
+            raise ValueError("Qwen4-35B --preset normal or fast requires native MLX MTP depth 3 "
+                             "with one request and no external backend or draft")
+        args.mtp_depth = 3
+        store.native_fast = name == "fast"
+        return
     if store.family != "qwen4_exp" or store.cfg.get("quantization", {}).get("bits") != 4:
         raise ValueError("--preset requires a Flash Next Q4 checkpoint")
-    if (args.splash_runtime or getattr(args, "splash_api", False) or args.ane_draft
+    if (args.ane_draft
             or args.ane_prefetch is not None or getattr(args, "ane_layers", 0)
             or getattr(args, "max_concurrent_requests", 1) != 1
             or getattr(args, "estimate_q4", False) or args.optimize == "off"):
-        raise ValueError("--preset requires native Swift Q4 with one request, without Splash, "
+        raise ValueError("--preset requires native Swift Q4 with one request, without "
                          "ANE, SSD paging, --estimate-q4 or --optimize off")
 
     m5 = name != "normal"

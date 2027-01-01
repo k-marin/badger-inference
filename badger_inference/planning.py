@@ -52,6 +52,10 @@ def choose(store, profile, requested, gb, memory=None, *, optimize=False):
         from .adapters.deepseek_v41 import placement
 
         return placement(store, requested, gb, usable)
+    if store.family == "qwen4_moe":
+        from .adapters.qwen4_moe import choose_plan
+
+        return choose_plan(store, profile, requested, gb, usable)
     if store.family == "qwen4_exp":
         from .adapters.flash_next import choose_plan
 

@@ -57,7 +57,7 @@ def suggest(store, data, alias=None, gb=100):
         input_tokens = min(45056, window - output)
     elif getattr(store, "family", None) == "inkling_mm_model":
         input_tokens, output = 28672, 4096
-    elif getattr(store, "family", None) == "qwen4_exp":
+    elif getattr(store, "family", None) in ("qwen4_exp", "qwen4_moe"):
         input_tokens, output = flash_next.profile_limits(store.cfg)
     else:
         cfg = store.cfg.get("text_config", store.cfg)

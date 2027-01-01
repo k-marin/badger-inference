@@ -75,7 +75,7 @@ class Store:
         self.indexed_bytes = sum(v[2] for v in self.index.values())
         if self.family in ADAPTERS and ADAPTERS[self.family].vlm:
             self.index = vlm.text_index(self.family, self.index)
-        if self.family == "qwen4_exp":
+        if self.family in ("qwen4_exp", "qwen4_moe"):
             from .adapters.flash_next import text_index
 
             self.index, self.ple_bytes = text_index(self.index)
@@ -102,7 +102,7 @@ class Store:
     def quant(self, path):
         q = self.cfg["quantization"]
         key = vlm.quant_name(self, path)
-        if self.family == "qwen4_exp" and not path.startswith("mtp."):
+        if self.family in ("qwen4_exp", "qwen4_moe") and not path.startswith("mtp."):
             key = "language_model." + path
         mode = q.get(key, q)
         if (
@@ -146,7 +146,8 @@ class Store:
                 raise ValueError("Requires Inkling Small REAP25 uniform 4-bit, 192 experts")
         if not self.prefixes:
             raise ValueError("Expected stacked switch_mlp tensors")
-        if not (self.root / "tokenizer.json").exists():
+        self.tokenizer_root = self.root / "tokenizer-compat" if self.family == "qwen4_moe" else self.root
+        if not (self.tokenizer_root / "tokenizer.json").exists():
             raise ValueError("Missing tokenizer.json")
         if any(v[3] not in SIZES for v in self.index.values()):
             raise ValueError("Unsupported tensor dtype")
@@ -205,8 +206,11 @@ class Store:
             )
         if len({v[:3] for v in self.layouts.values()}) != 1:
             raise ValueError("Mixed expert dimensions require another adapter")
-        if self.family == "qwen4_exp":
-            from .adapters.flash_next import validate
+        if self.family in ("qwen4_exp", "qwen4_moe"):
+            if self.family == "qwen4_moe":
+                from .adapters.qwen4_moe import validate
+            else:
+                from .adapters.flash_next import validate
 
             validate(self)
         if self.family == "inkling_mm_model" and dimensions[0] != (

@@ -35,6 +35,39 @@ class FlashReasoning(unittest.TestCase):
         self.worker.tokens.return_value = (x for x in [1, 2, 3, 0])
         self.assertEqual(list(server.generate([7], 10)), ["Answer"])
 
+    def test_qwen4_special_tool_tokens_reach_schema_validation(self):
+        self.store.family = "qwen4_moe"
+        self.store.reasoning_effort = None
+        self.worker.tokens.return_value = (x for x in [1, 3, 2, 0])
+        vocab = {1: "<tool_call>", 3: "<function=list></function>", 2: "</tool_call>"}
+        self.tok.decode.side_effect = lambda ids, skip_special_tokens: "".join(
+            vocab[i] for i in ids if i == 3 or not skip_special_tokens
+        )
+        tools = {"list": {"parameters": {"type": "object", "properties": {}}}}
+        out = list(server.generate([7], 10, ("auto",), tools))
+        self.assertEqual([p["function"]["name"] for p in out if isinstance(p, dict)], ["list"])
+        self.assertFalse("".join(p for p in out if isinstance(p, str)))
+
+    def test_qwen4_incremental_utf8_fences_and_tool_boundary(self):
+        from tokenizers import Tokenizer, decoders, models, pre_tokenizers
+
+        chars = pre_tokenizers.ByteLevel.alphabet()
+        tok = Tokenizer(models.BPE({c: i for i, c in enumerate(chars)}, []))
+        tok.pre_tokenizer = pre_tokenizers.ByteLevel(add_prefix_space=False)
+        tok.decoder = decoders.ByteLevel()
+        tok.add_special_tokens(["</tool_call>"])
+        self.store.family = "qwen4_moe"
+        self.store.reasoning_effort = None
+        visible = "Café 🦡\n```xml\n<tool_call>example</tool_call>\n```\n"
+        call = "<tool_call><function=list></function></tool_call>"
+        ids = tok.encode(visible + call).ids
+        self.worker.tokens.return_value = (i for i in ids)
+        tools = {"list": {"parameters": {"type": "object", "properties": {}}}}
+        with patch.multiple(server, tok=tok, stops=set()):
+            out = list(server.generate([7], len(ids), ("auto",), tools))
+        self.assertEqual("".join(p for p in out if isinstance(p, str)), visible)
+        self.assertEqual(out[-1]["function"]["name"], "list")
+
     def test_unterminated_reasoning(self):
         self.worker.tokens.return_value = (x for x in [1, 0])
         with self.assertRaisesRegex(ValueError, "reasoning"):
@@ -113,3 +146,32 @@ class FlashReasoning(unittest.TestCase):
         out = self.create_after_progress(True, input_limit=1)
         self.assertEqual(self.worker.tokens.call_count, 1)
         self.assertIn("failed validation", "".join(out))
+
+    def test_qwen4_attached_tool_call_is_withheld_and_retried_once(self):
+        from tokenizers import Tokenizer, decoders, models, pre_tokenizers
+
+        tok = Tokenizer(models.BPE({c: i for i, c in enumerate(pre_tokenizers.ByteLevel.alphabet())}, []))
+        tok.pre_tokenizer = pre_tokenizers.ByteLevel(add_prefix_space=False)
+        tok.decoder = decoders.ByteLevel()
+        tok.add_special_tokens(["<tool_call>", "</tool_call>"])
+        self.store.family = "qwen4_moe"
+        self.store.reasoning_effort = None
+        body = dict(messages=[dict(role="user", content="List files")],
+                    tools=[dict(type="function", function=dict(name="list", parameters={
+                        "type": "object", "properties": {}}))])
+        chat = Mock()
+        chat.apply_chat_template.side_effect = [[7], [7, 8]]
+        status = "Let me check the current state of the files."
+        invalid = status + "<tool_call> <function=bash> <parameter=command>PRIVATE</parameter></function></tool_call>"
+        valid = "<tool_call>\n<function=list></function>\n</tool_call>"
+        self.worker.tokens.side_effect = [(v for v in tok.encode(text).ids) for text in (invalid, valid)]
+        with patch.multiple(server, chat=chat, tok=tok, stops=set(), INPUT=100, create=True):
+            ids, choice, tools = server.prepare(body, compact=True)
+            out = list(server.chat_response(body, ids, 512, choice, tools, compact=True))
+        self.assertEqual("".join(item for item in out if isinstance(item, str)), status + "\n\n")
+        self.assertEqual([item["function"]["name"] for item in out if isinstance(item, dict)], ["list"])
+        feedback = chat.apply_chat_template.call_args.args[0][-1]["content"]
+        self.assertIn("on its own line", feedback)
+        self.assertIn('"list"', feedback)
+        self.assertNotIn("PRIVATE", feedback)
+        self.assertEqual(self.worker.tokens.call_count, 2)

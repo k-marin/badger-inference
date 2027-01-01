@@ -111,7 +111,6 @@ Omit `--preset` when testing these alternatives. Change one at a time against a 
 | M5 kernels | `--m5-matmul draft`, `heads` or `full`, `--draft-q8`, `--draft-shortlist`, `--paired-experts`, `--m5-experts`, `--wide-verify`. See [kernel prerequisites](../native/flash-next/README.md). |
 | [Batching and ANE](qwen-batching.md#flash-next-q4) | `--max-concurrent-requests 1` through `4`, `--ane-layers N`. |
 | [SSD expert paging](flash-ssd.md) | `--ane-prefetch 0` or `4` through `8`, optional `--ane-draft`. This changes expert placement separately from the default mapped n-gram table. |
-| [Splash](flash-splash.md) | `--splash` or `--splash-runtime DIR`, optional `--splash-api`. Use the Splash guide for cache, memory, precision and scheduling controls. |
 
 ### Compatibility and defaults
 
@@ -119,7 +118,7 @@ Omit `--preset` when testing these alternatives. Change one at a time against a 
 - `fast` and `fastest` look in `~/.cache/badger-inference/flash-next-dflash2`. Supply `--dflash2 /path/to/draft` to use another local directory containing the verified `model.safetensors`.
 - `--ram-gb`, `--output-tokens` and the server's `--reasoning-effort` still work. Thinking defaults to off. For Flash Next, keep the placement setting at `--mode auto`.
 - Compact **Agent prompts** are on by default for tool chats. Pass `--no-compact-agent` to disable that guidance. Compact **recurrent checkpoints** save state inside the model. The **compact branch fallback** is a separate experiment and is off in all presets.
-- Presets use one native Swift request at a time. Use manual launches for Splash, batching, ANE, SSD paging, custom verification widths or other kernels. If a shell export contradicts a preset, Badger names the variable to unset. For example, run `unset BADGER_TAIL_EXPERTS` before switching to `fast`.
+- Presets use one native Swift request at a time. Use manual launches for batching, ANE, SSD paging, custom verification widths or other kernels. If a shell export contradicts a preset, Badger names the variable to unset. For example, run `unset BADGER_TAIL_EXPERTS` before switching to `fast`.
 
 ## What the M5 presets enable
 
@@ -150,8 +149,8 @@ These are separate experiments on a 40-core M5 Max with 128 GiB. They used diffe
 | [Shared Q4 reads](../native/flash-next/RESULTS.md#grouped-q4-projections) | Down projection time fell from 3.266 to 3.136 ms per cycle. The whole-cycle difference was small. The kernel checks matched the reference bit for bit. |
 | [Adaptive branching](../native/flash-next/RESULTS.md#controlled-badger-runs) | Pooled speed rose from 231.72 to 234.71 tokens/s on four coding workloads. Individual results varied. |
 | [Compact branch fallback](../native/flash-next/RESULTS.md#compact-branch-fallback) | The fallback improved tokens per cycle from 6.76 to 6.86 but reduced pooled speed from 226.76 to 222.90 tokens/s. Leave it disabled. |
-| [Subscription task without fallback](../native/flash-next/RESULTS.md#subscription-comparison-after-the-kernel-change) | The configuration behind fastest reached 172.98 tokens/s against Splash at 210.95. Both passed on the first attempt. |
-| [Subscription task with fallback](../native/flash-next/RESULTS.md#subscription-test-with-compact-branch-fallback) | Badger reached 186.66 tokens/s and passed after one repair. Splash reached 216.06 and passed first try. Different outputs and repairs prevent attributing the difference between runs to branching alone. |
+| [Subscription task without fallback](../native/flash-next/RESULTS.md#subscription-comparison-after-the-kernel-change) | The configuration behind fastest reached 172.98 tokens/s and passed on the first attempt. |
+| [Subscription task with fallback](../native/flash-next/RESULTS.md#subscription-test-with-compact-branch-fallback) | Badger reached 186.66 tokens/s and passed after one repair. Different outputs and repairs prevent attributing the difference between runs to branching alone. |
 
 For the last subscription run, 6.27 timed tokens per cycle took 33.60 ms. At that acceptance rate, 200 tokens/s needs about 31.36 ms per cycle. Verification alone took 29.83 ms. Track both accepted tokens and cycle time when evaluating the next kernel change. Use the [shared subscription procedure](benchmark-template.md#subscription-prompt-test) for a fresh comparison.
 
@@ -164,4 +163,3 @@ For the last subscription run, 6.27 timed tokens per cycle took 33.60 ms. At tha
 | Alternative expert layouts | [Packed Q4](../native/flash-next/README.md#compact-checkpoints-packed-q4-and-draft-coverage), [interleaved weights](../native/flash-next/RESULTS.md#interleaved-q4-expert-weights), [column-parallel route planning](../native/flash-next/README.md#column-parallel-experts-and-planned-verification) |
 | Wider verification and overlap | [Tree attention, recurrent state and draft overlap](../native/flash-next/README.md#experimental-branching-and-overlap), [measured trees](../native/flash-next/RESULTS.md#hybrid-experts-and-measured-trees), [persistent verification](../native/flash-next/README.md#persistent-verification-and-draft-lookahead) |
 | Agent caching and prefill | [Prefix replay, cold prefill and disk checkpoints](../native/flash-next/README.md#reuse-between-agent-requests), [VS Code timing](vscode.md#token-speed-in-agent-chat) |
-| Separate Splash backend | [Runtime, API, memory and scheduler controls](flash-splash.md). Use `--splash` separately from the native presets. |

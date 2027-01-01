@@ -72,10 +72,6 @@ def report(alias):
                     print("Expert reads", info["reads"], "| cache hits", info["hits"],
                           "| startup target GB", info["target"])
                     return
-                if info.get("mode") == "splash":
-                    print("Engine Splash Metal | worker PID", info["worker_pid"],
-                          "| startup target GB", info["target"])
-                    return
                 if info.get("worker_pid"):
                     print("Engine Swift", "Flash Next" if info.get("mode") == "flash-next" else "fused",
                           "| worker PID", info["worker_pid"])

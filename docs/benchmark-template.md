@@ -85,6 +85,8 @@ Set `REPO` as shown below. For OpenCode CLI, redirect the file into standard inp
 
 Use the [shared Playwright verifier](../tools/pricing/verify.cjs) for every engine and client. Never ask a model to write tests or change the verifier. The application stays dependency-free. Preparation creates a fresh empty workspace and a sibling `tools/pricing/verify.cjs` link to the original verifier. Keep the checkout and workspace parent in place through retries. The prompt works in a new editor terminal without exported variables.
 
+For comparisons, run Badger, Splash and oMLX independently. Each engine must load the checkpoint and serve its own endpoint. Record the actual executable, model, draft, preset, client and endpoint before timing. Exclude trials with uncertain engine identity. Keep different clients, prompts, permission settings and verifier revisions in separate tables. Report failed and incomplete attempts alongside passes.
+
 #### Before timing
 
 Use Node.js 20 or newer. Provision the verifier once from the checkout if dependencies are missing. The [lockfile](../tools/pricing/package-lock.json) pins Playwright. Install the matching browser only if absent.
@@ -108,6 +110,13 @@ WORK="$(cd "$RUN" && python3 "$REPO/tools/agent_suite/verify.py" --prepare subsc
 ```
 
 Record its verifier SHA-256 and Playwright and Chromium versions. If preflight fails, record BLOCKED and stop. Disable jsdom guidance. Use one engine, a fresh chat and an empty directory named `pricing-page`. Use VS Code Agent mode when testing VS Code. Record the model, actual thinking setting, MTP depth, client limits, cache state, power and tool permissions. Keep thinking enabled on oMLX Flash Next unless explicitly testing a variant. The [Badger Flash Next adapter](../native/flash-next/README.md) defaults to thinking off. For an XHigh comparison, use `--reasoning-effort xhigh` and confirm the thinking token counts in the server log. Record compact mode separately. Badger Flash Next defaults to compact mode. Use `--no-compact-agent` for a noncompact control run.
+
+#### VS Code permissions before every run
+
+1. Open only the fresh benchmark folder. Use a new Agent chat for each engine. Keep workspace trust limited to the authorized folder.
+2. Select the intended model. When testing Badger Fast, VS Code may group it under the base model. Open **Details → Speed → Fast** and check that the chat shows the alias ending in `-fast`.
+3. Open **Pick Mode and Permissions → Permissions → Allow all** in that chat. This allows tools and terminal commands to run without individual approval. Leave global approval settings unchanged.
+4. Before starting the timer or submitting the prompt, verify the model and **Allow all** label in the same chat. Submit directly in that chat. If the option is unavailable, report BLOCKED. If permissions change or a manual approval interrupts the run, report it separately from uninterrupted runs.
 
 #### During the run
 

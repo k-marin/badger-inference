@@ -5,7 +5,7 @@ import struct
 import sys
 from pathlib import Path
 
-from . import flash_presets, splash
+from . import flash_presets
 from .adapters import flash_next
 from .checkpoint import Store
 from .config import (
@@ -22,7 +22,7 @@ from .config import (
 from .listing import show, unknown
 from .vscode import register, token
 
-COMPACT_FAMILIES = ("qwen4_exp", "qwen3_next", "deepseek_v41", "muse_spark")
+COMPACT_FAMILIES = ("qwen4_exp", "qwen4_moe", "qwen3_next", "deepseek_v41", "muse_spark")
 
 
 def _compact_agent(args, family):
@@ -30,7 +30,7 @@ def _compact_agent(args, family):
         return False
     supported = family in COMPACT_FAMILIES
     if args.compact_agent and not supported:
-        raise ValueError("--compact-agent requires Flash Next, Qwen3-Next, Muse Spark or DeepSeek V4.1")
+        raise ValueError("--compact-agent requires Qwen4-35B, Flash Next, Qwen3-Next, Muse Spark or DeepSeek V4.1")
     return supported if args.compact_agent is None else args.compact_agent
 
 
@@ -52,7 +52,7 @@ def parser():
     trials.add_argument("model", metavar="ALIAS")
     trials.add_argument("--trial", choices=("all", "draft", "routes", "shared", "ssd"), default="all")
     sub.add_parser("profiles", help="list configured endpoints")
-    sub.add_parser("presets", help="list Flash Next Q4 speed presets without loading a model")
+    sub.add_parser("presets", help="list native speed presets without loading a model")
     sub.add_parser("inspect", help="read model headers without loading MLX").add_argument(
         "model"
     )
@@ -98,9 +98,10 @@ def parser():
             q.add_argument("--ane-prefetch", type=int, choices=(0, 4, 5, 6, 7, 8),
                            help="Flash Next SSD paging with ANE lookahead in layers (0 for demand only)")
             q.add_argument("--preset", choices=flash_presets.PRESETS,
-                           help="Flash Next Q4 speed preset. Normal uses MTP, fast uses M5 DFlash2, "
+                           help="Qwen4-35B supports normal and fast with embedded MTP. Flash Next Q4 speed preset. Normal uses MTP, fast uses M5 DFlash2, "
                                 "fastest reduces later experts to five and can change output")
-            splash.arguments(q, cmd == "serve")
+            q.add_argument("--activations", choices=("int8",),
+                           help="use experimental INT8 Swift DFlash2 verification")
             q.add_argument("--m5-matmul", choices=("draft", "heads", "full"),
                            help="Metal 4 tensor matmul for draft, both vocabulary heads or also wide verification")
             q.add_argument("--draft-q8", action="store_true",
@@ -116,21 +117,21 @@ def parser():
             q.add_argument("--verify-rows", choices=("auto", "all", "measured"),
                            help="adaptive or full width, or measured costs for Swift DFlash2 or DeepSeek V4.1 DSpark")
             q.add_argument("--dflash2", type=Path, metavar="DIR",
-                           help="use local incoai/Qwen3.8-Flash-Next-DFlash2 with Swift Q4")
+                           help="local DFlash2 directory for Flash Next Q4")
             q.add_argument("--ane-draft", action="store_true",
                            help="verify a background ANE draft in Flash Next SSD mode")
             q.add_argument("--muse-draft", type=int, choices=range(7),
                            help="Muse n-gram draft tokens verified together (experimental)")
             q.add_argument("--mtp-depth", type=int, choices=range(7),
-                           help="MTP depth for Flash Next (0-6) or DeepSeek V4.1 (0-5, default 0)")
+                           help="MTP depth for Qwen4-35B or Flash Next (0-6) or DeepSeek V4.1 (0-5, default 0)")
         if cmd in ("serve", "plan"):
             q.add_argument("--max-concurrent-requests", type=int, choices=range(1, 5), default=1,
                            help="continuous batching for Qwen3-Next or Flash Next Q4 (default 1)")
             q.add_argument("--ane-layers", type=int, default=0, metavar="N",
                            help="experimental Core ML shared-expert prefill on N Qwen3-Next or Flash Next Q4 layers")
         if cmd == "serve":
-            q.add_argument("--reasoning-effort", choices=("low", "medium", "xhigh"),
-                           help="enable Flash Next thinking (default off)")
+            q.add_argument("--reasoning-effort", choices=("low", "medium", "high", "xhigh"),
+                           help="thinking effort for Flash Next (low, medium, xhigh) or Qwen4-35B (low, high, xhigh)")
             q.add_argument(
                 "--swift",
                 action="store_true",
@@ -215,7 +216,7 @@ def context(s, p):
     window = s.cfg.get("text_config", s.cfg).get("max_position_embeddings")
     if s.family == "qwen4_exp" and not window:
         window = flash_next.LEGACY_CONTEXT
-    if s.family == "qwen4_exp" and (
+    if s.family in ("qwen4_exp", "qwen4_moe") and (
         p["input"] + p["output"] > flash_next.MAX_CONTEXT or p["output"] > flash_next.MAX_OUTPUT
     ):
         raise ValueError(
@@ -232,6 +233,8 @@ def main():
     args = parser().parse_args()
     cmd = args.command
     if cmd == "presets":
+        print("Qwen4-35B Q4 | normal and fast use embedded MTP depth 3. Fast adds adaptive copy verification.")
+        print("Flash Next Q4")
         for name, description in flash_presets.PRESETS.items():
             print(f"--preset {name:8}  {description}")
         print(f"\nFast and fastest look for DFlash2 in {flash_next.DEFAULT_DFLASH2}")
@@ -288,7 +291,7 @@ def main():
             raise ValueError("Use a new model ID and unused profile port")
         root = resolve(args.path)
         s = Store(root).validate()
-        if s.family == "qwen4_exp":
+        if s.family in ("qwen4_exp", "qwen4_moe"):
             default_input, output = flash_next.profile_limits(s.cfg, args.output)
         else:
             default_input = 32768
@@ -366,9 +369,8 @@ def main():
             validate_profiles({alias: dict(p, ram_gb=ram)})
             requested = args.mode or p.get("mode", "auto")
             flash_presets.configure(args, s)
-            if args.preset:
+            if args.preset and s.family == "qwen4_exp":
                 print(flash_presets.describe(args.preset), file=sys.stderr)
-            splash.configure(args, s, p.get("ple_ram_shards", 0))
             if args.draft_shortlist and not args.m5_matmul:
                 raise ValueError("--draft-shortlist requires --m5-matmul draft, heads or full")
             if args.m5_experts and args.paired_experts:
@@ -386,11 +388,11 @@ def main():
                 ("BADGER_FLASH_SHORT", args.draft_shortlist),
                 ("BADGER_FLASH_DRAFT_Q8", args.draft_q8),
             ) if enabled]
-            if kernels and (args.splash_runtime or args.dflash2 is None):
+            if kernels and args.dflash2 is None:
                 raise ValueError("Experimental verification kernels require native Swift --dflash2 DIR")
             if args.verify_rows and args.dflash2 is None:
                 if s.family != "deepseek_v41" or not args.mtp_depth:
-                    raise ValueError("--verify-rows requires --dflash2, --splash or DeepSeek V4.1 with --mtp-depth")
+                    raise ValueError("--verify-rows requires --dflash2 or DeepSeek V4.1 with --mtp-depth")
                 if args.verify_rows == "all":
                     raise ValueError("DeepSeek V4.1 supports --verify-rows auto or measured")
                 s.measured_rows = args.verify_rows == "measured"
@@ -415,15 +417,14 @@ def main():
             s.ane_prefetch = args.ane_prefetch or 0
             s.ane_draft = args.ane_draft
             s.flash_ssd = args.ane_prefetch is not None or args.ane_draft
-            splash_api = getattr(args, "splash_api", False)
-            mlx_only = (s.concurrency > 1 and not splash_api) or s.ane_layers != 0 or s.flash_ssd
+            mlx_only = s.concurrency > 1 or s.ane_layers != 0 or s.flash_ssd
             if args.dflash2 is not None:
                 if (s.family != "qwen4_exp" or s.cfg.get("quantization", {}).get("bits") != 4
                         or mlx_only or args.mtp_depth is not None or args.optimize == "off"):
                     raise ValueError("--dflash2 requires Swift Flash Next Q4 without --mtp-depth, "
                                      "batching, ANE, SSD paging or --optimize off")
                 s.dflash2 = flash_next.dflash2_weights(args.dflash2)
-                s.adaptive_rows = args.verify_rows in ("auto", "measured") and not args.splash_runtime
+                s.adaptive_rows = args.verify_rows in ("auto", "measured")
                 s.measured_rows = args.verify_rows == "measured"
                 s.flash_kernels = kernels
             if s.flash_ssd:
@@ -446,8 +447,11 @@ def main():
             pattern = getattr(args, "pattern", 0)
             compact = _compact_agent(args, s.family)
             s.reasoning_effort = getattr(args, "reasoning_effort", None)
-            if s.reasoning_effort and s.family != "qwen4_exp":
-                raise ValueError("--reasoning-effort requires Flash Next")
+            if s.reasoning_effort and s.family not in ("qwen4_exp", "qwen4_moe"):
+                raise ValueError("--reasoning-effort requires Flash Next or Qwen4-35B")
+            if ((s.family == "qwen4_moe" and s.reasoning_effort == "medium")
+                    or (s.family == "qwen4_exp" and s.reasoning_effort == "high")):
+                raise ValueError(f"Unsupported reasoning effort for {s.family}")
             s.draft = args.muse_draft or 0
             if s.draft and s.family != "muse_spark":
                 raise ValueError("--muse-draft requires Muse Spark")
@@ -461,6 +465,11 @@ def main():
                 swift = not mlx_only
                 if mlx_only or args.dflash2 is not None:
                     s.mtp_depth = 0
+            elif s.family == "qwen4_moe":
+                if swift or lookup or pattern or (depth and args.optimize == "off"):
+                    raise ValueError("Qwen4-35B uses MLX MTP")
+                default_depth = 0 if args.optimize == "off" else 3
+                s.mtp_depth = default_depth if depth is None else depth
             elif s.family == "deepseek_v41" and depth is not None:
                 from .adapters.deepseek_v41 import check_depth
 
@@ -471,22 +480,20 @@ def main():
                 check_depth(s, depth)
                 s.mtp_depth = depth
             elif depth is not None:
-                raise ValueError("--mtp-depth requires Flash Next or DeepSeek V4.1")
+                raise ValueError("--mtp-depth requires Flash Next, Qwen4-35B or DeepSeek V4.1")
             elif swift:
                 if s.family != "qwen3_next" or requested == "hybrid":
                     raise ValueError("--swift requires resident Qwen3-Next 4-bit or 8-bit")
                 requested = "resident"
             if swift and s.family == "qwen3_next" and args.optimize == "off":
                 raise ValueError("--swift conflicts with --optimize off")
-            if splash_api:
-                s.concurrency = 1  # Only the upstream scheduler owns these lanes.
             plan = choose(s, p, requested, ram, optimize=args.optimize == "auto")
             if s.family == "inkling_mm_model":
                 if getattr(args, "probe_io", False):
                     raise ValueError("Inkling uses its own slot reader")
                 from .adapters.inkling import capacity
                 print(f"Inkling REAP25 | {capacity(s, plan)}/192 expert slots per layer", file=sys.stderr)
-            if (args.optimize and not args.splash_runtime and s.family not in ("deepseek_v41", "inkling_mm_model")
+            if (args.optimize and s.family not in ("deepseek_v41", "inkling_mm_model")
                     and plan.mode not in ("flash-mlx", "flash-ssd")):
                 from .optimization import describe, select
                 s.policy = select(s, plan.mode, "off" if mlx_only else args.optimize, args.muse_draft, swift)
@@ -511,7 +518,13 @@ def main():
                 f"{alias} | weights {s.total / 1e9:.2f} GB | base {s.base / 1e9:.2f} GB | target {ram} GB | usable {plan.usable / 1e9:.2f} GB",
                 file=sys.stderr,
             )
-            if s.family == "qwen4_exp":
+            if s.family == "qwen4_moe":
+                backend = f"MLX MTP depth {s.mtp_depth}"
+                if getattr(s, "native_fast", False):
+                    backend += " | Badger fast, adaptive copy"
+                print(f"Qwen4-35B | {backend} | mapped PLE {s.ple_bytes/1e9:.2f} GB | "
+                      f"estimated working set {plan.resident/1e9:.2f} GB", file=sys.stderr)
+            elif s.family == "qwen4_exp":
                 if getattr(s, "q8_slots", 0):
                     print(f"Swift Q8 {s.q8_slots}/512 experts per layer | "
                           f"resident weights {(s.total-s.ple_bytes-s.q8_offloaded)/1e9:.2f} GB | "
@@ -520,14 +533,9 @@ def main():
                     print(f"Flash SSD | {s.ssd_slots}/512 slots per layer | "
                           f"ANE lookahead {s.ane_prefetch} | draft {s.ane_draft}", file=sys.stderr)
                 backend = "MLX" if mlx_only else "Swift"
-                if args.splash_runtime:
-                    backend = "Splash Metal 1.9.3"
                 draft_label = ("DFlash2, 7 proposals" if args.dflash2 is not None
                                else f"MTP depth {s.mtp_depth}")
-                if args.splash_runtime:
-                    rows = "up to 8 rows" if args.verify_rows == "all" else "adaptive rows"
-                    draft_label = f"DFlash2, tree verification ({rows})"
-                elif getattr(s, "adaptive_rows", False):
+                if getattr(s, "adaptive_rows", False):
                     policy = "measured" if s.measured_rows else "adaptive"
                     draft_label = f"DFlash2, {policy} verification up to 7 proposals"
                 if kernels:
@@ -543,9 +551,6 @@ def main():
                 )
             if cmd == "plan":
                 return
-            if splash_api:
-                print("Using Splash API and scheduler", file=sys.stderr)
-                return splash.serve_api(args, s, alias, p, ram, token(alias))
             if cmd == "serve" and s.family in COMPACT_FAMILIES:
                 print(f"Compact agent mode: {'on' if compact else 'off'}", file=sys.stderr)
             from .server import start
