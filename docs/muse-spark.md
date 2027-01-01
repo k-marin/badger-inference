@@ -4,7 +4,17 @@ Badger serves a local text model to a single client at a time. It discovers loca
 
 ## VS Code speed profile
 
-The [model manager](vscode.md#automatic-model-switching) uses the saved 110 GB Muse target on this Mac. Select **staccs-Muse-Spark-Open-816B-A42B-lecore-mlx (Badger)** and send a message. When reproducing this configuration, merge the following entry into `~/.config/badger-inference/manager.json` and restart the manager. Build the optional reader with `./native/muse/build` first.
+The [example profile](../examples/models.json) sets a 100 GB target. The baseline and optimized runs below both used **110 GB** on a 128 GiB M5 Max. If your Mac has enough headroom and the checkpoint is registered, build the native reader and save the benchmark target. This changes the profile for future launches. Record the previous target first so you can restore it with the same command.
+
+```sh
+model=staccs-Muse-Spark-Open-816B-A42B-lecore-mlx
+./badger status "$model"
+./native/muse/build
+./badger set-ram "$model" 110
+./badger plan "$model" --optimize auto --muse-draft 6
+```
+
+Merge this entry into `~/.config/badger-inference/manager.json`, preserving other profiles. Restart the [model manager](vscode.md#automatic-model-switching), select **staccs-Muse-Spark-Open-816B-A42B-lecore-mlx (Badger)** in VS Code and send a message. The target covers the process, including the base weights and cache. Available memory and system pressure can reduce the actual expert cache.
 
 ```json
 {
@@ -36,23 +46,69 @@ The native reader ranks predicted experts across verification rows and stages th
 
 ## January 1, 2027 comparison on the M5 Max
 
-Single passes through the local manager using non-streamed requests with temperature zero. Both engines received the same user text and one forced `create(path, file_text)` schema for the file tasks. The client inspected the returned arguments in memory and never dispatched a write. Different tokenizers and tool templates mean that wall time matters alongside decode rate. These measurements exclude VS Code UI, permissions and large workspace headers.
+These historical measurements used the earlier bundled MLX runtime. The [standalone DeepSeek implementation](standalone-dspark.md#local-results) has a separate set of measurements. The two models ran sequentially through the same Badger manager with 110 GB targets. The baseline used the original Muse tool guide without drafting. Optimized Muse used the [profile above](#vs-code-speed-profile). DeepSeek used `mlx-community-DeepSeek-V4.1-Flash-1214-oQ4e-ngram-mtp` with compact mode, lookup depth 15, DSpark depth five and measured verification width.
 
-| Request | Original Spark | Selected Spark | DeepSeek V4.1 Flash |
+Each condition ran once with temperature zero. The client sent non-streamed requests to the local chat API and inspected the returned `create(path, file_text)` arguments in memory. No editor file writes, approvals, workspace context or browser checks were involved. A dash means no baseline was measured. Different tokenizers and tool formats affect token counts, so use elapsed time to compare tasks.
+
+| Measurement | Baseline Muse | Optimized Muse | DeepSeek V4.1 Flash |
 |---|---:|---:|---:|
-| First exact-copy call after short coding prompt | 35.79 s | 30.77 s | 27.15 s |
-| Immediate exact-copy repeat | 15.35 s | 8.29 s | 3.58 s |
-| Cold launch plus new clamp function | — | 40.62 s | 39.19 s |
-| New function after model startup, including prompt | — | 36.55 s | 28.48 s |
-| New function decode | — | 4.52 t/s | 14.54 t/s |
+| First copy after short coding prompt | 35.79 s | 30.77 s | 27.15 s |
+| First copy decode, tokens/s | 5.43 | 7.40 | 17.98 |
+| Immediate repeat | 15.35 s | 8.29 s | 3.58 s |
+| Repeat decode, tokens/s | 6.33 | 11.80 | 31.35 |
+| New clamp function including cold launch | — | 40.62 s | 39.19 s |
+| Same function after startup, including prompt | — | 36.55 s | 28.48 s |
+| Same function decode, tokens/s | — | 4.52 | 14.54 |
 
-The copy task reproduced the same two-function Python source including its final newline. Original Spark used the 110 GB profile without drafting. The selected profile accepted 71 of 77 proposals on each copy. Decode rose from 5.43 to 7.40 t/s on the first call and 6.33 to 11.80 on the repeat. On a separate 60-token capped median-function prompt, original Spark measured 4.52 t/s, selected Spark 4.30 and DeepSeek 12.01. That probe measured throughput only. Both completed clamp functions each passed 1,377 integer cases, including reversed bounds. The new Spark function needed 4,724 demand misses after the first token, about 1.14 GB of logical expert payload per subsequent token. Cache state and memory pressure varied.
+The optimized Muse profile reduced first-copy time by **14%** and repeat time by **46%**. Repeat decode throughput increased **86%**. Spark accepted **71 of 77 proposals (92.2%)** on each copy. These changes reflect the combined profile. The first copy used 304 formatted input tokens with the shorter guide, down from 380.
 
-Before compact instruction shortening and frame proposals, the two-row reader with adaptive branches took 33.60 s and 9.66 s on the copy pair. Adding M5 grouped projection gave 33.75 s and 10.03 s. Earlier scheduling gave 34.68 s and 10.13 s. The Glimmer proposal experiment, after two text probes, gave 35.00 s and 11.29 s. Its packed weights used 15.68 GB. The higher acceptance did not compensate for the loss of expert cache on this run. All three options remain off in the selected profile. Small timing differences need repeat measurements.
+On the new function, Spark accepted 25 of 38 proposals. Spark recorded 4,724 expert cache misses over 65 tokens after the first token. At 15 MiB per expert, that represents about 1.14 GB of logical expert payload per token. The operating system may serve some reads from cache.
+
+### Reproducing the workloads
+
+1. Start each profile with a fresh process. Ask `Write a Python function median3(a,b,c) that returns the middle value without sorting. Include a docstring. Return code only.` Cap output at 60 tokens. This throughput probe measured 4.52, 4.30 and 12.01 tokens/s respectively in table order. The cap prevented a full correctness comparison.
+2. In the same process, force the `create` function with the description “Create one file at an absolute path.” Use two required string fields, `path` and `file_text`, and no additional properties. Limit output to 128 tokens. Use the message below, including one final newline. Check the returned path and compare the contents byte for byte. Immediately repeat the identical request without adding history. Both copies matched for every profile.
+3. For the new-function test, start each model cold with the same tool and output cap. Send the second message below. Measure wall time from the request through the full response. Record server time separately to exclude model loading. Decode speed counts output tokens after the first divided by the time spent generating them.
+
+**Copy request**
+
+```text
+Use create to write /workspace/limits.py with exactly this text. Keep the final newline. No explanation.
+
+def clamp(value, low, high):
+    if low > high:
+        raise ValueError('invalid limits')
+    return min(high, max(low, value))
+
+
+def scale(value, low, high):
+    return (clamp(value, low, high) - low) / (high - low)
+```
+
+**New-function request**
+
+```text
+Use create for /workspace/limits.py. Write only a Python function clamp(value, low, high) returning value clipped to the inclusive range low through high. Raise ValueError when low exceeds high. Use min and max. No tests, comments or prose.
+```
+
+Each returned clamp implementation passed **1,377 integer cases**. The check crossed all 17 input values from −8 through 8 with all nine choices from −4 through 4 for each bound. Reversed bounds had to raise `ValueError`. Otherwise the expected result was the nearest bound for an out-of-range value or the input itself.
+
+### Which experiments helped
+
+These trials preceded the shorter guide and schema-based frame proposals. Each variation builds on the first row independently. The Glimmer trial followed two text probes. Cache state and memory pressure varied. Small differences need repeated trials.
+
+| Muse configuration | First copy | Repeat |
+|---|---:|---:|
+| Two-row prefetch and adaptive branches | 33.60 s | 9.66 s |
+| Add grouped M5 Q2 projection | 33.75 s | 10.03 s |
+| Start SSD reads earlier | 34.68 s | 10.13 s |
+| Add Muse Glimmer Q4 | 35.00 s | 11.29 s |
+
+Glimmer increased accepted proposals from 61/75 to 81/88 on the first copy. Its packed weights occupied 15.68 GB, leaving less space for Spark’s expert cache. Demand misses increased from 6,703 to 8,771. All three variations remain disabled in the selected profile.
 
 ## Earlier measurements
 
-The [latest Muse results](../native/muse/PAGING.md) cover overlapping reads with long prompts, retaining frequently used experts and measuring a fresh chat separately from its follow-up. They include per-request data and commands to check all 62 layers.
+The [December paging results](../native/muse/PAGING.md) cover overlapping reads with long prompts, retaining frequently used experts and measuring a fresh chat separately from its follow-up. They include per-request data and commands to check all 62 layers.
 
 See [native paging and verified edits](../native/muse/README.md) for the C reader, paired Metal projection, adaptive layer limits, predictive loading, history and experimental draft path. The original slot-cache trials below serve as the comparison. The main text tower still runs on Python MLX. Use the newer guide for the full build and timing procedure.
 

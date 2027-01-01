@@ -134,6 +134,74 @@ flowchart LR
 
 The pinned environment supports experimental [standalone DeepSeek V4.1](docs/configuration.md#deepseek-v41-backends) and Inkling. V4.1 DSpark uses the embedded draft weights, Badger’s SSD pager and MLX-VLM. The oMLX model folder is an optional discovery source. See [standalone DSpark setup and measurements](docs/standalone-dspark.md).
 
+## Benchmarks | Badger, oMLX and Splash
+
+### Native Flash Next Q4 performance
+
+**Native Badger reached 191.39 tokens/s and passed all six browser checks on the first attempt** in an OpenCode subscription test with Jundot Qwen3.8 Flash Next Q4. Splash finished that task about 24 seconds sooner. In a separate run, Badger finished first despite decoding more slowly because it generated 1,811 fewer tokens.
+
+These are historical paired tests on an M5 Max with 128 GiB. We tested oMLX in VS Code and Splash in OpenCode. Compare engines within a row. Client overhead, model settings and builds differ between experiments. Decode speed measures generation. Task time also includes prompt processing, tools and any repairs.
+
+### OpenCode subscription prompt
+
+The [pricing page task](docs/benchmark-pricing-page.txt) requires three files and six offline Playwright checks. Both engines used a 95 GB memory budget, DFlash2, compact mode and thinking off. Each row shows one pair of runs. Times end at the final response. Both engines passed all checks in each pair shown.
+
+| Native Badger configuration | Badger tokens/s | Splash 1.9.3 tokens/s | Badger time | Splash time | Repairs, Badger / Splash |
+|---|---:|---:|---:|---:|---:|
+| [Eight verification rows](native/flash-next/RESULTS.md#agent-turns-and-repeated-code) | **191.39** | 212.69 | 101.56 s | **77.66 s** | 0 / 1 |
+| [History-assisted drafting](native/flash-next/RESULTS.md#history-assisted-verification) | **191.10** | 199.52 | **79.50 s** | 82.12 s | 1 / 1 |
+| [Optimized Q4 projections](native/flash-next/RESULTS.md#subscription-comparison-after-the-kernel-change) | 172.98 | 210.95 | 103.58 s | **94.66 s** | 0 / 0 |
+| [Experimental branch fallback](native/flash-next/RESULTS.md#subscription-test-with-compact-branch-fallback) | 186.66 | 216.06 | 106.49 s | **78.30 s** | 1 / 0 |
+
+These experimental Swift runs used approximate verification with ten experts on the first row and five on later rows. This can change output. A separate [16-row experiment](native/flash-next/RESULTS.md#agent-turns-and-repeated-code) reached 188.17 tokens/s but failed billing persistence after two repairs. For all ten experts throughout, choose [`--preset fast`](docs/flash-presets.md#setup). Its performance may differ.
+
+**Which backend generated the tokens?** In a separate [OpenCode backend comparison](docs/flash-splash.md#measurements-on-31-december-2026), standalone Splash reached 225.8 tokens/s and finished in 75.37 s. Badger using Splash Metal reached 229.1 and 227.5 tokens/s, finishing in 66.64 and 78.98 s. Those two runs used Splash for inference. The table above measures Badger’s own Swift and Metal worker against Splash.
+
+### VS Code Agent coding suite
+
+The [five-task campaign](docs/alpha-benchmarks.md) used Flash Next Q4 and included four attempts per task per engine. Badger passed **14 of 20** attempts and oMLX passed **10 of 20**. Badger finished first in **6 of 8** pairs where both passed. Median estimated decode speed across all attempts was 61.0 tokens/s for Badger and 57.4 for oMLX.
+
+| Task | Badger passes | oMLX passes | Pairs both passed | Badger median time | oMLX median time |
+|---|---:|---:|---:|---:|---:|
+| Subscription pricing page | 3/4 | 3/4 | 2 | 425.9 s | **401.8 s** |
+| Swift cache | 2/4 | 2/4 | 1 | **116.0 s** | 163.7 s |
+| Python ledger | 2/4 | 0/4 | 0 | — | — |
+| JavaScript task pool | 4/4 | 3/4 | 3 | **67.5 s** | 72.4 s |
+| SQL retention | 3/4 | 2/4 | 2 | **118.1 s** | 124.2 s |
+
+Times include approval waits and use only pairs where both passed. Two attempts included screen-lock delays. The [full report](docs/alpha-benchmarks.md#attempt-details) includes failures and incomplete runs. The small sample and different output lengths limit conclusions about general performance.
+
+### Large models with SSD offloading
+
+Badger ran **Muse Spark Open 816B-A42B** on a 128 GiB M5 Max by keeping the base model in memory and loading routed experts from SSD. The indexed checkpoint occupies 260.26 GB. Both Muse configurations used a **110 GB** RAM target. The [example profile](examples/models.json) ships with **100 GB**.
+
+These historical runs compared two models served by Badger. Each request returned a proposed file creation call. The test client inspected the arguments in memory without writing files. Each condition ran once, outside the editor. The first two rows measure copying supplied code. The last two show total time and decode speed for writing a new Python function.
+
+| Local API task | Muse baseline | Muse optimized | DeepSeek V4.1 Flash Q4 |
+|---|---:|---:|---:|
+| Copy supplied Python after a short coding prompt | 35.79 s | 30.77 s | 27.15 s |
+| Repeat the same copy immediately | 15.35 s | 8.29 s | 3.58 s |
+| Write a new clamp function, including model startup | — | 40.62 s | 39.19 s |
+| Same function, decode speed | — | 4.52 tokens/s | 14.54 tokens/s |
+
+Each clamp implementation passed **1,377 integer cases**. The [full comparison](docs/muse-spark.md#january-1-2027-comparison-on-the-m5-max) records prompt timing, model settings and limitations. It predates the standalone DeepSeek runtime. See the [standalone DSpark measurements](docs/standalone-dspark.md#local-results) for the pinned Python build.
+
+### Muse Spark optimization results
+
+The optimized profile cut elapsed time by **14% on the first copy** and **46% on the repeat**. Warm decode rose from 6.33 to 11.80 tokens/s, an **86% increase**. Spark accepted 71 of 77 proposed tokens on each copy (92.2%). New code offered fewer matches. DeepSeek still decoded the new function faster.
+
+### Optimization support by model
+
+| Capability | Where it runs | Configuration |
+|---|---|---|
+| M5 tensor acceleration | Flash Next Q4 draft and output heads | [Fast presets](docs/flash-presets.md#what-the-m5-presets-enable). Muse’s grouped Q2 kernel is experimental and off in the measured profile. |
+| Branching and adaptive verification | Flash Next and Muse can verify alternate continuations. DeepSeek can adapt verification width. | [Flash Next presets](docs/flash-presets.md), [Muse profile](docs/muse-spark.md#vs-code-speed-profile), [DSpark options](docs/standalone-dspark.md#run) |
+| Predictive SSD reads | The optimized Muse profile stages up to two expert rows per layer. | [Muse reader settings](docs/muse-spark.md#vs-code-speed-profile). Standalone DeepSeek leaves predictive prefetch off by default. |
+| Neural drafting | Flash Next supports DFlash2 and DeepSeek supports DSpark. | [DFlash2 setup](docs/flash-presets.md#setup) or [DSpark setup](docs/standalone-dspark.md#run). The [Glimmer experiment](docs/muse-spark.md#optional-experiments) slowed Muse on this machine. |
+| Compact Agent mode | Flash Next, Qwen3-Next, Muse Spark and DeepSeek V4.1 | [Enabled by default for tool chats](#compact-agent-mode) |
+| Automatic model switching | One managed server at a time | [Run the manager](docs/vscode.md#automatic-model-switching). The first request loads the selected model. |
+| Dynamic RAM management | Muse adjusts its expert cache as memory pressure changes. | [Set a RAM target](docs/muse-spark.md#vs-code-speed-profile) |
+
 ## Benchmark guides
 
 **Subscription prompt test** and **sub prompt test** both use the [SaaS pricing-page prompt](docs/benchmark-pricing-page.txt) verbatim, with the [shared Playwright verifier](tools/pricing/verify.cjs) for every engine. Follow the [subscription test procedure](docs/benchmark-template.md#subscription-prompt-test).
@@ -172,13 +240,15 @@ For Flash Next Q8 or Q4, see [predictive SSD reads and independent ANE drafting]
 
 ### Compact agent mode
 
-Badger enables compact mode by default for tool-enabled chats on Flash Next, Qwen3-Next and DeepSeek V4.1. The default guidance is independent of the task and programming language. It asks agents to respect scope, use exact workspace paths and tool parameters, reuse existing abstractions and group related edits when safe. Web-specific helpers are opt-in. The guidance asks for a normal and edge case review before editing, direct edits when sufficient context is available, and reuse of verification results.
+Badger enables compact mode by default for tool-enabled chats on Flash Next, Qwen3-Next, Muse Spark and DeepSeek V4.1. Muse uses a shorter [tool guide](docs/muse-spark.md#vs-code-speed-profile). Qwen and DeepSeek use the same default guidance across tasks and programming languages. It asks agents to respect scope, use exact workspace paths and tool parameters, reuse existing abstractions and group related edits when safe. Web-specific helpers are opt-in. The guidance asks for a normal and edge case review before editing, direct edits when sufficient context is available, and reuse of verification results.
 
 In automatic tool mode, compact Qwen also checks the immediately preceding single tool result. It can suppress an identical denied call or a redundant check with an explicit stop-on-pass or repair-before-retry instruction. Badger gives the model one chance to choose a different action, then reports a skipped duplicate if necessary. A new user turn, intervening edit or required tool call bypasses this check. DeepSeek gets the guidance and stable tool ordering only.
 
 Compact mode sets no code-length targets or preferred file count. Model and client output limits still apply. Requested checks, accessibility and design remain part of the task. Plain chats receive no compact guidance. To disable it for a session, run `./badger serve Jundot-Qwen3.8-Flash-Next-oQ4e-mtp --no-compact-agent --vscode`. The startup log shows the selected mode.
 
 ### Muse Spark
+
+For the measured 110 GB setup, follow the [Muse speed profile](docs/muse-spark.md#vs-code-speed-profile). The command below uses your saved profile.
 
 Before launching Muse in the foreground, stop any other inference server that is using the available memory or the same port. Run this command from the repository root.
 
