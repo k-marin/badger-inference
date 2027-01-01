@@ -30,7 +30,8 @@ def build():
         if (mode not in ("100644", "100755") or stage != "0" or path.is_absolute()
                 or ".." in path.parts or any(part in (".badger", ".venv", ".git", "node_modules")
                                              or part.startswith(".env") for part in path.parts)
-                or (name not in PLAIN and path.name != ".gitignore" and path.suffix not in SUFFIXES)):
+                or (name not in PLAIN and name != "assets/badger.svg"
+                    and path.name != ".gitignore" and path.suffix not in SUFFIXES)):
             raise SystemExit(f"Review unexpected index entry: {name}")
         entries[name] = (mode, blob)
     required = PLAIN | {"THIRD_PARTY.md", "README.md", "requirements-macos-arm64-py312.lock",

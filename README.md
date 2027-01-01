@@ -1,4 +1,7 @@
-# Badger Inference
+<h1 align="center">
+  <img src="assets/badger.svg" alt="Badger logo" width="144" height="144"><br>
+  Badger Inference
+</h1>
 
 Run large mixture-of-experts language models locally on Apple Silicon. Badger reads MLX checkpoints in place, plans memory use and serves one model at a time through a local chat API. Depending on the model, it keeps weights resident, pages experts from SSD or reads only the n-gram rows needed for each token.
 

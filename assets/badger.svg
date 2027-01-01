@@ -1,0 +1,30 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 256 256" width="256" height="256" role="img" aria-labelledby="title">
+  <title id="title">Badger Inference</title>
+  <defs>
+    <linearGradient id="silver" x2="0" y2="1">
+      <stop stop-color="#fff"/>
+      <stop offset=".53" stop-color="#e3e7eb"/>
+      <stop offset="1" stop-color="#939da9"/>
+    </linearGradient>
+    <linearGradient id="gold" x2="0" y2="1">
+      <stop stop-color="#ffe860"/>
+      <stop offset="1" stop-color="#ffb400"/>
+    </linearGradient>
+    <g id="side">
+      <path fill="#1a1e24" d="M36 94C6 45 49 21 85 54L79 88Z"/>
+      <path fill="url(#silver)" d="M41 83C24 47 51 39 74 58L64 66Q41 51 41 83Z"/>
+      <path fill="url(#silver)" d="M55 74 17 133 32 128 19 156 72 181 65 166 104 201 73 150 48 106Z"/>
+      <path fill="#fff" d="M55 74 17 133 32 128 19 156 48 106Z"/>
+      <path fill="#747f8c" d="M19 156 65 166 72 181Z"/>
+      <path fill="#343a43" d="M54 74 101 103 111 146 90 118Z"/>
+      <path fill="url(#gold)" d="M55 111 96 128Q66 140 55 111Z"/>
+    </g>
+  </defs>
+  <path fill="#1a1e24" d="M128 25 96 29 49 69 5 145 18 141 9 160 86 197 83 188 113 219Q128 229 143 219L173 188 170 197 247 160 238 141 251 145 207 69 160 29Z"/>
+  <use href="#side"/>
+  <use href="#side" transform="translate(256) scale(-1 1)"/>
+  <path fill="#fff" d="M128 32 102 36 82 53 109 106 113 141 98 181 116 206H140L158 181 143 141 147 106 174 53 154 36Z"/>
+  <path fill="url(#silver)" d="M128 32 154 36 174 53 147 106 143 141 158 181 140 206H128Z"/>
+  <path fill="#1a1e24" d="M106 184Q105 177 113 176H143Q151 177 150 184L136 200Q128 205 120 200Z"/>
+  <path fill="#5a636e" d="M113 181H143L137 186H119Z"/>
+</svg>
