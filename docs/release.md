@@ -35,4 +35,6 @@ gitleaks dir --redact --config .gitleaks.toml "$stage"
 
 ## Update the Python lock
 
+The installer first installs the hash-pinned pip wheel in [requirements-bootstrap.lock](../requirements-bootstrap.lock) inside the checkout environment. Older versions such as pip 24.3.1 can fail with `Invalid version: 'music'` while reading optional extras from mlx-audio. When updating pip, verify the wheel hash and test `./install` in a fresh checkout with the older pip as well as the current one.
+
 Start with an empty CPython 3.12 arm64 environment on macOS 26. Install only binary wheels from `requirements.txt`, run `pip check`, then use `pip freeze` to capture the full dependency set. Download those pinned wheels with `pip download --only-binary=:all: --no-deps`. Review the upstream packages and record the SHA-256 of each selected wheel using `pip hash`. Update the [lock](../requirements-macos-arm64-py312.lock) and repeat the clean install and runtime checks. A new platform needs its own tested lock.
