@@ -9,6 +9,6 @@ Deduplicate identical normalized transactions by id, including equivalent amount
 Print one JSON array on stdout followed by a newline, including [] for a header with no data. On malformed records or conflicts summarize must raise ValueError. On invalid data or missing columns the CLI must exit 2 with no stdout and a useful stderr message identifying the CSV record number, counting the header as 1. Never emit partial totals. Write both files directly.
 
 For verification, run only the following command from the workspace after completing the requested files.
-python3 "$HOME/dev/badger-inference/tools/agent_suite/verify.py"
+python3 "../tools/agent_suite/verify.py"
 
 Do not install packages, write tests, modify the verifier or change files outside the workspace. If the verifier reports FAIL, repair only the requested application files and rerun the same command with --retry appended. Allow at most two repair rounds. Stop on PASS, BLOCKED or the second failed retry. Report the result, remaining failures and retry count. If you cannot write files or run verification, report BLOCKED.

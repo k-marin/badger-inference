@@ -98,6 +98,7 @@ class Draft:
         self.cache = model.make_mtp_cache()
         self.offset = offset
         self.pending = hidden
+        self.context = None
         self.blocks = self.proposed = self.accepted = 0
 
     def append(self):
@@ -106,27 +107,35 @@ class Draft:
         n = h.shape[1]
         if not 0 < n <= self.offset:
             raise ValueError("Invalid DSpark context length")
-        self.model.dspark_append_context(h, self.cache, start_offset=self.offset - n)
-        if any(c.offset != self.offset for c in self.cache):
-            raise RuntimeError("DSpark context does not match the target offset")
+        # Prompt lookup can skip drafting for several rounds. Only the most
+        # recent attention window is needed when the draft next runs.
+        context = h if self.context is None else self.mx.concatenate([self.context, h], axis=1)
+        window = self.model._config.sliding_window
+        self.context = context[:, -window:]
+        start = self.offset - self.context.shape[1]
+        if any(c.offset != start for c in self.cache):
+            if self.context.shape[1] != window:
+                raise RuntimeError("Non-contiguous DSpark context")
+            self.cache = self.model.make_mtp_cache()
+            for c in self.cache:
+                c.offset = start
         self.pending = None
 
     def propose(self, root, room, stops):
-        from omlx.patches.deepseek_v41.dspark import proposal_forward
-
         mx = self.mx
         self.blocks += 1
-        previous = mx.array([root])
-        scores, _ = proposal_forward(self.model, previous[None, :], self.cache, self.depth)
-        tokens, probabilities = [], []
-        for pos in range(min(self.depth, room)):
-            bias, _ = self.model.dspark_markov(previous)
-            step = scores[:, pos] + bias
-            previous = mx.argmax(step, axis=-1)
-            tokens.append(previous)
-            probabilities.append(mx.max(mx.softmax(step, axis=-1)))
-        # Enqueue the whole Markov chain before reading any candidate on the host.
-        ids = mx.concatenate(tokens)
+        probabilities = []
+
+        def greedy(logits):
+            probabilities.append(mx.max(mx.softmax(logits, axis=-1)))
+            return mx.argmax(logits, axis=-1)
+
+        ids = self.model.drafter.draft_block(
+            root, self.context, self.cache, self.depth + 1, sampler=greedy,
+        ).flatten()
+        self.context = None
+        if any(c.offset != self.offset for c in self.cache):
+            raise RuntimeError("DSpark context offset mismatch")
         probs = mx.stack(probabilities)
         mx.eval(ids, probs)
         if self.schedule is not None:

@@ -1,5 +1,7 @@
 # DeepSeek V4.1 Flash in VS Code with expert offload and MTP
 
+> Historical measurements from the retired runtime. For the current setup, see [standalone DSpark](standalone-dspark.md).
+
 For new todo app benchmarks, use the [standard three-file prompt](benchmark-prompt.txt) verbatim. Shorter prompts below document earlier trials and their reproduction.
 
 See [DeepSeek expert loading](deepseek-loading.md) for the follow-up 110 GB profile, the Metal idle experiment and VS Code results. The original baseline is preserved here.
@@ -34,7 +36,7 @@ In the CSV files, `first` and `dt` are seconds to the first ID and seconds after
 Use a single worker on the Mac. Keep another copy of this checkpoint out of memory. Build the existing native reader with `./native/muse/build` if it is missing. This is the measured Badger configuration.
 
 ```sh
-cd ~/dev/badger-inference
+# From the repository root
 model=mlx-community-DeepSeek-V4.1-Flash-1214-oQ4e-ngram-mtp
 BADGER_PROFILE=1 BADGER_DEEPSEEK_SYSTEM_TOKENS=20000 \
 BADGER_DEEPSEEK_BRANCHES=1 BADGER_DEEPSEEK_PREFETCH=1 \
@@ -91,11 +93,10 @@ Both predictive passes used every scheduled row (540 and 538). Repeated text mak
 Run the [offline verifier](../examples/verify_deepseek_rollback.py) with the servers stopped. From the repository, use the same environment as the server command with the following Python setup.
 
 ```sh
-R=/Applications/oMLX.app/Contents/Resources/Python
-PYTHONPATH="$R/framework-mlx-base/lib/python3.11/site-packages" \
+PYTHONPATH="$PWD" \
 BADGER_DEEPSEEK_OVERLAP=1 BADGER_DEEPSEEK_BALANCE=1 \
 BADGER_DEEPSEEK_FIT=1 BADGER_DEEPSEEK_BRANCHES=1 \
-"$R/cpython-3.11/bin/python3.11" examples/verify_deepseek_rollback.py "$model" --ram-gb 110
+"$PWD/.badger/venv/bin/python" examples/verify_deepseek_rollback.py "$model" --ram-gb 110
 ```
 
 The installed oMLX implementation of `mtp_partial_rollback` rebuilds the Engram hash history from the accepted input, truncates compressed growth to full groups and restores the unfinished projection tail. DSpark commits the anchor and accepted features only. Badger keeps its reset-on-error guard.

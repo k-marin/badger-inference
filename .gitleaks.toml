@@ -1,0 +1,9 @@
+[extend]
+useDefault = true
+
+[[allowlists]]
+description = "SHA-256 output token digests in four public benchmark fixtures"
+condition = "AND"
+paths = ['''(^|/)docs/flash-(cycle|hybrid|packed|vector)-stages\.json$''']
+regexTarget = "line"
+regexes = ['''^\s*"token_hash": "[0-9a-f]{64}"\s*$''']

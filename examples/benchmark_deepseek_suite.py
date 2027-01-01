@@ -10,7 +10,7 @@ MODEL = 'DeepSeek-V4.1-Flash-1214-oQ4e-ngram-mtp'
 ALIAS = 'mlx-community-' + MODEL
 HOME = Path.home()
 SPEED = HOME/'.config/badger-inference'/(ALIAS+'.speed.json')
-LOG = HOME/'.omlx/logs/server.log'
+LOG = Path(os.environ['OMLX_BENCH_LOG']) if os.getenv('OMLX_BENCH_LOG') else None
 DOC = Path(__file__).resolve().parents[1]/'docs'
 
 
@@ -20,9 +20,10 @@ def client(engine, folder):
         port, model = profile['port'], ALIAS
         key = (SPEED.parent/(ALIAS+'.key')).read_text().strip()
     else:
-        settings = json.loads((HOME/'.omlx/settings.json').read_text())
-        port, model = settings['server']['port'], MODEL
-        key = settings['auth']['api_key']
+        port, model = int(os.getenv("OMLX_BENCH_PORT", "8000")), MODEL
+        key = os.environ["OMLX_BENCH_KEY"]
+        if LOG is None:
+            raise ValueError("Set OMLX_BENCH_LOG to an explicit benchmark log file")
     provider = dict(npm='@ai-sdk/openai-compatible', name='DeepSeek local',
                     options=dict(baseURL=f'http://127.0.0.1:{int(port)}/v1',
                                  apiKey='{env:BENCH_LOCAL_KEY}'),

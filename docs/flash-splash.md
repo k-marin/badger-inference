@@ -1,8 +1,8 @@
 # Flash Next Q4 with Splash Metal
 
 ```sh
-./badger plan flash-next --splash
-./badger serve flash-next --splash
+./badger plan Jundot-Qwen3.8-Flash-Next-oQ4e-mtp --splash
+./badger serve Jundot-Qwen3.8-Flash-Next-oQ4e-mtp --splash
 ```
 
 This selects the installed Splash 1.9.3 engine on this Mac. Badger owns the authenticated loopback endpoint, OpenAI chat requests, compact guidance, tool parser, streaming and speed meter. The external Metal process receives token IDs through local pipes. It runs the target and DFlash2, schedules verification by measured cost, keeps INT8 KV and uses INT8 prefill where supported. The runtime can reuse prefixes within the session. Automatic verification width and reduced precision can change generated text. Remove `--splash` to return to Swift MTP. Select only `--dflash2 DIR` for independent Swift DFlash2.
@@ -36,7 +36,7 @@ Use a trusted release. Badger runs its packaged Python and engine. The tested ar
 ## Frontends
 
 ```sh
-./badger serve flash-next --splash --splash-api --max-concurrent-requests 2
+./badger serve Jundot-Qwen3.8-Flash-Next-oQ4e-mtp --splash --splash-api --max-concurrent-requests 2
 ```
 
 This alternative hands the foreground process to the upstream Splash server. It uses the configured alias, port and key on loopback. Use its own Chat, Responses, Messages, completions, token counting, structured output and metrics endpoints. It owns scheduling and tool formatting. Badger compact mode, VS Code registration, status files, custom request fields and per-request Badger output caps do not apply. The total context is still bounded by the Badger profile. Pass `--vision` for compatible checkpoints. Use `--persistent-cache` only if you intend to retain prefix data on disk. Stop with Ctrl-C before switching modes.
@@ -59,7 +59,7 @@ Both Splash frontends accept these options. The pinned release interprets size a
 With `--splash-api`, tune concurrent requests using `--queue-size`, `--request-timeout`, `--decode-share` and `--decode-gap`. A larger decode share gives active generations more time during a long prefill. A smaller gap shortens prefill slices.
 
 ```sh
-./badger serve flash-next --splash --splash-api --max-concurrent-requests 2 \
+./badger serve Jundot-Qwen3.8-Flash-Next-oQ4e-mtp --splash --splash-api --max-concurrent-requests 2 \
   --queue-size 8 --request-timeout 10m --decode-share 1 --decode-gap 50
 ```
 

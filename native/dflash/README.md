@@ -21,10 +21,9 @@ The DFlash worker ignores prompt lookup and numerical pattern settings. It propo
 ## Benchmark the running server
 
 ~~~bash
-R=/Applications/oMLX.app/Contents/Resources/Python
-export PYTHONPATH="$R/framework-mlx-base/lib/python3.11/site-packages"
+export PYTHONPATH="$PWD"
 out=$(mktemp -d)
-"$R/cpython-3.11/bin/python3.11" native/dflash/bench.py "$out/test.json" --controls --repeats 3
+"$PWD/.badger/venv/bin/python" native/dflash/bench.py "$out/test.json" --controls --repeats 3
 ~~~
 
 The four printed measurements after the task name are visible token count, streamed decode tokens/s, end-to-end tokens/s and stop reason. Todo uses the exact short prompt and a 4096-token cap. The LRU, CSV and queue controls measure the first 512 tokens. These requests have no Agent tool context. Prefix checkpoints can be reused on repeats. No completion is cached.

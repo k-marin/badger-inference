@@ -1,5 +1,7 @@
 # DeepSeek V4.1 Flash expert loading on a 128 GiB Mac
 
+> Historical measurements from the retired runtime. For the current setup, see [standalone DSpark](standalone-dspark.md).
+
 For new todo app benchmarks, use the [standard three-file prompt](benchmark-prompt.txt) verbatim. Shorter prompts below document earlier trials and their reproduction.
 
 On an M5 Max with a 110 GB Badger budget, **the native read phase fell from 27.72 to 24.22 ms per generated token** across three warm VS Code Agent file calls. Logical expert misses fell 17.3%, and pooled file decode rose 5.2%, from 20.38 to 21.44 t/s. Full turns finished in 44.03, 38.90 and 37.87 s. The 38.90 s median beat the earlier 40.79 s median by 1.90 s. One of the new trials took longer than any baseline warm turn.
@@ -45,14 +47,14 @@ The optional `BADGER_DEEPSEEK_WARM_SECONDS` setting accepts 0–120 seconds. Def
 Use [the launcher](../examples/serve_deepseek_editor.zsh) on this Mac once the prior engine is stopped. The alias must already point to the same checkpoint. Append `--vscode` for first registration.
 
 ```sh
-cd ~/dev/badger-inference
+# From the repository root
 zsh examples/serve_deepseek_editor.zsh
 ```
 
 The launcher lets you override either knob, for example `BADGER_DEEPSEEK_WARM_SECONDS=0 BADGER_DEEPSEEK_WARM_ROWS=6 zsh examples/serve_deepseek_editor.zsh`. This is the full measured command for a single worker.
 
 ```sh
-cd ~/dev/badger-inference
+# From the repository root
 model=mlx-community-DeepSeek-V4.1-Flash-1214-oQ4e-ngram-mtp
 BADGER_DEEPSEEK_STAGE=1 BADGER_DEEPSEEK_FIT=1 \
 BADGER_DEEPSEEK_OVERLAP=1 BADGER_DEEPSEEK_KEEP_DECODE=1 \

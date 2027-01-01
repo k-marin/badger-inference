@@ -3,10 +3,11 @@ set -eu
 cd "${0:A:h}"
 export HF_HUB_OFFLINE=1 PYTHONDONTWRITEBYTECODE=1
 root="${BADGER_ROOT:-$PWD/..}"
-R=/Applications/oMLX.app/Contents/Resources/Python
 export PYTHONPATH="$root"
+if [[ -z "${BADGER_PYTHON:-}" && -f "$root/.badger/venv/.ready" ]]; then
+  export BADGER_PYTHON="$root/.badger/venv/bin/python"
+fi
 if [[ -n "${BADGER_PYTHON:-}" ]]; then
   exec "$BADGER_PYTHON" -u benchmark.py "$@"
 fi
-export PYTHONPATH="$root:$R/framework-mlx-base/lib/python3.11/site-packages"
-exec "$R/cpython-3.11/bin/python3.11" -u benchmark.py "$@"
+exec python3 -u benchmark.py "$@"

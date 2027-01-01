@@ -4,6 +4,36 @@ Choose the task first. The best measured DeepSeek V4.1 profile for **short VS Co
 
 Start with the [benchmark template](benchmark-template.md). See the [independent sources and local audit](optimization-validation.md) for the limits of these comparisons. The [architecture guide](../architecture.md) explains how requests move through Badger. The [loader guide](architecture.md) covers tensor layout. The [automatic optimizer](automatic-optimization.md) documents the switches and fallbacks. Results below are local observations on the 128 GiB M5 Max. Recheck the thresholds on the next checkpoint.
 
+## Add a model with Codex
+
+Open the Badger Inference repository root in Codex, where `./badger`, `AGENTS.md` and `./test` live. Give Codex the exact publisher and checkpoint, your hardware, a memory target, and a task whose correctness you can check. Replace the bracketed fields in this request.
+
+> Add support for [publisher/checkpoint or local directory] to Badger on [chip, unified memory] with a [GB] process target. My priority is [workload and latency goal]. Read AGENTS.md, architecture.md and docs/optimization-playbook.md. Inspect the checkpoint configuration, tokenizer, chat template and tensor headers. Check for an existing adapter first. Use the publisher-qualified model ID. Keep inference independent of oMLX and reuse local weights where available. Tell me the disk requirement before downloading missing weights.
+>
+> If an adapter is missing, implement the smallest correct reference path and tests before optimizing. Check token IDs, stop conditions, tool calls and cache rollback. Profile prefill, decode, GPU waits and SSD reads. Change one bottleneck at a time. Keep approximations opt-in. Run ./test and compare cold and warm trials one engine at a time using the same prompt and verifier. Record timings, memory, correctness, failures and the exact launch command. Document limitations and distinguish simulated checks from real hardware runs.
+
+Start with these read-only checks for weights already on disk. Set `MODEL` to the checkpoint directory. The inspection or dry run may reject a new architecture. Keep the diagnostic for the adapter work.
+
+```sh
+./badger list
+./badger inspect "$MODEL"
+./badger auto-add "$MODEL" --ram-gb 95 --dry-run
+```
+
+If the adapter matches, repeat the last command without `--dry-run` to register an unconfigured model. Use its reported alias for `./badger verify ALIAS` and `./badger plan ALIAS`. Header checks alone cannot establish correct generation. For unfamiliar architectures, check the reference implementation and weight layout before reusing any kernel. Codex needs the weights and compatible hardware to measure real inference. A new model may require its own loader, attention implementation or Metal kernels.
+
+## Which optimizations apply
+
+| Workload | What Badger does | What to measure |
+|---|---|---|
+| Flash Next Q4 on M5 | Swift schedules target verification. Metal groups rows using the same experts, shares packed weight reads and fuses residual updates. DFlash2 proposes several tokens and the target checks them together. | Compare [normal and fast](flash-presets.md) with full expert counts. Track committed tokens per round, draft time and target verification time. |
+| Flash Next embedding tables | Read selected n-gram rows from mapped shards. With zero preloaded shards the OS can still cache recently accessed pages. This is separate from paging routed experts. | Compare first-token time, page faults and peak memory after a cold start and a repeat. |
+| Qwen Coder Next | The [Swift worker](../native/README.md) uses fused Metal decoding for supported resident weights. Prompt lookup can propose spans already present during edits. | Compare identical edits with lookup off and on. Include the cost of rejected spans. |
+| DeepSeek V4.1 | [Standalone DSpark](standalone-dspark.md) drafts from target hidden states. Badger keeps expert slots in RAM, streams misses from SSD and restores state after rejected proposals. | Track bytes per token, misses and replay time. Predictive prefetch slowed the recorded trials and stays opt-in. |
+| Repeated tool turns | Compatible workers reuse matching prompt state. Flash Next can retain recurrent checkpoints. Compact Agent guidance reduces unnecessary narration and repeat calls. | Compare exact repeats and changed suffixes. Count tool calls and retries, then verify the finished files. |
+
+A speedup in one row does not establish a gain on another architecture. For new ports, keep the same acceptance checks and use the [coding suite](agent-suite.md) to detect regressions outside the tuning task.
+
 ## Pick the first experiment
 
 | What the trace shows | Next paired test | Evidence to keep |

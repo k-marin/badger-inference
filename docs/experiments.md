@@ -65,9 +65,8 @@ A separate VS Code settings fixture verified registration, authentication (401 w
 From the checkout, use `./test` for offline tests, `./badger verify muse-spark` for the first bank, and `./badger verify qwen-coder` for the other layout. For the two-layer comparison, run the script with a Metal-capable interpreter. Stop large servers first to reduce contention.
 
 ```sh
-R=/Applications/oMLX.app/Contents/Resources/Python
-PYTHONPATH="$R/framework-mlx-base/lib/python3.11/site-packages" \
-  "$R/cpython-3.11/bin/python3.11" -B examples/compare_prefill.py --tokens 17597
+PYTHONPATH="$PWD" \
+  "$PWD/.badger/venv/bin/python" -B examples/compare_prefill.py --tokens 17597
 ```
 
 For the complete service, start one profile, run examples/client.py twice with identical prompts, then change one suffix. Log prompt length, reused prefix, reads, hits, elapsed time and peak memory. Compare cold and warm runs separately. The scripts use local data and do not submit measurements externally.

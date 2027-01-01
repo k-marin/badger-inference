@@ -112,23 +112,34 @@ def preflight():
         print(json.dumps(dict(versions=versions, cases=[casespec(c)[1] for c in CASES])))
 
 
+def prepare(case, parent):
+    """Keep verifier links outside the editable workspace, even for empty tasks."""
+    folder = Path(tempfile.mkdtemp(prefix="agent-", dir=parent))
+    subscription = case == "subscription"
+    verifier = HERE.parent / "pricing/verify.cjs" if subscription else HERE / "verify.py"
+    link = folder / "tools" / verifier.parent.name / verifier.name
+    link.parent.mkdir(parents=True)
+    link.symlink_to(verifier.resolve(strict=True))
+    root = folder / ("pricing-page" if subscription else case)
+    root.mkdir()
+    if not subscription:
+        for name, data in casespec(case)[0].items():
+            (root / name).write_bytes(data)
+    return root
+
+
 def main():
     parser = argparse.ArgumentParser()
     group = parser.add_mutually_exclusive_group()
     group.add_argument("--preflight", action="store_true")
-    group.add_argument("--prepare", choices=CASES)
+    group.add_argument("--prepare", choices=[*CASES, "subscription"])
     group.add_argument("--retry", action="store_true")
     args = parser.parse_args()
     if args.preflight:
         preflight()
         return 0
     if args.prepare:
-        folder = Path(tempfile.mkdtemp(prefix="agent-", dir=Path.cwd()))
-        root = folder / args.prepare
-        root.mkdir()
-        for name, data in casespec(args.prepare)[0].items():
-            (root / name).write_bytes(data)
-        print(root)
+        print(prepare(args.prepare, Path.cwd()))
         return 0
     root = Path.cwd()
     case = root.name

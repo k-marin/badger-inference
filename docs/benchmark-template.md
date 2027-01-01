@@ -22,7 +22,7 @@ Copy this file into `docs/` for a new checkpoint. Fill in the tables, keep the c
 Run from the repository root. The example uses a downloaded model directory. Replace the directory and budget. If the profile already exists, use its **ALIAS** from the configured list and skip registration.
 
 ```sh
-cd ~/dev/badger-inference
+# From the repository root
 ./badger list --by-size
 ./badger list --configured
 MODEL="$HOME/.omlx/models/Publisher/Model-4bit"
@@ -57,15 +57,14 @@ BADGER_PROFILE=1 ./badger serve "$ALIAS" --ram-gb "$RAM" --mode auto --optimize 
 
 ### Stream a fixed workload
 
-After **Badger ready**, open a second terminal. Substitute the same alias. These calls use the running server. They change its caches, so start a fresh server for the cold editor trial. The bundled Python on this Mac provides `tokenizers`.
+After **Badger ready**, open a second terminal. Substitute the same alias. These calls use the running server. They change its caches, so start a fresh server for the cold editor trial. The installed Badger environment provides `tokenizers`.
 
 ```sh
-cd ~/dev/badger-inference
+# From the repository root
 ALIAS=Publisher-Model-4bit
 ./badger status "$ALIAS"
-PY=/Applications/oMLX.app/Contents/Resources/Python
-export PYTHONPATH="$PY/framework-mlx-base/lib/python3.11/site-packages"
-"$PY/cpython-3.11/bin/python3.11" -B examples/benchmark_stream.py "$ALIAS" \
+export PYTHONPATH="$PWD"
+"$PWD/.badger/venv/bin/python" -B examples/benchmark_stream.py "$ALIAS" \
     --tokens 384 --repeats 3 \
     --prompt "$(cat docs/benchmark-prompt.txt)" \
     --prompt 'Write a Swift LRU cache with get and put. Return only code.' \
@@ -82,29 +81,41 @@ For a broader agent comparison, use the [coding suite](agent-suite.md). It pairs
 
 “Subscription prompt test” and “sub prompt test” are aliases for [the full pricing-page prompt](benchmark-pricing-page.txt). Submit it verbatim in one turn.
 
-For OpenCode CLI, redirect the file into standard input by appending `< "$HOME/dev/badger-inference/docs/benchmark-pricing-page.txt"` to the configured `opencode run` command. Leave the positional message empty. OpenCode 1.19.6 adds surrounding quotes and escapes internal ones when passed this multiline prompt as an argument. Confirm the first user text in the exported session matches the file byte for byte, including the trailing newline. Report a mismatched submission separately.
+Set `REPO` as shown below. For OpenCode CLI, redirect the file into standard input by appending `< "$REPO/docs/benchmark-pricing-page.txt"` to the configured `opencode run` command. Leave the positional message empty. OpenCode 1.19.6 adds surrounding quotes and escapes internal ones when passed this multiline prompt as an argument. Confirm the first user text in the exported session matches the file byte for byte, including the trailing newline. Report a mismatched submission separately.
 
-Use the [shared Playwright verifier](../tools/pricing/verify.cjs) for every engine and client. Never ask a model to write tests or change the verifier. The application stays dependency-free. This Mac uses the checkout at `$HOME/dev/badger-inference`. Keep the same path on every run.
+Use the [shared Playwright verifier](../tools/pricing/verify.cjs) for every engine and client. Never ask a model to write tests or change the verifier. The application stays dependency-free. Preparation creates a fresh empty workspace and a sibling `tools/pricing/verify.cjs` link to the original verifier. Keep the checkout and workspace parent in place through retries. The prompt works in a new editor terminal without exported variables.
 
 #### Before timing
 
 Use Node.js 20 or newer. Provision the verifier once from the checkout if dependencies are missing. The [lockfile](../tools/pricing/package-lock.json) pins Playwright. Install the matching browser only if absent.
 
 ```bash
-cd "$HOME/dev/badger-inference/tools/pricing"
+# From the repository root
+cd tools/pricing
 npm ci --ignore-scripts
 ./node_modules/.bin/playwright install chromium
 ```
 
-Before each run execute `node "$HOME/dev/badger-inference/tools/pricing/verify.cjs" --preflight`. Record its verifier SHA-256 and Playwright and Chromium versions. If preflight fails, record BLOCKED and stop. Disable jsdom guidance. Use one engine, a fresh chat and an empty directory named `pricing-page`. Use VS Code Agent mode when testing VS Code. Record the model, actual thinking setting, MTP depth, client limits, cache state, power and tool permissions. Keep thinking enabled on oMLX Flash Next unless explicitly testing a variant. The [Badger Flash Next adapter](../native/flash-next/README.md) defaults to thinking off. For an XHigh comparison, use `--reasoning-effort xhigh` and confirm the thinking token counts in the server log. Record compact mode separately. Badger Flash Next defaults to compact mode. Use `--no-compact-agent` for a noncompact control run.
+From the repository root, run this setup for **each** attempt before timing. Use a fresh shell or return to the repository root first. Set `RUN` to the campaign directory to keep related trials together. Only open the printed `pricing-page` folder in the editor. The Python helper prepares the directory only. Node runs the shared verifier.
+
+```bash
+export REPO="$(pwd -P)"
+RUN="${RUN:-${TMPDIR:-/tmp}}"
+WORK="$(cd "$RUN" && python3 "$REPO/tools/agent_suite/verify.py" --prepare subscription)" &&
+  cd "$WORK" &&
+  node "../tools/pricing/verify.cjs" --preflight &&
+  pwd -P
+```
+
+Record its verifier SHA-256 and Playwright and Chromium versions. If preflight fails, record BLOCKED and stop. Disable jsdom guidance. Use one engine, a fresh chat and an empty directory named `pricing-page`. Use VS Code Agent mode when testing VS Code. Record the model, actual thinking setting, MTP depth, client limits, cache state, power and tool permissions. Keep thinking enabled on oMLX Flash Next unless explicitly testing a variant. The [Badger Flash Next adapter](../native/flash-next/README.md) defaults to thinking off. For an XHigh comparison, use `--reasoning-effort xhigh` and confirm the thinking token counts in the server log. Record compact mode separately. Badger Flash Next defaults to compact mode. Use `--no-compact-agent` for a noncompact control run.
 
 #### During the run
 
 Send the linked prompt once, unchanged. The agent runs the following from the app directory. The second command is only for a failed run after application repairs.
 
 ```bash
-node "$HOME/dev/badger-inference/tools/pricing/verify.cjs"
-node "$HOME/dev/badger-inference/tools/pricing/verify.cjs" --retry
+node "../tools/pricing/verify.cjs"
+node "../tools/pricing/verify.cjs" --retry
 ```
 
 The script owns browser setup, selectors, timeouts, expected values and retries. Each group gets a fresh offline Chromium context using the local file URL. A failure in one group does not skip later groups.

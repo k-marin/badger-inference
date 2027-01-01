@@ -1,5 +1,7 @@
 # DeepSeek V4.1 Flash with OpenCode
 
+> Historical measurements from the retired runtime. For the current setup, see [standalone DSpark](standalone-dspark.md).
+
 For Badger versus oMLX DeepSeek comparisons, use the [standard four-case OpenCode suite](deepseek-suite.md) and report all cases, including failures.
 
 The profile targets the local mlx-community DeepSeek-V4.1-Flash-1214-oQ4e-ngram-mtp checkpoint on a 128 GiB Mac. Unload other large models before starting. The target is 110 GB. Badger still checks available memory at launch. Rebuild the native reader after updates.

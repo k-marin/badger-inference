@@ -12,7 +12,7 @@ def measure(model, banks, ids, warmup, mx, *, kv=None):
     """Replay tokens, including warm-up. Only timed tokens contribute to bank costs."""
     seconds = sync_seconds = 0.0
     synchronize = mx.synchronize
-    original = [bank.ensure_ids for bank in banks]
+    original = [bank.reserve for bank in banks]
 
     def timed_sync(*args, **kwargs):
         nonlocal sync_seconds
@@ -41,7 +41,7 @@ def measure(model, banks, ids, warmup, mx, *, kv=None):
         # adding any. Route ID copies can still wait for earlier GPU kernels.
         mx.synchronize = timed_sync
         for bank, fn in zip(banks, original, strict=True):
-            bank.ensure_ids = timed(fn)
+            bank.reserve = timed(fn)
         for pos, token in enumerate(ids):
             if pos == warmup:
                 seconds = sync_seconds = 0.0
@@ -62,7 +62,7 @@ def measure(model, banks, ids, warmup, mx, *, kv=None):
     finally:
         mx.synchronize = synchronize
         for bank, fn in zip(banks, original, strict=True):
-            bank.ensure_ids = fn
+            bank.reserve = fn
 
 
 def main():
@@ -73,7 +73,7 @@ def main():
     ap.add_argument("--warmup", type=int, default=64)
     ap.add_argument("--prefill", type=int, default=0, help="extra source tokens before the replay")
     ap.add_argument("--repeats", type=int, default=1, help="reset KV but reuse expert banks")
-    ap.add_argument("--reference", action="store_true", help="disable fused Metal")
+    ap.add_argument("--reference", action="store_true", help="disable native SSD reads and predictive prefetch")
     args = ap.parse_args()
     if args.prefill < 0 or args.repeats < 1:
         ap.error("Expected a nonnegative prefill length and at least one pass")
@@ -99,9 +99,9 @@ def main():
         ap.error("Requires a V4.1 checkpoint")
     source = args.source.read_text()
     plan = choose(store, p, "auto", p["ram_gb"], optimize=True)
-    from badger_inference.adapters import deepseek_prefill
-    store.prefill_width = deepseek_prefill.width(plan.usable, 512)
-    os.environ["BADGER_DEEPSEEK_METAL"] = "0" if args.reference else "1"
+    if args.reference:
+        os.environ["BADGER_DSPARK_PREFETCH"] = "0"
+        os.environ["BADGER_NATIVE_ROWS"] = "0"
     model, chat = deepseek_v41.load(store, args.alias, plan, False)
     ids = chat.tokenizer.encode(source, add_special_tokens=False)[:total]
     if len(ids) != total:
@@ -114,14 +114,16 @@ def main():
         if args.prefill:
             start = time.perf_counter()
             reads = sum(b.misses for b in banks)
-            scores = deepseek_prefill.run(model, kv, ids[:args.prefill], store,
-                                          lambda msg: print(msg, file=sys.stderr))
+            for pos in range(0, args.prefill, p["batch"]):
+                chunk = ids[pos:min(args.prefill, pos + p["batch"])]
+                scores = model(mx.array([chunk]), cache=kv)[0, -1]
+                mx.eval(scores)
             stats = dict(prefill=args.prefill, prefill_s=time.perf_counter() - start,
                          prefill_reads=sum(b.misses for b in banks) - reads,
                          first_prediction=int(mx.argmax(scores).item()))
             del scores
         result = measure(model, banks, ids[args.prefill:], args.warmup, mx, kv=kv)
-        result.update(decoder=type(model.layers[0]).__name__, input_sha256=fingerprint,
+        result.update(decoder=type(model.lm.layers[0]).__name__, input_sha256=fingerprint,
                       iteration=i+1, **stats)
         print(json.dumps(result, indent=2), flush=True)
         del kv

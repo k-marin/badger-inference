@@ -18,14 +18,14 @@ Batched requests start with fresh caches. The serial prefix cache and VS Code si
 Use the full Jundot Qwen3.8 Flash Next oQ4e checkpoint with zero preloaded PLE shards. The same local model alias works in both modes.
 
 ```sh
-./badger plan flash-next --max-concurrent-requests 2
-./badger serve flash-next --max-concurrent-requests 2
+./badger plan Jundot-Qwen3.8-Flash-Next-oQ4e-mtp --max-concurrent-requests 2
+./badger serve Jundot-Qwen3.8-Flash-Next-oQ4e-mtp --max-concurrent-requests 2
 ```
 
 For the optional Core ML experiment, install the dependencies below and use the following command after stopping the previous server.
 
 ```sh
-./badger serve flash-next --max-concurrent-requests 2 --ane-layers 1 --ram-gb 100
+./badger serve Jundot-Qwen3.8-Flash-Next-oQ4e-mtp --max-concurrent-requests 2 --ane-layers 1 --ram-gb 100
 ```
 
 Either feature selects the MLX text model with per-request sparse attention, recurrent and n-gram caches. The loader maps the 32 GB PLE table from the checkpoint and loads 73.26 GB of target weights. At a 131,072-token window the estimated total is 93.12 GB for two requests or 95.30 GB with one Core ML layer. Check available RAM with the same flags on `plan`.
@@ -63,10 +63,10 @@ A 554-token prompt with one output token took 538–563 ms with MLX alone and 54
 Run these experiments with the server stopped. They use the full local Q4 target and the optional Core ML dependencies above. The command neither starts an HTTP server nor changes a saved profile. It writes JSON lines to stdout and diagnostics to stderr.
 
 ```sh
-./badger ane-trial flash-next
-./badger ane-trial flash-next --trial draft
-./badger ane-trial flash-next --trial routes
-./badger ane-trial flash-next --trial shared
+./badger ane-trial Jundot-Qwen3.8-Flash-Next-oQ4e-mtp
+./badger ane-trial Jundot-Qwen3.8-Flash-Next-oQ4e-mtp --trial draft
+./badger ane-trial Jundot-Qwen3.8-Flash-Next-oQ4e-mtp --trial routes
+./badger ane-trial Jundot-Qwen3.8-Flash-Next-oQ4e-mtp --trial shared
 ```
 
 **Draft.** MLX trains a small feed-forward language model for five epochs on the Python files under `badger_inference` excluding files starting with `ane`. The weights stay local. Changes to the source corpus can change the results. The draft sees four tokens, uses 64-dimensional embeddings, a 512-unit hidden layer and the 2,048 most common tokens. The CPU looks up embeddings and selects tokens. Core ML runs the two learned projections. No target hidden states are inputs.

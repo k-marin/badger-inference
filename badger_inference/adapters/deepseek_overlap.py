@@ -151,10 +151,9 @@ def fill(bank, flat, needed, launch, sync, reader, fallback):
     try:
         victims = None
         if len(misses) - len(bank.free) > 1 and hasattr(bank, "_hotness"):
-            from omlx.patches.deepseek_v41.moe_offload import EVICTION_HALF_LIFE
             # All victims have the same score timestamp. Stable sorting
-            # preserves the vendor's oldest-first tie break across the batch.
-            decay = math.log(2.0) / EVICTION_HALF_LIFE
+            # preserves the oldest-first tie break across the batch.
+            decay = math.log(2.0) / getattr(bank, "eviction_half_life", 64)
             victims = iter(sorted((i for i in slots if i not in protected),
                                   key=lambda i: bank._hotness(i, decay)))
         for e in misses:

@@ -60,7 +60,6 @@ class PrefillPolicy(unittest.TestCase):
             mx = MagicMock()
             mx.array.side_effect = lambda ids: ids
             mx.get_peak_memory.return_value = 42
-            head = MagicMock()
             model = MagicMock()
             model._config.ced_prefill = ced
             kv = [SimpleNamespace(cache=["state", None])]
@@ -69,7 +68,6 @@ class PrefillPolicy(unittest.TestCase):
             modules = {
                 "mlx": SimpleNamespace(core=mx),
                 "mlx.core": mx,
-                "omlx.patches.deepseek_v41.head": head,
             }
             with patch.dict(sys.modules, modules):
                 run(model, kv, ids, store, lambda text: None)
@@ -82,7 +80,7 @@ class PrefillPolicy(unittest.TestCase):
             self.assertEqual([v for c in calls for v in c.args[0][0]], ids)
             carries = model.prefetch_engram.call_args_list
             self.assertEqual([c.args[0][0] for c in carries], [ids[7424:14848], ids[14848:], []])
-            head.project_logits.assert_called_once()
+            model.head.assert_called_once()
             self.assertEqual(model.return_value.__getitem__.call_args.args[0][1], slice(-1, None))
             self.assertEqual(mx.eval.call_count, 3)
 

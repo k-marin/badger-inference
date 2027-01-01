@@ -6,7 +6,7 @@ from pathlib import Path
 
 
 def verify(server, prompt):
-    """Use the live model in a single offline process. Verify all seven cache fields."""
+    """Use the live model in a single offline process. Verify all published cache fields."""
     mx, model, prefix = server.mx, server.model, server.prefix
     if len(prompt) < 125:
         raise ValueError("Provide at least 125 tokens")
@@ -19,22 +19,21 @@ def verify(server, prompt):
         states = []
         predictions = []
         for tokens in (chosen, changed):
-            kv = prefix.copy_deepseek(prefix.kv)
-            if kv is None:
-                raise RuntimeError("Cannot clone an incomplete prefix")
+            kv = [type(c).from_state([mx.array(a) for a in c.state], c.meta_state)
+                  for c in prefix.kv]
             output, taps = model(mx.array([tokens]), cache=kv, target_verify=True,
                                  return_dspark_hidden=True)
             mx.eval(output, taps)
             if not model.mtp_partial_rollback(kv, keep, len(tokens) - 1):
                 raise RuntimeError("Rollback failed")
-            if any(layer.size() != len(ids)+keep+1 or layer.has_pending() for layer in kv):
+            if any(layer.offset != len(ids)+keep+1 or layer.is_speculating for layer in kv):
                 raise RuntimeError("Invalid length or pending compressor state")
             states.append(kv)
             predictions.append(mx.argmax(output[0, keep]).item())
         checks = []
         for i, (left, right) in enumerate(zip(*states, strict=True)):
-            for j, (a, b) in enumerate(zip(left.state[0], right.state[0], strict=True)):
-                if a is None and b is None:
+            for j, (a, b) in enumerate(zip(left.state, right.state, strict=True)):
+                if a.size == 0 and b.size == 0:
                     continue
                 if a is None or b is None or a.shape != b.shape or a.dtype != b.dtype:
                     raise RuntimeError(f"State layout mismatch in layer {i}, field {j}")
@@ -61,7 +60,7 @@ def main():
     if any(HOME.glob("*.status.json")):
         parser.error("Stop Badger servers before an offline weight allocation")
     from badger_inference import server
-    from badger_inference.adapters import deepseek_v41, deepseek_prefill
+    from badger_inference.adapters import deepseek_v41
     from badger_inference.checkpoint import Store
     from badger_inference.planning import choose
 
@@ -73,7 +72,7 @@ def main():
     store.mtp_depth = 5
     store.lookup_depth = 15
     plan = choose(store, profile, "auto", args.ram_gb, optimize=True)
-    store.prefill_width = deepseek_prefill.width(plan.usable, 512)
+    server.BATCH = profile["batch"]
     server.store = store
     server.model, chat = deepseek_v41.load(store, args.alias, plan, False)
     try:
@@ -81,7 +80,7 @@ def main():
         source = "Review this Swift function. Explain the result.\n" + "let x = 27\n"*24
         verify(server, chat.tokenizer.encode(source, add_special_tokens=False))
     finally:
-        store.vendor.close()
+        store.close()
 
 
 if __name__ == "__main__":

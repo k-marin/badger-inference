@@ -88,21 +88,16 @@ class Speculation(unittest.TestCase):
         banks[0]._resize.assert_called_once_with(cache.capacities(95)[0])
 
     def test_context_offset_and_rejection(self):
-        ring = NS(offset=0)
-        model = NS(make_mtp_cache=lambda: [ring], _config=NS(dspark_block_size=5))
-        starts = []
-
-        def append(x, cache, start_offset):
-            starts.append(start_offset)
-            ring.offset = start_offset + x.shape[1]
-
-        model.dspark_append_context = append
+        model = NS(make_mtp_cache=lambda: [NS(offset=0)],
+                   _config=NS(dspark_block_size=5, sliding_window=128))
         draft = ds.Draft(np, model, np.ones((1, 128, 1)), 22075, 5)
         draft.append()
+        self.assertEqual(draft.cache[0].offset, 21947)
         draft.commit(np.arange(6).reshape(1, 6, 1), 22077, 2)
         self.assertEqual(draft.pending.flatten().tolist(), [0, 1])
         draft.append()
-        self.assertEqual(starts, [21947, 22075])
+        self.assertEqual(draft.cache[0].offset, 21949)
+        self.assertEqual(draft.context[0, -2:, 0].tolist(), [0, 1])
         with self.assertRaises(RuntimeError):
             draft.commit(np.zeros((1, 3, 1)), 22078, 2)
 

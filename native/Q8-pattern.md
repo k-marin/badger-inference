@@ -30,9 +30,8 @@ Run the following from the repository root with this model unloaded elsewhere.
 In a second terminal from the same directory run
 
 ~~~bash
-R=/Applications/oMLX.app/Contents/Resources/Python
-export PYTHONPATH="$R/framework-mlx-base/lib/python3.11/site-packages"
-P="$R/cpython-3.11/bin/python3.11"
+export PYTHONPATH="$PWD"
+P="$PWD/.badger/venv/bin/python"
 out=$(mktemp -d)
 "$P" native/benchmark_pattern.py "$out/base.json" --width 0 --controls
 for i in 1 2 3; do

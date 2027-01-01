@@ -19,18 +19,18 @@ launchctl bootout gui/$(id -u)/local.badger.manager
 launchctl bootstrap gui/$(id -u) ~/Library/LaunchAgents/local.badger.manager.plist
 ```
 
-By default the manager runs `./badger serve ALIAS` with the saved profile. Optional `~/.config/badger-inference/manager.json` settings are keyed by alias. Merge overrides with any existing settings. For example, `{"flash-next":{"args":["--preset","fast"]}}` enables the full-expert DFlash2 preset. Each entry also accepts an `env` object with string-valued `BADGER_` options. Only the DeepSeek V4.1 Flash 1214 alias supports `"deepseek_vscode": true` to use the tuned VS Code launcher. Keep the editor's advertised token limits in sync with launch overrides. Never supply `--vscode` to a managed child because it uses a private port.
+By default the manager runs `./badger serve ALIAS` with the saved profile. Optional `~/.config/badger-inference/manager.json` settings are keyed by alias. Merge overrides with any existing settings. For example, `{"Jundot-Qwen3.8-Flash-Next-oQ4e-mtp":{"args":["--preset","fast"]}}` enables the full-expert DFlash2 preset. Each entry also accepts an `env` object with string-valued `BADGER_` options. Only the DeepSeek V4.1 Flash 1214 alias supports `"deepseek_vscode": true` to use the tuned VS Code launcher. Keep the editor's advertised token limits in sync with launch overrides. Never supply `--vscode` to a managed child because it uses a private port.
 
 ## Flash Next Q4
 
-After [setting up the local draft](flash-presets.md#setup), launch the M5 configuration with `./badger serve flash-next --preset fastest --vscode`. It uses approximate verification with five experts on later rows. Choose `--preset fast` for ten experts throughout, or `--preset normal` to use the built-in draft.
+After [setting up the local draft](flash-presets.md#setup), launch the M5 configuration with `./badger serve Jundot-Qwen3.8-Flash-Next-oQ4e-mtp --preset fastest --vscode`. It uses approximate verification with five experts on later rows. Choose `--preset fast` for ten experts throughout, or `--preset normal` to use the built-in draft.
 
-Wait for **Badger ready** and open a new Agent chat with **flash-next (Badger)**. The three presets share one VS Code entry. Check the active preset with `./badger status flash-next`. To switch, stop the current server and start the next preset. See [launch commands and measured trade-offs](flash-presets.md).
+Wait for **Badger ready** and open a new Agent chat with **Jundot-Qwen3.8-Flash-Next-oQ4e-mtp (Badger)**. The three presets share one VS Code entry. Check the active preset with `./badger status Jundot-Qwen3.8-Flash-Next-oQ4e-mtp`. To switch, stop the current server and start the next preset. See [launch commands and measured trade-offs](flash-presets.md).
 
 ## Register a model
 
 ```sh
-cd ~/dev/badger-inference
+# From the repository root
 ./badger serve muse-spark --vscode
 ```
 
@@ -143,4 +143,4 @@ Requests are serialized. The body limit is 1 MiB. Decoding is greedy. Images, au
 
 ### Qwen prints a command or raw tool markup
 
-A literal Python block containing `view` is text. It does not read a file. Qwen3-Coder and Flash Next use the native XML template, validate the requested name and arguments, and return a structured tool call for VS Code to run. Badger never executes Markdown examples. After updating and restarting the server, refresh with `./badger vscode qwen-coder` or `./badger vscode flash-next`, and start a **new** Agent chat so earlier placeholders are not replayed. The server log should show a positive tools count. Turn on only the tools needed for the task. When no functions are supplied, attach the file directly.
+A literal Python block containing `view` is text. It does not read a file. Qwen3-Coder and Flash Next use the native XML template, validate the requested name and arguments, and return a structured tool call for VS Code to run. Badger never executes Markdown examples. After updating and restarting the server, refresh with `./badger vscode qwen-coder` or `./badger vscode Jundot-Qwen3.8-Flash-Next-oQ4e-mtp`, and start a **new** Agent chat so earlier placeholders are not replayed. The server log should show a positive tools count. Turn on only the tools needed for the task. When no functions are supplied, attach the file directly.

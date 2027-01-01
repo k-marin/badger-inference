@@ -27,11 +27,21 @@ For mixed recurrent and full-attention towers, trimming KV alone cannot rewind t
 |---|---|---|
 | Muse Spark Open 816B A42B | Custom text tower, grouped hybrid prefill, Ask and tools | Mixed precision, 62 layers, 8 of 256 experts selected per layer, Muse recipient format |
 | Qwen3-Coder-Next 8-bit | Python resident and hybrid, optional resident Swift + Metal, Ask and tools | Interleaved attention and recurrent layers, shared expert, native XML tool protocol |
-| DeepSeek V4.1 Flash 1214 | oMLX loader, hybrid Ask and Agent | SSD Engram, MXFP4 experts, native DSML and complete cache snapshots |
+| DeepSeek V4.1 Flash 1214 | Standalone MLX-VLM text loader, hybrid Ask and Agent | SSD Engram, MXFP4 slots, native DSML and DSpark verification |
 | DeepSeek V4 Flash | MLX-VLM text bridge, hybrid Ask and streaming | Family prompt encoder, limited SwiGLU and MXFP8 base projections |
 | GLM 5.3 Flash | MLX-VLM text bridge, hybrid Ask and streaming | Mixed 2/3-bit expert layouts and family-specific thinking delimiters |
 
 The earlier DeepSeek V4 Flash and GLM 5.3 profiles reset request state and omit vision, MTP and tools. V4.1 Flash supports tool calls with text inputs. Vision remains disabled. DSpark MTP is opt-in. A filename containing `mtp` does not enable speculative decoding. Qwen3 MoE, Mixtral and GLM4 MoE have experimental registry entries. Validate each checkpoint separately. See [DeepSeek and GLM checks](docs/deepseek-glm.md) for the exact downloads and observed errors.
+
+### DeepSeek V4.1 standalone
+
+The [standalone path](docs/standalone-dspark.md) uses the indexed checkpoint directly. Badger validates byte ranges, installs [shared expert banks](badger_inference/adapters/deepseek_bank.py) and binds three [draft stages](badger_inference/adapters/deepseek_native.py) to the target embeddings and vocabulary head. The only application interoperability needed for inference is optional model discovery. A forecast can request bytes but cannot choose a route. Only verified tokens reach the client.
+
+Each request owns a new target state and rotating draft caches. The [draft scheduler](badger_inference/adapters/deepseek_dspark.py) limits speculative work. The [verifier](badger_inference/adapters/deepseek_lookup.py) processes the anchor and candidates together. Full acceptance publishes a private trial state. Otherwise the original cache receives just the accepted rows including the anchor. This preserves compressor, Engram and sliding-window state across rejection.
+
+### Historical V4.1 integration
+
+The following V4.1 notes through section 2 describe an earlier implementation. Its private runtime integration was removed. Use the standalone instructions above for current controls, launch commands and performance.
 
 ### DeepSeek V4.1 tool turns
 
@@ -45,7 +55,7 @@ For follow-ups, automatic mode can continue a live cache if every processed toke
 
 A fused kernel built for resident weights cannot use a global expert number as a cache index. The [V4.1 Metal adapter](badger_inference/adapters/deepseek_metal.py) checks the installed oMLX runtime, layer geometry and quantization before specializing the loaded text tower. For one decode token it fuses attention and residual mixing, computes the gate and routing weights, then calls the existing expert bank. The bank fills missing rows and maps the six selected global IDs to local slots. Both projection kernels use those same slots. The gate scores still cover the full 384 experts. Prefill, the initial token and unsupported layouts retain the upstream block. The installed application and checkpoint files stay unchanged.
 
-This adapter uses private oMLX kernel interfaces. After updating oMLX, check the startup count, exercise real tool calls and repeat the fixed-token comparison. Omit `--lookup` and use `BADGER_DEEPSEEK_METAL=0` for the reference decoder with the same prefill scheduler. An exact slot test used global experts 379, 3, 77, 0, 291 and 205 in slots 106 through 101. With identical inputs and weights on layers 1, 20 and 40, the resulting BF16 outputs matched the resident kernel exactly. End-to-end floating-point operation order can still affect greedy decoding.
+This historical adapter used private oMLX kernel interfaces. Omit `--lookup` and use `BADGER_DEEPSEEK_METAL=0` for the reference decoder with the same prefill scheduler. An exact slot test used global experts 379, 3, 77, 0, 291 and 205 in slots 106 through 101. With identical inputs and weights on layers 1, 20 and 40, the resulting BF16 outputs matched the resident kernel exactly. End-to-end floating-point operation order can still affect greedy decoding.
 
 **Profile the waiting time separately.** For the [measured run](docs/deepseek-glm.md), a wrapper timed each bank's synchronous `ensure_ids` call. This includes cache management, synchronization and reads. The remaining wall time includes the router wait, attention, projections, Python and other runtime operations. Subtracting the bank time cannot tell us the GPU utilization. A native C reader changed little, while fused Metal reduced time outside the bank. Replacing Python bookkeeping with assembly would still leave the dependent GPU operations and the storage traffic. Record the token stream, exclude warm-up consistently, and measure final editor latency separately from decode throughput.
 

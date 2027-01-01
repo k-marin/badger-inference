@@ -1,0 +1,14 @@
+Badger Inference
+Copyright Badger Inference contributors
+
+The Apache License 2.0 in LICENSE applies to original Badger contributions.
+It does not relicense third-party material, models or data.
+
+The Muse Spark Open text tower in badger_inference/adapters/tower.py is
+adapted from the staccs lecore checkpoint. Its separate terms remain in
+licenses/Muse.md and licenses/Muse-Usage.md. Redistribution review is pending.
+
+Patches in native/flash-next and native/dflash contain modified portions of
+MLX, MLX Swift and MLX Swift LM. The corresponding MIT notices appear in
+licenses/mlx.txt, licenses/mlx-swift.txt and licenses/mlx-swift-lm.txt.
+See THIRD_PARTY.md for component boundaries.

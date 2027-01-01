@@ -3,8 +3,11 @@ import json, os, http.client, pathlib
 base = pathlib.Path(
     os.environ.get("BADGER_HOME", pathlib.Path.home() / ".config/badger-inference")
 )
-alias = "flash-next"
-port = json.load(open(base / "models.json"))[alias]["port"]
+profiles = json.loads((base / "models.json").read_text())
+alias = "Jundot-Qwen3.8-Flash-Next-oQ4e-mtp"
+if alias not in profiles:
+    alias = "flash-next"
+port = profiles[alias]["port"]
 key = (base / (alias + ".key")).read_text().strip()
 requests = [
     ("What is six times seven? Reply in digits only.", "42"),

@@ -5,7 +5,7 @@ import re
 import socket
 
 from .adapters import flash_next
-from .config import ROOT, path_of, validate_id, validate_profiles
+from .config import ROOT, OMLX_ROOT, path_of, validate_id, validate_profiles
 
 
 def next_port(data):
@@ -26,7 +26,7 @@ def next_port(data):
 
 def default_alias(root):
     """Keep the oMLX publisher or the OBadger conversion name visible."""
-    library = ROOT.resolve()
+    library = ROOT.resolve() if root.is_relative_to(ROOT.resolve()) else OMLX_ROOT
     if root.is_relative_to(library) and len(root.relative_to(library).parts) >= 2:
         name = "-".join(root.relative_to(library).parts)
     elif root.name.startswith("OBadger-"):

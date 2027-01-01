@@ -46,6 +46,8 @@ export SUITE="$HOME/badger-benchmarks/deepseek-pair-01"
 caffeinate -i python3 examples/benchmark_deepseek_suite.py badger "$SUITE"
 ```
 
+The optional comparison client takes credentials from `OMLX_BENCH_KEY`, the server port from `OMLX_BENCH_PORT` (default 8000) and a separate log file from `OMLX_BENCH_LOG`. Supply these only to the comparison process. It no longer searches for app settings or logs.
+
 After the leg ends, stop the idle Badger server. In oMLX, select `mlx-community/DeepSeek-V4.1-Flash-1214-oQ4e-ngram-mtp`, turn on SSD Engram offload, MoE expert offload at **28% resident**, and Lightning MTP. Check that the machine has enough memory for this profile. Load it and confirm the server log reports 108/384 experts resident per layer and DSpark active. Use the local HTTP endpoint and oMLX default log location. Then run the other leg and produce a sanitized report.
 
 ```sh

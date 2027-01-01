@@ -13,7 +13,7 @@ from contextlib import ExitStack
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
-from .config import HOME
+from .config import HOME, resolve_alias
 from .vscode import token
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -152,8 +152,11 @@ class Handler(BaseHTTPRequestHandler):
                 raise ValueError("Invalid request length")
             raw = self.rfile.read(size)
             body = json.loads(raw)
-            if not isinstance(body, dict) or body.get("model") != self.server.alias:
+            if not isinstance(body, dict) or resolve_alias(body.get("model"), (self.server.alias,)) != self.server.alias:
                 raise ValueError("Unknown model on this port")
+            if body["model"] != self.server.alias:
+                body["model"] = self.server.alias
+                raw = json.dumps(body, ensure_ascii=False).encode()
             if not isinstance(body.get("messages"), list) or not body["messages"]:
                 raise ValueError("Expected chat messages")
         except (ValueError, RecursionError) as exc:

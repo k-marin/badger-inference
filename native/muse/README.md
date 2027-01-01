@@ -14,20 +14,18 @@ Unload other engines before starting a verifier or the server. Building the opti
 ./native/muse/build
 ./test
 ./badger verify muse-spark
-PY=/Applications/oMLX.app/Contents/Resources/Python
-export PYTHONPATH="$PY/framework-mlx-base/lib/python3.11/site-packages"
-"$PY/cpython-3.11/bin/python3.11" -B native/muse/verify_pair.py
+export PYTHONPATH="$PWD"
+"$PWD/.badger/venv/bin/python" -B native/muse/verify_pair.py
 BADGER_PROFILE=1 ./badger serve muse-spark --ram-gb 100 --muse-draft 6 --vscode
 ```
 
 Choose **muse-spark (Badger)** in VS Code Ask. Keep the same chat for follow-ups. To reproduce the measurements, start with an idle fresh server for each suite. Run the [seven requests](../../docs/muse-spark.md#reproduce-on-any-configured-text-alias) in a second terminal. Then run the checked edit series below. Use the same input order, memory setting, server lifetime and background workload when comparing versions.
 
 ```sh
-PY=/Applications/oMLX.app/Contents/Resources/Python
-export PYTHONPATH="$PY/framework-mlx-base/lib/python3.11/site-packages"
+export PYTHONPATH="$PWD"
 for variant in filtered loop compact aggregate
 do
-  "$PY/cpython-3.11/bin/python3.11" -B examples/benchmark_muse_edits.py --case "$variant"
+  "$PWD/.badger/venv/bin/python" -B examples/benchmark_muse_edits.py --case "$variant"
 done
 ```
 
@@ -132,7 +130,7 @@ In the CSV, times are seconds. Stream t/s uses visible tokens after the first ch
 After the first 24 edits, the fastest answer was 19.13 t/s. We selected another case to combine a short function with a single change at the end. Each request asks for a filtered sum with a different final multiplier. This is a deliberately favorable workload. Reproduce it on the same server by running the following command twice.
 
 ```sh
-"$PY/cpython-3.11/bin/python3.11" -B examples/benchmark_muse_edits.py --case sum
+"$PWD/.badger/venv/bin/python" -B examples/benchmark_muse_edits.py --case sum
 ```
 
 | Pass | All six t/s | Last five t/s | Last five full request t/s | Per-request t/s in order |

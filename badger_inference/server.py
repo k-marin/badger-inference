@@ -169,6 +169,20 @@ class Prefix:
         return True
 
     def start(self, ids, *, capture=False):
+        if capture and getattr(store, "portable_v41", False):
+            self.reset()
+            window = model._config.sliding_window
+            taps = None
+            for start in range(0, len(ids), BATCH):
+                self.heartbeat()
+                chunk = ids[start:start + BATCH]
+                output, hidden = model(mx.array([chunk]), cache=self.kv, return_dspark_hidden=True)
+                scores = output[0, -1]
+                taps = hidden if taps is None else mx.concatenate([taps, hidden], axis=1)
+                taps = mx.contiguous(taps[:, -window:])
+                mx.eval(scores, taps)
+                self.ids.extend(chunk)
+            return scores, taps
         if not hasattr(self, "kv"):
             self.reset()
         same = 0
@@ -306,7 +320,8 @@ class Prefix:
                 scores = (result.logits if store.adapter.vlm else result)[0, -1]
                 mx.eval(scores)
                 self.ids.extend(chunk)
-                if (store.family == "deepseek_v41" and len(chunk) == BATCH
+                if (store.family == "deepseek_v41" and not getattr(store, "portable_v41", False)
+                        and len(chunk) == BATCH
                         and len(ids) - n < 2 * BATCH
                         and os.getenv("BADGER_DEEPSEEK_REUSE", "1") == "1"):
                     self.save_deepseek()
@@ -341,6 +356,8 @@ def generate(ids, limit, recipients=("user",), tools=None, lookup=0, pattern=0,
             p.slots.predict()
     profile = store.budget.mode in ("hybrid", "deepseek_v41") and os.getenv("BADGER_PROFILE") == "1"
     experts = getattr(store, "expert_profile", None) if profile else None
+    if profile and getattr(store, "portable_v41", False):
+        experts = store.budget
     first = None
     stages = getattr(store, "stages", 0)
     ahead = getattr(store, "ahead", None)
@@ -596,6 +613,11 @@ def generate(ids, limit, recipients=("user",), tools=None, lookup=0, pattern=0,
                 f"p50 {1000*waits[len(waits)//2]:.3f} ms "
                 f"p95 {1000*waits[int(.95*len(waits))]:.3f} ms")
             gaps.clear()
+        if profile and getattr(store, "portable_v41", False):
+            banks = store.vendor._moe_offload_slots
+            log("V4.1 cumulative prefetch used/scheduled",
+                sum(b.useful for b in banks), sum(b.scheduled for b in banks),
+                "replayed blocks", model.replays)
         if profile and getattr(store, "stages", 0) > stages:
             log("Muse staged layers", store.stages - stages)
         if profile and ahead:
@@ -963,6 +985,8 @@ class Handler(BaseHTTPRequestHandler):
             if not 0 < size <= 2**20:
                 raise ValueError("Invalid request length")
             body = json.loads(self.rfile.read(size))
+            from .config import resolve_alias
+            body["model"] = resolve_alias(body["model"], (NAME,))
             if body["model"] != NAME:
                 raise ValueError("Unknown model")
             if "badger_verify_rows" in body and store.family != "deepseek_v41":

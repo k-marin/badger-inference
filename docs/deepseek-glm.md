@@ -2,7 +2,7 @@
 
 For new todo app benchmarks, use the [standard three-file prompt](benchmark-prompt.txt) verbatim. Shorter prompts below document earlier trials and their reproduction.
 
-The three profiles in this table use the MLX-VLM language models bundled with oMLX on this Mac. They support Ask chat and streaming. They omit vision, speculative multi-token prediction (MTP) and tool calling. The checkpoints stay intact.
+These historical measurements used a bundled MLX-VLM build. Current installations use the locked packages. They support Ask chat and streaming. They omit vision, speculative multi-token prediction (MTP) and tool calling. The checkpoints stay intact.
 
 | Local alias | Jundot download | Indexed GB | Text GB | Base GB | Routed experts |
 |---|---|---:|---:|---:|---|
@@ -12,10 +12,10 @@ The three profiles in this table use the MLX-VLM language models bundled with oM
 
 ## DeepSeek V4.1 Flash 1214
 
-The V4.1 adapter uses the installed oMLX application's V4.1 loader, tokenizer protocol and expert cache. It supports the converted MXFP4 layout with indexed FP8 Engram tables. Use **Ask** for answers in chat and **Agent** for workspace changes. The V4.1 adapter supports native DSML tool calls. Vision inputs remain disabled. For optional speculative decoding, see [DSpark verified drafting](#dspark-verified-drafting). The checkpoint name describes the stored weights.
+Use [standalone DSpark](standalone-dspark.md) for current commands. The previous oMLX runtime integration has been removed. The measurements and tuning flags below document the earlier implementation.
 
 ```sh
-cd ~/dev/badger-inference
+# From the repository root
 model=mlx-community-DeepSeek-V4.1-Flash-1214-oQ4e-ngram-mtp
 ./badger plan "$model" --ram-gb 100 --optimize auto
 ./badger verify "$model"
@@ -87,7 +87,7 @@ Use `--optimize auto` with the installed oMLX V4.1 loader. The profile's normal 
 A smaller explicit profile batch stays small. With automatic optimization, `BADGER_DEEPSEEK_BATCH=4096` sets a specific cap for a run. `BADGER_DEEPSEEK_CED=0` disables the bounded decoder path. `BADGER_DEEPSEEK_REUSE=0` disables prefix reuse. For the previous implementation, start the same server with `--optimize off`. Stop the current instance before starting a different one.
 
 ```sh
-cd ~/dev/badger-inference
+# From the repository root
 model=mlx-community-DeepSeek-V4.1-Flash-1214-oQ4e-ngram-mtp
 ./badger set-ram "$model" 110
 ./badger serve "$model" --optimize auto --vscode
@@ -154,12 +154,11 @@ To repeat the fixed-input comparison, stop other model servers first. Run from t
 
 ```sh
 model=mlx-community-DeepSeek-V4.1-Flash-1214-oQ4e-ngram-mtp
-runtime=/Applications/oMLX.app/Contents/Resources/Python
 file=badger_inference/server.py
 for variant in reference metal; do
     if [ "$variant" = reference ]; then option=--reference; else option=; fi
-    HF_HUB_OFFLINE=1 PYTHONPATH="$runtime/framework-mlx-base/lib/python3.11/site-packages" \
-        "$runtime/cpython-3.11/bin/python3.11" examples/benchmark_deepseek_decode.py \
+    HF_HUB_OFFLINE=1 PYTHONPATH="$PWD" \
+        "$PWD/.badger/venv/bin/python" examples/benchmark_deepseek_decode.py \
         "$model" "$file" $option
 done
 ```
@@ -220,7 +219,7 @@ Measure both file creation and the last assistant message. A warm result shows t
 Use this when an answer will reuse code included in the request. With `--lookup 15`, Badger can check up to 15 proposed tokens alongside one known token per Metal forward. Every accepted token must be DeepSeek's own greedy choice. The draft comes from the current request after its last user marker. No extra weights or autocomplete server are loaded. The feature uses the installed V4.1 verification and rollback functions with the offloaded Metal adapter. These lookup-only measurements leave DSpark MTP disabled.
 
 ```sh
-cd ~/dev/badger-inference
+# From the repository root
 model=mlx-community-DeepSeek-V4.1-Flash-1214-oQ4e-ngram-mtp
 BADGER_PROFILE=1 BADGER_DEEPSEEK_SYSTEM_TOKENS=20000 \
   ./badger serve "$model" --ram-gb 110 --optimize auto --compact-agent --lookup 15 --vscode
@@ -235,12 +234,11 @@ Automatic Metal mode keeps frequently requested experts resident after sorted pr
 Run in another terminal with the server above already running. Set `file` to a local HTML file with a single `<title>Todo</title>` and `<h1>Todo</h1>`. The benchmark sends its contents only to the configured loopback endpoint. It checks the title and heading change, the surrounding code, the finish reason, and exact equality between answers. It leaves the file untouched.
 
 ```sh
-cd ~/dev/badger-inference
+# From the repository root
 model=mlx-community-DeepSeek-V4.1-Flash-1214-oQ4e-ngram-mtp
-runtime=/Applications/oMLX.app/Contents/Resources/Python
 file=/path/to/index.html
-PYTHONPATH="$runtime/framework-mlx-base/lib/python3.11/site-packages" \
-  "$runtime/cpython-3.11/bin/python3.11" examples/benchmark_deepseek_edits.py \
+PYTHONPATH="$PWD" \
+  "$PWD/.badger/venv/bin/python" examples/benchmark_deepseek_edits.py \
   "$model" "$file" --reverse
 ```
 
@@ -274,7 +272,7 @@ The edit used 22,745 prompt tokens. DeepSeek accepted 521 of 540 proposed tokens
 For the mlx-community V4.1 Flash 1214 checkpoint, the following command enables the measured coding allocation. Only run it with the previous server stopped. Keep the registered provider and select the Badger entry for this publisher in a fresh VS Code Agent chat.
 
 ```sh
-cd ~/dev/badger-inference
+# From the repository root
 model=mlx-community-DeepSeek-V4.1-Flash-1214-oQ4e-ngram-mtp
 BADGER_DEEPSEEK_BALANCE=1 BADGER_DEEPSEEK_RETAIN=1 \
 BADGER_PROFILE=1 BADGER_DEEPSEEK_SYSTEM_TOKENS=20000 \
@@ -315,11 +313,10 @@ Mean elapsed time fell by 10.2%. All 97 predictions per pass matched, including 
 To run a similar check on an unchanged source file, use the benchmark with the server stopped. Choose a file with at least 1,632 tokens. Compare the second iteration and the prediction hashes across settings. The first pass populates the expert cache.
 
 ```sh
-runtime=/Applications/oMLX.app/Contents/Resources/Python
 for retain in 0 1; do
   BADGER_DEEPSEEK_BALANCE=1 BADGER_DEEPSEEK_RETAIN=$retain HF_HUB_OFFLINE=1 \
-  PYTHONPATH="$runtime/framework-mlx-base/lib/python3.11/site-packages" \
-  "$runtime/cpython-3.11/bin/python3.11" examples/benchmark_deepseek_decode.py \
+  PYTHONPATH="$PWD" \
+  "$PWD/.badger/venv/bin/python" examples/benchmark_deepseek_decode.py \
     "$model" badger_inference/server.py --prefill 1536 --tokens 96 --warmup 0 --repeats 2
 done
 ```
@@ -348,7 +345,7 @@ The warm file call took 99.10 ms per token after the first. Even eliminating its
 For new code, try the V4.1 Flash 1214 checkpoint's own prediction head. This is opt-in. Use the published alias below with the local profile. Stop the previous server first.
 
 ```sh
-cd ~/dev/badger-inference
+# From the repository root
 model=mlx-community-DeepSeek-V4.1-Flash-1214-oQ4e-ngram-mtp
 BADGER_DEEPSEEK_BALANCE=1 BADGER_DEEPSEEK_RETAIN=1 \
 BADGER_DEEPSEEK_SYSTEM_TOKENS=20000 BADGER_PROFILE=1 \
@@ -436,7 +433,7 @@ See the [VS Code comparison with stock MTP, cache trials and rollback audit](dee
 This opt-in profile targets the offloaded mlx-community V4.1 Flash 1214 conversion with the resident DSpark head. Use the command below to prioritize generation throughput. For the fastest measured short Agent chats, change `BADGER_DEEPSEEK_ELASTIC=1` to `BADGER_DEEPSEEK_ELASTIC=0`. Run one instance at a time. Stop the previous server first. Build the local reader once if `native/.build-muse/rows.dylib` is missing.
 
 ```sh
-cd ~/dev/badger-inference
+# From the repository root
 ./native/muse/build
 model=mlx-community-DeepSeek-V4.1-Flash-1214-oQ4e-ngram-mtp
 BADGER_DEEPSEEK_ELASTIC=1 BADGER_DEEPSEEK_STAGE=1 BADGER_DEEPSEEK_FIT=1 \

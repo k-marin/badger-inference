@@ -9,3 +9,15 @@ __pycache__/
 *.key
 *.log
 .badger/
+.env.*
+!.env.example
+*.pem
+*.p12
+*.dylib
+*.vsix
+dist/
+/build/
+.ruff_cache/
+.pytest_cache/
+node_modules/
+*.safetensors.index.json

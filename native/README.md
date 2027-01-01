@@ -7,14 +7,15 @@ This directory is an optional resident Qwen3-Next runtime for Apple Silicon. It 
 Use the native directory in the Badger checkout. Build once on a fresh checkout with Xcode and the Metal Toolchain installed. The build fetches Swift package dependencies. Model weights are always local.
 
 ```sh
-cd ~/dev/badger-inference/native
+# From the repository root
+cd native
 ./build
 ```
 
 For VS Code, start the server from the repository root after building. Stop any existing server for this alias first.
 
 ```sh
-cd ~/dev/badger-inference
+# From the repository root
 ./badger serve qwen-coder --swift --vscode
 ```
 
@@ -78,7 +79,7 @@ and measures full decode throughput, excluding prefill.
 Use this when the prompt contains source code and the answer will include substantial unchanged sections. The current worker uses the original 8-bit checkpoint with the same in-memory FP16 conversion as fused decode. No external draft model is needed.
 
 ```sh
-cd ~/dev/badger-inference
+# From the repository root
 ./badger serve qwen-coder --swift --lookup 96 --vscode
 ```
 
@@ -91,10 +92,9 @@ After a ten-token suffix matches the current prompt, the next greedy token must 
 Run these in a second terminal with the Q8 Swift server running. The files include prompts, generated text and timings. The edit tasks read three Badger Python source files and leave them unchanged.
 
 ```sh
-cd ~/dev/badger-inference
-R=/Applications/oMLX.app/Contents/Resources/Python
-export PYTHONPATH="$R/framework-mlx-base/lib/python3.11/site-packages"
-PY="$R/cpython-3.11/bin/python3.11"
+# From the repository root
+export PYTHONPATH="$PWD"
+PY="$PWD/.badger/venv/bin/python"
 "$PY" native/compare_chat.py swift /tmp/edits-q8.json --edits --complete --lookup 96
 "$PY" native/compare_chat.py swift /tmp/edits-control.json --edits --complete --lookup 0
 "$PY" native/compare_chat.py swift /tmp/fresh-q8.json --lookup 96
@@ -129,10 +129,9 @@ For new conversions, use the [Badger naming convention](../docs/configuration.md
 To reproduce the conversion on a fresh install, use the commands below once. The converter expects the NexVeridian 8-bit shard layout with each quantized tensor and its parameters in the same shard. It requires a new output directory and about 45 GB of free space. The source and the destination can coexist on disk.
 
 ```sh
-cd ~/dev/badger-inference
-R=/Applications/oMLX.app/Contents/Resources/Python
-export PYTHONPATH="$R/framework-mlx-base/lib/python3.11/site-packages"
-PY="$R/cpython-3.11/bin/python3.11"
+# From the repository root
+export PYTHONPATH="$PWD"
+PY="$PWD/.badger/venv/bin/python"
 ALIAS="OBadger-Qwen3-Coder-Next-4bit"
 DEST="$HOME/.config/badger-inference/models/$ALIAS"
 "$PY" native/pack4.py "$HOME/.omlx/models/NexVeridian/Qwen3-Coder-Next-8bit" "$DEST"
@@ -179,7 +178,8 @@ This compares complete runtime implementations. The Python and Swift packages ma
 Use the installed CLI from this directory. A new checkout needs `./build` once. Stop the Qwen server before starting the benchmark so it can allocate one resident model.
 
 ```sh
-cd ~/dev/badger-inference/native
+# From the repository root
+cd native
 ./bench --fused --tokens 40 --repeats 7
 ./bench --fused --generate --prompt 'Write a Swift function to merge two sorted arrays.' --tokens 256
 ```
@@ -205,7 +205,8 @@ A separate 128-token run with five repeats measured 103.18 tokens/s for fused Sw
 ## Profiling and tuning
 
 ```sh
-cd ~/dev/badger-inference/native
+# From the repository root
+cd native
 ./bench --fp16 --tokens 40 --repeats 7
 ./bench --fp16 --tokens 40 --repeats 7 --tune-metal
 ./bench --profile --fp16 --tokens 40 --repeats 3 --tune-metal

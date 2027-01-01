@@ -207,11 +207,49 @@ def file_boundary(text, names):
     return CLOSE if text.endswith("\n") else "\n" + CLOSE
 
 
+_INVOKE = re.compile(r'<｜DSML｜ invoke name="([^"<>\s]+)">')
+_PARAMETER = re.compile(r'<｜DSML｜ parameter name="([^"<>]+)" string="(true|false)">')
+_END_PARAM = "</｜DSML｜ parameter>"
+
+
+def parse_tool_call(block):
+    """Read complete DSML frames, preserving raw strings including code and newlines."""
+    calls = []
+    pos = 0
+    while pos < len(block):
+        if block[pos].isspace():
+            pos += 1
+            continue
+        invoke = _INVOKE.match(block, pos)
+        if not invoke:
+            raise ValueError("Expected invocation")
+        pos = invoke.end()
+        args = {}
+        while True:
+            while pos < len(block) and block[pos].isspace():
+                pos += 1
+            if block.startswith(_INVOKE_END, pos):
+                pos += len(_INVOKE_END)
+                break
+            param = _PARAMETER.match(block, pos)
+            if not param or param[1] in args:
+                raise ValueError("Invalid or duplicate parameter")
+            end = block.find(_END_PARAM, param.end())
+            if end < 0:
+                raise ValueError("Unterminated parameter")
+            raw = block[param.end():end]
+            if "<｜DSML｜" in raw or "</｜DSML｜" in raw:
+                raise ValueError("Nested DSML frame")
+            args[param[1]] = raw if param[2] == "true" else json.loads(raw)
+            pos = end + len(_END_PARAM)
+        calls.append(dict(name=invoke[1], arguments=json.dumps(args, allow_nan=False)))
+    return calls
+
+
 def parse(block, tools, *, parallel=True):
     """Validate the entire native block before exposing even the first call."""
     if not tools:
         raise InvalidCall("No tools available")
-    from omlx.patches.deepseek_v41.tool_parser import parse_tool_call
 
     try:
         calls = parse_tool_call(block)

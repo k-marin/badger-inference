@@ -14,27 +14,106 @@ These estimates use the local Jundot Flash Next Q4 checkpoint, a 131,072-token t
 
 ## Setup
 
-Run from the repository root. The presets require a configured Flash Next Q4 alias and the native Swift worker. The two M5 presets also need the [local DFlash2 weights and M5 build](../native/flash-next/README.md#dflash2-on-flash-next-q4). Badger validates the draft file before loading it. There is no automatic download.
+Start at the repository root on Apple Silicon. Follow the [installation and registration steps](../README.md#quick-start) first. The examples use the Jundot Q4 profile and a 95 GB target on a 128 GiB Mac. Substitute the alias printed by `./badger profiles` if you registered a custom name. The separate mlx-community Q8 target cannot use these presets.
+
+### Prepare fast mode on M5
+
+Build the Swift worker once with Xcode and Metal tooling. The fast presets also require the pinned [DFlash2 draft](../native/flash-next/README.md#dflash2-on-flash-next-q4). This is a separate 1.21 GB download. Skip the download if you already have it. Badger checks the file hash and packs draft projections to Q8 in memory. The target stays Q4.
 
 ```sh
+./native/flash-next/build
 ./badger profiles
 ./badger presets
-./badger plan flash-next --preset fastest
-./badger serve flash-next --preset fastest --vscode
+model=Jundot-Qwen3.8-Flash-Next-oQ4e-mtp
+draft="$HOME/.cache/badger-inference/flash-next-dflash2"
+mkdir -p "$draft"
+if [ ! -f "$draft/model.safetensors" ]; then
+  curl -fL --retry 2 https://huggingface.co/incoai/Qwen3.8-Flash-Next-DFlash2/resolve/99c1a314258760758f7a3a0a40172da1029d7289/model.safetensors \
+    -o "$draft/model.safetensors.part" && mv "$draft/model.safetensors.part" "$draft/model.safetensors"
+fi
+./badger plan "$model" --preset fast --ram-gb 95
 ```
 
-Wait for **Badger ready**. Open a fresh VS Code Agent chat and select **flash-next (Badger)**. The alias, port, key and VS Code entry stay the same across presets. Use the [Badger status bar](vscode.md#token-speed-in-the-status-bar) for decode speed.
+Check that the estimate fits and the plan reports DFlash2 and adaptive verification. If the draft is unavailable, use `--preset normal` for both planning and serving. If the estimate exceeds available memory, unload other engines and recheck the plan before launching.
 
-In a second terminal, run `./badger status flash-next` to check the active preset and process. The preset line appears for servers started with the new option. To switch, stop a foreground server with Control-C and launch the next preset. A running worker already holds much of the available RAM. A second plan can fail even when the first server fits.
+### Start a foreground server
+
+Use one server per port. If the [on-demand manager](vscode.md) already owns the port, use the manager instructions below or stop it before starting a foreground server.
+
+```sh
+./badger serve Jundot-Qwen3.8-Flash-Next-oQ4e-mtp --preset fast --ram-gb 95 --vscode
+```
+
+Wait for **Badger ready**. Open a fresh VS Code Agent chat and select **Jundot-Qwen3.8-Flash-Next-oQ4e-mtp (Badger)**. The alias, port, key and VS Code entry stay the same across presets. Use the [Badger status bar](vscode.md#token-speed-in-the-status-bar) for decode speed.
+
+In a second terminal, run `./badger status Jundot-Qwen3.8-Flash-Next-oQ4e-mtp` to check the active preset and process. The preset line appears for servers started with the new option. To switch, stop a foreground server with Control-C and launch the next preset. A running worker already holds much of the available RAM. A second plan can fail even when the first server fits.
 
 For a one-off request with the server stopped, use either command.
 
 ```sh
-./badger run flash-next "Write a small Swift CSV parser" --preset normal --tokens 512
-./badger run flash-next "Write a small Swift CSV parser" --preset fast --tokens 512
+./badger run Jundot-Qwen3.8-Flash-Next-oQ4e-mtp "Write a small Swift CSV parser" --preset normal --tokens 512
+./badger run Jundot-Qwen3.8-Flash-Next-oQ4e-mtp "Write a small Swift CSV parser" --preset fast --tokens 512
 ```
 
+### Start through the manager
+
+Merge this entry into `~/.config/badger-inference/manager.json` and use a saved profile with sufficient RAM. Preserve other entries. The manager supplies a private worker port.
+
+```json
+{
+  "Jundot-Qwen3.8-Flash-Next-oQ4e-mtp": {
+    "args": ["--preset", "fast"]
+  }
+}
+```
+
+Register once with `./badger vscode Jundot-Qwen3.8-Flash-Next-oQ4e-mtp`. [Restart the manager](vscode.md) after changing settings. Select the model in a fresh VS Code chat and send a message to load it. Check the preset with `./badger status Jundot-Qwen3.8-Flash-Next-oQ4e-mtp`.
+
 ### Launch options
+
+Use the installed CLI for the complete option list, including backend-specific arguments. Some flags are shared across models. The planner rejects incompatible combinations.
+
+```sh
+./badger presets
+./badger plan --help
+./badger run --help
+./badger serve --help
+./badger set-ram --help
+```
+
+| Option | Purpose |
+|---|---|
+| `--preset normal`, `fast`, `fastest` | Choose one configuration from the table above. Omit for manual tuning. |
+| `--mode auto`, `--optimize auto` | Let Badger select compatible placement and kernels. |
+| `--ram-gb N`, `--output-tokens N` | Override the RAM target or output budget for this invocation. |
+| `--dflash2 DIR` | Supply an existing draft directory for fast or fastest. |
+| `--reasoning-effort low`, `medium`, `xhigh` | Enable thinking when serving. Omit to keep thinking off. |
+| `--compact-agent`, `--no-compact-agent` | Control prompt guidance for tool chats independently of GPU optimizations. |
+| `--vscode` | Register the foreground server with VS Code after startup. Omit for API-only use. |
+| `--tokens N` | Limit generation for a one-off `run`. |
+| `BADGER_PROFILE=0` or `1` | Prefix a launch command with this environment variable to control profiling output. |
+
+To save a 95 GB target and keep all 128 n-gram shards mapped with zero preloaded shards, run the following once. This changes the saved profile for the next start. The OS may cache frequently accessed pages. Use `--ple-shards` from 0 to 128 to preload more shards, then recheck the plan before serving.
+
+```sh
+./badger set-ram Jundot-Qwen3.8-Flash-Next-oQ4e-mtp 95 --ple-shards 0
+./badger plan Jundot-Qwen3.8-Flash-Next-oQ4e-mtp --preset fast
+```
+
+### Manual experiments
+
+Omit `--preset` when testing these alternatives. Change one at a time against a known baseline.
+
+| Path | Options |
+|---|---|
+| Embedded draft | `--mtp-depth 0` through `6`. Zero disables MTP. Use separately from DFlash2. |
+| DFlash2 verification | `--dflash2 DIR` with `--verify-rows auto`, `all` or `measured` for adaptive, fixed or measured width. |
+| M5 kernels | `--m5-matmul draft`, `heads` or `full`, `--draft-q8`, `--draft-shortlist`, `--paired-experts`, `--m5-experts`, `--wide-verify`. See [kernel prerequisites](../native/flash-next/README.md). |
+| [Batching and ANE](qwen-batching.md#flash-next-q4) | `--max-concurrent-requests 1` through `4`, `--ane-layers N`. |
+| [SSD expert paging](flash-ssd.md) | `--ane-prefetch 0` or `4` through `8`, optional `--ane-draft`. This changes expert placement separately from the default mapped n-gram table. |
+| [Splash](flash-splash.md) | `--splash` or `--splash-runtime DIR`, optional `--splash-api`. Use the Splash guide for cache, memory, precision and scheduling controls. |
+
+### Compatibility and defaults
 
 - `--preset` applies to one invocation of `plan`, `run` or `serve`. It leaves the saved model profile and the parent shell unchanged. Omit it for the existing manual workflow. The usual Flash Next Q4 launch uses MTP depth four.
 - `fast` and `fastest` look in `~/.cache/badger-inference/flash-next-dflash2`. Supply `--dflash2 /path/to/draft` to use another local directory containing the verified `model.safetensors`.

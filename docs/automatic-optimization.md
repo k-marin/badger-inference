@@ -7,7 +7,7 @@ For Flash Next Q4, use [`--preset normal`, `fast` or `fastest`](flash-presets.md
 ## Start with a known model
 
 ```sh
-cd ~/dev/badger-inference
+# From the repository root
 ./badger list --by-size
 ./badger plan muse-spark --ram-gb 100 --optimize auto
 ./badger serve muse-spark --ram-gb 100 --optimize auto --vscode
@@ -90,11 +90,10 @@ BADGER_PROFILE=1 ./badger serve qwen-coder-fast --ram-gb 24 --optimize auto
 ```
 
 ```sh
-PY=/Applications/oMLX.app/Contents/Resources/Python
-export PYTHONPATH="$PY/framework-mlx-base/lib/python3.11/site-packages"
+export PYTHONPATH="$PWD"
 swift_prompt='Write a Swift function that returns the sum of two Int arguments. Return only the code.'
 python_prompt='Write a Python function that returns only the even integers in a list. Code only.'
-"$PY/cpython-3.11/bin/python3.11" examples/benchmark_stream.py qwen-coder-fast --tokens 48 --show \
+"$PWD/.badger/venv/bin/python" examples/benchmark_stream.py qwen-coder-fast --tokens 48 --show \
   --prompt "$swift_prompt" --prompt "$swift_prompt" --prompt "$python_prompt" \
   --prompt "$swift_prompt" --prompt "$python_prompt"
 ```
@@ -117,9 +116,8 @@ Qwen3-Next mixes full attention and recurrent layers. For optimized hybrid Metal
 With servers stopped, run [the integration check](../examples/verify_recurrent.py) from the checkout. It needs the local Q4 alias and Metal. A 2,112-token prompt followed by a changed suffix reused 2,048 tokens. Final logits, KV and recurrent states matched an independent full pass across all 48 layers. An unrelated prompt discarded the saved state.
 
 ```sh
-PY=/Applications/oMLX.app/Contents/Resources/Python
-export PYTHONPATH="$PY/framework-mlx-base/lib/python3.11/site-packages"
-"$PY/cpython-3.11/bin/python3.11" -B examples/verify_recurrent.py
+export PYTHONPATH="$PWD"
+"$PWD/.badger/venv/bin/python" -B examples/verify_recurrent.py
 ```
 
 ### Other checkpoints

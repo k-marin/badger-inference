@@ -3,6 +3,7 @@
 import argparse
 import http.client
 import json
+import os
 import statistics
 import time
 from pathlib import Path
@@ -34,7 +35,7 @@ if not om:
 tok = Tokenizer.from_file(str(folder / "tokenizer.json"))
 model = folder.name if om else args.alias
 key = (
-    json.loads((home / ".omlx/settings.json").read_text())["auth"]["api_key"]
+    os.environ["OMLX_BENCH_KEY"]
     if om
     else (base / (model + ".key")).read_text().strip()
 )

@@ -21,9 +21,8 @@ A separate Swift check compared a repeated prompt and a changed suffix with fres
 Use the bundled Python with tokenizers installed. From the native directory, run each command while only its corresponding server holds the checkpoint. The benchmark never unloads models. It reads the local API keys and stores only synthetic prompts, responses and timings in the output files. Choose new filenames to preserve previous runs.
 
 ```sh
-R=/Applications/oMLX.app/Contents/Resources/Python
-export PYTHONPATH="$R/framework-mlx-base/lib/python3.11/site-packages"
-PY="$R/cpython-3.11/bin/python3.11"
+export PYTHONPATH="$PWD"
+PY="$PWD/.badger/venv/bin/python"
 "$PY" compare_chat.py omlx /tmp/omlx.json
 "$PY" compare_chat.py omlx /tmp/omlx-long.json --long
 # Release Qwen from oMLX, then start Badger with --swift in another terminal.

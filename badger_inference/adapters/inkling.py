@@ -1,11 +1,9 @@
 """Inkling Small REAP25. Keep checkpoint weights quantized, page routed experts only."""
 from collections import OrderedDict
 import json
-import sys
 import time
 
 from ..checkpoint import KEYS
-from .deepseek_v41 import RESOURCES
 
 
 def capacity(store, plan):
@@ -23,10 +21,6 @@ def tower(store):
     import mlx.core as mx
     import mlx.nn as nn
 
-    if str(RESOURCES) not in sys.path:
-        sys.path.insert(0, str(RESOURCES))
-    from omlx.patches.mlx_vlm_inkling_compat import apply_mlx_vlm_inkling_compat_patch
-    apply_mlx_vlm_inkling_compat_patch()
     from mlx_vlm.models.inkling import Model, ModelConfig
 
     mx.set_cache_limit(512 * 2**20)
@@ -36,6 +30,18 @@ def tower(store):
     for file in store.files:
         raw.update({k: v for k, v in mx.load(str(store.root / file)).items()
                     if k.startswith("model.llm.")})
+    if hasattr(model, "_ATTN"):
+        # Upstream maps the training names as unquantized weights. Keep the
+        # packed scales and biases distinct before its row-wise QKVR fusion.
+        for key in list(raw):
+            stem, leaf = key.rsplit(".", 1)
+            if stem in ("model.llm.embed", "model.llm.unembed"):
+                dest = "model.embed_tokens" if stem.endswith(".embed") else "lm_head"
+                raw[f"language_model.{dest}.{leaf}"] = raw.pop(key)
+            elif ".attn." in stem:
+                prefix, name = stem.rsplit(".attn.", 1)
+                if name in model._ATTN:
+                    raw[f"{prefix}.attn.{model._ATTN[name]}.{leaf}"] = raw.pop(key)
     weights = {k.removeprefix("language_model."): v
                for k, v in model.sanitize(raw).items() if k.startswith("language_model.")}
     nn.quantize(lm, group_size=64, bits=4, class_predicate=lambda path, mod:

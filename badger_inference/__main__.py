@@ -10,6 +10,7 @@ from .adapters import flash_next
 from .checkpoint import Store
 from .config import (
     MODES,
+    resolve_alias,
     PROFILES,
     path_of,
     profiles,
@@ -55,6 +56,12 @@ def parser():
     sub.add_parser("inspect", help="read model headers without loading MLX").add_argument(
         "model"
     )
+    fetch = sub.add_parser("download", help="download MLX weights from Hugging Face and register a profile")
+    fetch.add_argument("repo", help="publisher/model")
+    fetch.add_argument("--revision", help="branch, tag or preferably a commit hash")
+    fetch.add_argument("--alias", type=validate_id)
+    fetch.add_argument("--ram-gb", type=int, default=100)
+    fetch.add_argument("--no-register", action="store_true")
     auto = sub.add_parser(
         "auto-add", help="match a supported checkpoint and create a local profile"
     )
@@ -115,7 +122,7 @@ def parser():
             q.add_argument("--muse-draft", type=int, choices=range(7),
                            help="Muse n-gram draft tokens verified together (experimental)")
             q.add_argument("--mtp-depth", type=int, choices=range(7),
-                           help="MTP depth for Flash Next (0-6) or DeepSeek V4.1 (0-5 with --optimize auto)")
+                           help="MTP depth for Flash Next (0-6) or DeepSeek V4.1 (0-5, default 0)")
         if cmd in ("serve", "plan"):
             q.add_argument("--max-concurrent-requests", type=int, choices=range(1, 5), default=1,
                            help="continuous batching for Qwen3-Next or Flash Next Q4 (default 1)")
@@ -229,12 +236,19 @@ def main():
             print(f"--preset {name:8}  {description}")
         print(f"\nFast and fastest look for DFlash2 in {flash_next.DEFAULT_DFLASH2}")
         print("Use --dflash2 DIR to choose another local draft directory.")
-        print("\n./badger serve flash-next --preset fastest --vscode")
+        print("\n./badger serve Jundot-Qwen3.8-Flash-Next-oQ4e-mtp --preset fastest --vscode")
         return
     if cmd == "list":
         return show(args.root, args.configured, args.by_size)
     if cmd == "inspect":
         return inspect(resolve(args.model))
+    if cmd == "download":
+        from .download import download
+        args.path = str(download(args.repo, args.revision))
+        print(f"Downloaded to {args.path}")
+        if args.no_register:
+            return
+        cmd, args.dry_run = "auto-add", False
     data = profiles()
     if cmd == "manager":
         from .manager import serve
@@ -294,6 +308,7 @@ def main():
         save(PROFILES, data)
         print("Added", alias, "to", PROFILES)
         return
+    alias = resolve_alias(alias, data)
     if alias not in data:
         raise ValueError(unknown(alias, data))
     p = data[alias]
@@ -381,7 +396,7 @@ def main():
                 s.measured_rows = args.verify_rows == "measured"
             if s.family == "deepseek_v41":
                 if getattr(args, "estimate_q4", False) or getattr(args, "probe_io", False):
-                    raise ValueError("V4.1 already uses MXFP4 experts with the oMLX reader")
+                    raise ValueError("V4.1 already uses MXFP4 expert paging")
             if getattr(args, "estimate_q4", False):
                 if args.dflash2 is not None:
                     raise ValueError("--dflash2 needs a real Flash Next Q4 checkpoint")
@@ -451,7 +466,7 @@ def main():
 
                 if swift:
                     raise ValueError("DeepSeek DSpark uses the offloaded Metal adapter without --swift")
-                if depth and args.optimize != "auto":
+                if depth and args.optimize == "off":
                     raise ValueError("DeepSeek DSpark requires --optimize auto")
                 check_depth(s, depth)
                 s.mtp_depth = depth
@@ -466,11 +481,6 @@ def main():
             if splash_api:
                 s.concurrency = 1  # Only the upstream scheduler owns these lanes.
             plan = choose(s, p, requested, ram, optimize=args.optimize == "auto")
-            if s.family == "deepseek_v41" and args.optimize == "auto":
-                from .adapters.deepseek_prefill import width
-
-                s.prefill_width = width(plan.usable, p["batch"])
-                print(f"V4.1 auto prefill up to {s.prefill_width} tokens", file=sys.stderr)
             if s.family == "inkling_mm_model":
                 if getattr(args, "probe_io", False):
                     raise ValueError("Inkling uses its own slot reader")

@@ -1,5 +1,7 @@
 # VS Code Agent pricing benchmark
 
+> Historical measurements from the retired runtime. For the current setup, see [standalone DSpark](standalone-dspark.md).
+
 Use the [full pricing request](benchmark-pricing-page.txt) in a new empty trusted folder per run. The [todo prompt](benchmark-prompt.txt) remains the standard short benchmark. Measure on AC power with one engine and record the actual publisher, checkpoint, editor, hardware, prompt-cache state and any approvals. Run Q4 with the same output allowance for both legs. A 4,096-token trial truncated the tool frame before the editor could create any files.
 
 ## Reproduction

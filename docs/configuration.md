@@ -2,24 +2,29 @@
 
 ## Runtime
 
-Use macOS on Apple Silicon with a working Metal GPU and local MLX safetensors. Run commands from the checkout. The zsh launchers prefer `BADGER_PYTHON`, then the Python 3.11 interpreter and packages bundled in /Applications/oMLX.app, then `python3`. Badger uses the app's libraries directly. The oMLX server and its API key are unnecessary.
+Use `./install` for the hash-locked macOS 26 arm64 Python 3.12 environment. Set `BADGER_BOOTSTRAP_PYTHON` to the interpreter path if needed. The launchers prefer `BADGER_PYTHON`, then the installed checkout environment, then `python3`. The oMLX server and API key are unnecessary. For an unlocked development environment, create a separate virtual environment, install `requirements.txt` and set `BADGER_PYTHON` to its absolute Python path. Older OS and package combinations have no compatibility guarantee.
 
-The tested distribution included MLX 0.32.5 and mlx-lm 0.32.3.dev8+g0d4d3d04f. The bundled runtime may move after an oMLX update. For an independent environment, use an absolute path to an interpreter containing the packages listed below. Exact native model support varies by mlx-lm build.
+### Model libraries
+
+Downloads go to `~/.local/share/badger-inference/models/Publisher/Checkpoint`. Set `BADGER_MODELS` to an absolute path to change the first library. Badger also discovers existing `~/.omlx/models` weights without copying them. Set `BADGER_INCLUDE_OMLX=0` to disable automatic discovery there. Registered profiles and explicit paths remain usable. Use a full path to disambiguate duplicate folder names.
 
 ```sh
-python3.11 -m venv .venv
-.venv/bin/python -m pip install -r requirements.txt
-export BADGER_PYTHON="$PWD/.venv/bin/python"
-./test
-./badger inspect qwen-coder
-./badger verify qwen-coder
+./badger download --help
+./badger list --by-size
+./badger auto-add /absolute/path/to/checkpoint --dry-run
 ```
 
-The independent environment is a fallback. It has not been validated against every release. Run in a regular macOS Terminal if the GPU is unavailable in a sandbox.
+Only `download` enables network access to the Hub by default. The command stages model data separately, checks for configuration and weights, then registers a supported adapter. With `--no-register` it stops after downloading. An unsupported profile can fail registration after a successful download. Existing destinations are preserved. Use the publisher's access process for gated weights and keep credentials outside the project.
+
+### DeepSeek V4.1 backends
+
+Badger uses its own V4.1 loader, the pinned MLX-VLM drafter and MLX Metal operations. The checkpoint must contain indexed MXFP8 Engram tables and MXFP4 routed experts. The `omlx_deepseek_v41` JSON field identifies the weight layout. Reading it requires no oMLX software. The old application backend has been retired. Remove any `BADGER_V41_BACKEND=omlx`, `PYTHONPATH` or `BADGER_PYTHON` overrides pointing to the app.
+
+Use [standalone DSpark](standalone-dspark.md) for current commands and measurements. `--mtp-depth 5` loads the three draft stages. `--mtp-depth 0` leaves them unloaded. Use `--optimize auto --lookup 15` to add verified prompt lookup. The old CED, disk prompt snapshots, elastic slots and custom fused decode benchmark results apply to the retired backend. The current implementation reuses expert slots between requests and rebuilds prompt state.
 
 ## Profile files
 
-`./badger init` copies [the example profiles](../examples/models.json) once to `~/.config/badger-inference/models.json`. An existing file is preserved. Set `BADGER_HOME` to an absolute directory to isolate settings, keys, status, and backups. Use the same value for all commands and clients. The VS Code user file is independent of this variable.
+`./badger init` copies available [example profiles](../examples/models.json) once to `~/.config/badger-inference/models.json`. An existing file is preserved. Set `BADGER_HOME` to an absolute directory to isolate settings, keys, status, and backups. Use the same value for all commands and clients. The VS Code user file is independent of this variable.
 
 ### Model naming and provenance
 
@@ -32,7 +37,7 @@ Choose the alias by who supplied the weights. Use the same spelling in the CLI, 
 | Badger 4-bit conversion of the NexVeridian download | `OBadger-Qwen3-Coder-Next-4bit` |
 | `Jundot/GLM-5.3-Flash-oQ2.5e-mtp` | `Jundot-GLM-5.3-Flash-oQ2.5e-mtp` |
 
-- **oMLX downloads** use `<publisher>-<checkpoint-folder>`. Preserve the publisher's capitalization, model version, precision and variant tags. For a model under `~/.omlx/models/`, `auto-add` joins the relative path components with hyphens. A unique folder name works too. If two publishers use the same folder name, pass the full path.
+- **Badger and oMLX downloads** use `<publisher>-<checkpoint-folder>`. Preserve the publisher's capitalization, model version, precision and variant tags. For a model under `~/.omlx/models/`, `auto-add` joins the relative path components with hyphens. A unique folder name works too. If two publishers use the same folder name, pass the full path.
 - **Badger conversions** use `OBadger-<model>-<precision>` for both the new folder and alias. Write `4bit` to match `8bit` and the existing MLX folder convention. Q4 is fine in prose. Keep any meaningful variant tags and replace the source precision. Record the source publisher, original checkpoint, conversion command and any mixed-precision exceptions alongside the results. Using Badger to serve or offload an unchanged download keeps the original publisher.
 - **Other locations** use `--alias Publisher-Checkpoint` when the publisher cannot be inferred. An `OBadger-` folder outside the oMLX library keeps its name. Other standalone folders retain the previous lowercase fallback. Preview the result with `--dry-run` and use `--alias` to resolve a collision or shorten a name over 96 characters while keeping the publisher and precision.
 
@@ -42,7 +47,7 @@ Use `./badger list --configured` to see the registered alias beside the source. 
 
 ### Add an existing local model
 
-1. Run `./badger list`. It looks for publisher/model/config.json under `~/.omlx/models`. To scan another library, use `./badger list --root /absolute/library`.
+1. Run `./badger list`. It searches the model libraries above. To scan another library, use `./badger list --root /absolute/library`.
 2. Inspect the directory before allocating weights. Use an absolute path, a configured ID or a unique directory name from the default library. A directory outside that library can still be added by path.
 3. Add the model under a unique ID on a free port. This example targets a second Qwen conversion found on the development Mac. Verify that particular conversion before relying on it.
 
@@ -61,7 +66,7 @@ A successful inspection means the shape and packing checks passed. Native class 
 
 ### Finding large downloads
 
-`./badger list --by-size` combines profiles and downloads in one numeric table, largest first. A dash in ALIAS means the download has no profile. The default library is `~/.omlx/models`. Badger searches non-hidden subfolders until it reaches a checkpoint, skipping nested sidecars. For another library use `./badger list --by-size --root /path/to/models`. Use the full path when adding from that library. `--configured` lists only profiles. An “inspect only” checkpoint needs a compatible adapter before either mode can run it.
+`./badger list --by-size` combines profiles and downloads in one numeric table, largest first. A dash in ALIAS means the download has no profile. Both default libraries are scanned. Badger searches non-hidden subfolders until it reaches a checkpoint, skipping nested sidecars. For another library use `./badger list --by-size --root /path/to/models`. Use the full path when adding from that library. `--configured` lists only profiles. An “inspect only” checkpoint needs a compatible adapter before either mode can run it.
 
 ### Settings
 

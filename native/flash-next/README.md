@@ -1,8 +1,8 @@
 # Qwen3.8 Flash Next on Badger
 
-For Q4, start with [launch presets and optimization notes](../../docs/flash-presets.md). `./badger serve flash-next --preset fast --vscode` enables M5 DFlash2 with ten experts throughout. `--preset fastest` changes later rows to five experts and can change output. `--preset normal` selects built-in MTP. The manual commands below isolate particular experiments.
+For Q4, start with [launch presets and optimization notes](../../docs/flash-presets.md). `./badger serve Jundot-Qwen3.8-Flash-Next-oQ4e-mtp --preset fast --vscode` enables M5 DFlash2 with ten experts throughout. `--preset fastest` changes later rows to five experts and can change output. `--preset normal` selects built-in MTP. The manual commands below isolate particular experiments.
 
-The default Swift adapter supports the full Jundot Qwen3.8-Flash-Next-oQ4e-mtp and mlx-community Qwen3.8-Flash-Next-oQ8e-mtp checkpoints on Apple Silicon. It supports text chat, client-provided functions, one active request, greedy sampling and optional multi-token prediction (MTP). Thinking is off by default. Use `./badger serve flash-next --reasoning-effort xhigh --compact-agent --mtp-depth 4` to enable it. The server accepts `low`, `medium` and `xhigh`. Compact mode is independent of reasoning effort. Explicitly forced tool calls start inside the XML envelope and skip thinking. The adapter counts hidden tokens in usage and logs only their count before parsing visible text or calls. When a thinking request omits the output limit, the worker allows up to 32,768 generated tokens within the configured total context. Explicit limits still use the profile output cap. Vision, sampling controls and the pruned or repacked variants are outside this adapter.
+The default Swift adapter supports the full Jundot Qwen3.8-Flash-Next-oQ4e-mtp and mlx-community Qwen3.8-Flash-Next-oQ8e-mtp checkpoints on Apple Silicon. It supports text chat, client-provided functions, one active request, greedy sampling and optional multi-token prediction (MTP). Thinking is off by default. Use `./badger serve Jundot-Qwen3.8-Flash-Next-oQ4e-mtp --reasoning-effort xhigh --compact-agent --mtp-depth 4` to enable it. The server accepts `low`, `medium` and `xhigh`. Compact mode is independent of reasoning effort. Explicitly forced tool calls start inside the XML envelope and skip thinking. The adapter counts hidden tokens in usage and logs only their count before parsing visible text or calls. When a thinking request omits the output limit, the worker allows up to 32,768 generated tokens within the configured total context. Explicit limits still use the profile output cap. Vision, sampling controls and the pruned or repacked variants are outside this adapter.
 
 For two to four concurrent requests or experimental Neural Engine prefill on Q4, see [Flash Next MLX settings](../../docs/qwen-batching.md#flash-next-q4). This uses the same local checkpoint and maps the n-gram table. The Swift MTP and prefix caches remain available with the default flags.
 
@@ -17,11 +17,11 @@ The Swift Q4 worker can replace MTP with the [Flash Next DFlash2 draft](https://
 draft="$HOME/.cache/badger-inference/flash-next-dflash2"
 mkdir -p "$draft"
 curl -fL https://huggingface.co/incoai/Qwen3.8-Flash-Next-DFlash2/resolve/99c1a314258760758f7a3a0a40172da1029d7289/model.safetensors -o "$draft/model.safetensors"
-./badger plan flash-next --dflash2 "$draft"
-BADGER_PROFILE=1 ./badger serve flash-next --dflash2 "$draft"
+./badger plan Jundot-Qwen3.8-Flash-Next-oQ4e-mtp --dflash2 "$draft"
+BADGER_PROFILE=1 ./badger serve Jundot-Qwen3.8-Flash-Next-oQ4e-mtp --dflash2 "$draft"
 ```
 
-The option also works with `./badger run flash-next "Write a Python CSV parser" --dflash2 "$draft"`. Omit it to use embedded MTP. Run `python3 native/flash-next/smoke.py` against the local server to check short answers and a long prompt. With profiling enabled, compare emitted tokens per round, accepted proposals, draft time and verification time. At the output limit the worker can verify a bonus token that it does not emit.
+The option also works with `./badger run Jundot-Qwen3.8-Flash-Next-oQ4e-mtp "Write a Python CSV parser" --dflash2 "$draft"`. Omit it to use embedded MTP. Run `python3 native/flash-next/smoke.py` against the local server to check short answers and a long prompt. With profiling enabled, compare emitted tokens per round, accepted proposals, draft time and verification time. At the output limit the worker can verify a bonus token that it does not emit.
 
 Add `--verify-rows auto` to use adaptive Swift verification. A Metal kernel scores the draft path and returns confidence estimates with the token IDs. The worker selects a prefix of two to seven proposals, capped by the remaining output budget, using timings measured on an M5 Max. It also enables fused draft convolution unless you set `BADGER_DFLASH_FUSED=0`. The target still checks every selected proposal with all ten experts. Different block sizes can change floating-point results and generated text. Omit the flag or pass `--verify-rows all` for fixed width. See the [coding benchmark](RESULTS.md#adaptive-dflash2-verification).
 
@@ -87,7 +87,7 @@ BADGER_TRIM_DRAFT=1 BADGER_TAIL_EXPERTS=5 BADGER_PROFILE=1 \
 BADGER_VECTOR_Q4=1 BADGER_DRAFT_TOPK=1 BADGER_HYBRID_MOE=1 BADGER_FUSED_RESIDUAL=1 \
 BADGER_TILED_HEAD=1 BADGER_WIDE_SHORTLIST=1 BADGER_DIRECT_METAL=1 \
 BADGER_COLUMN_MOE=1 BADGER_COMPACT_DELTA=1 BADGER_COMPACT_THREE=1 \
-  ./badger serve flash-next --dflash2 "$draft" --verify-rows auto \
+  ./badger serve Jundot-Qwen3.8-Flash-Next-oQ4e-mtp --dflash2 "$draft" --verify-rows auto \
     --paired-experts --m5-matmul heads --draft-q8 --draft-shortlist
 ```
 
@@ -108,7 +108,7 @@ BADGER_TRIM_DRAFT=1 BADGER_TAIL_EXPERTS=5 \
 BADGER_VECTOR_Q4=1 BADGER_DRAFT_TOPK=1 BADGER_HYBRID_MOE=1 BADGER_FUSED_RESIDUAL=1 \
 BADGER_TILED_HEAD=1 BADGER_WIDE_SHORTLIST=1 BADGER_DIRECT_METAL=1 \
 BADGER_COLUMN_MOE=1 BADGER_COMPACT_DELTA=1 BADGER_COMPACT_THREE=1 \
-  ./badger serve flash-next --dflash2 "$draft" --verify-rows auto \
+  ./badger serve Jundot-Qwen3.8-Flash-Next-oQ4e-mtp --dflash2 "$draft" --verify-rows auto \
     --paired-experts --m5-matmul heads --draft-q8 --draft-shortlist
 ```
 
@@ -161,7 +161,7 @@ BADGER_VECTOR_Q4=1 BADGER_DRAFT_TOPK=1 \
 BADGER_HYBRID_MOE=1 BADGER_FUSED_RESIDUAL=1 \
 BADGER_TILED_HEAD=1 BADGER_WIDE_SHORTLIST=1 \
 BADGER_DIRECT_METAL=1 BADGER_COLUMN_MOE=1 BADGER_COMPACT_DELTA=1 BADGER_COMPACT_THREE=1 \
-  ./badger serve flash-next --dflash2 "$draft" --verify-rows auto \
+  ./badger serve Jundot-Qwen3.8-Flash-Next-oQ4e-mtp --dflash2 "$draft" --verify-rows auto \
     --paired-experts --m5-matmul heads --draft-q8 --draft-shortlist
 ```
 
@@ -189,7 +189,7 @@ draft="$HOME/.cache/badger-inference/flash-next-dflash2"
 BADGER_HYBRID_MOE=1 BADGER_FUSED_RESIDUAL=1 \
 BADGER_PROFILE=1 BADGER_TILED_HEAD=1 BADGER_WIDE_SHORTLIST=1 \
 BADGER_DIRECT_METAL=1 BADGER_COLUMN_MOE=1 BADGER_COMPACT_DELTA=1 BADGER_COMPACT_THREE=1 \
-  ./badger serve flash-next --dflash2 "$draft" --verify-rows auto \
+  ./badger serve Jundot-Qwen3.8-Flash-Next-oQ4e-mtp --dflash2 "$draft" --verify-rows auto \
     --paired-experts --m5-matmul heads --draft-q8 --draft-shortlist
 ```
 
@@ -228,7 +228,7 @@ Rebuild with `./native/flash-next/build`. For the [cycle comparison](RESULTS.md#
 ```sh
 BADGER_PROFILE=1 BADGER_TILED_HEAD=1 BADGER_WIDE_SHORTLIST=1 \
 BADGER_DIRECT_METAL=1 BADGER_COLUMN_MOE=1 BADGER_COMPACT_DELTA=1 \
-  ./badger serve flash-next --dflash2 "$HOME/.cache/badger-inference/flash-next-dflash2" \
+  ./badger serve Jundot-Qwen3.8-Flash-Next-oQ4e-mtp --dflash2 "$HOME/.cache/badger-inference/flash-next-dflash2" \
     --verify-rows auto --paired-experts --m5-matmul heads --draft-q8 --draft-shortlist
 ```
 
@@ -245,7 +245,7 @@ Rebuild with `./native/flash-next/build`. This command uses compact recurrent ch
 ```sh
 BADGER_PROFILE=1 BADGER_DIRECT_METAL=1 BADGER_COLUMN_MOE=1 \
 BADGER_COMPACT_DELTA=1 BADGER_COMPACT_THREE=1 \
-  ./badger serve flash-next --dflash2 "$HOME/.cache/badger-inference/flash-next-dflash2" \
+  ./badger serve Jundot-Qwen3.8-Flash-Next-oQ4e-mtp --dflash2 "$HOME/.cache/badger-inference/flash-next-dflash2" \
   --verify-rows auto --paired-experts --m5-matmul heads --draft-q8 --draft-shortlist
 ```
 
@@ -269,7 +269,7 @@ Rebuild the Q4 worker after pulling the patches. The following command tests the
 
 ```sh
 BADGER_PROFILE=1 BADGER_COMPACT_DELTA=1 BADGER_COMPACT_THREE=0 BADGER_DIRECT_METAL=1 BADGER_COLUMN_MOE=1 \
-  ./badger serve flash-next --dflash2 "$HOME/.cache/badger-inference/flash-next-dflash2" \
+  ./badger serve Jundot-Qwen3.8-Flash-Next-oQ4e-mtp --dflash2 "$HOME/.cache/badger-inference/flash-next-dflash2" \
   --verify-rows auto --paired-experts --m5-matmul heads --draft-q8 --draft-shortlist
 ```
 
@@ -303,7 +303,7 @@ Use strict DFlash2 with `--verify-rows auto`. Disable tree verification, draft l
 Use the following as the single-path control. Prefix the command with the switches below for individual runs. All three default to off. See the [measurements](RESULTS.md#gpu-stages-and-verification).
 
 ```sh
-BADGER_COMPACT_DELTA=1 BADGER_PROFILE=1 ./badger serve flash-next \
+BADGER_COMPACT_DELTA=1 BADGER_PROFILE=1 ./badger serve Jundot-Qwen3.8-Flash-Next-oQ4e-mtp \
   --dflash2 "$HOME/.cache/badger-inference/flash-next-dflash2" \
   --verify-rows auto --paired-experts --m5-matmul heads --draft-q8 --draft-shortlist
 ```
@@ -317,7 +317,7 @@ BADGER_COMPACT_DELTA=1 BADGER_PROFILE=1 ./badger serve flash-next \
 After rebuilding the native Q4 worker, enable either switch independently. Both default to off. See the [cycle comparison and GPU trace](RESULTS.md#fused-tree-verification).
 
 ```sh
-BADGER_DFLASH_TREE=1 BADGER_DFLASH_OVERLAP=1 BADGER_COMPACT_DELTA=1 BADGER_PROFILE=1 ./badger serve flash-next \
+BADGER_DFLASH_TREE=1 BADGER_DFLASH_OVERLAP=1 BADGER_COMPACT_DELTA=1 BADGER_PROFILE=1 ./badger serve Jundot-Qwen3.8-Flash-Next-oQ4e-mtp \
   --dflash2 "$HOME/.cache/badger-inference/flash-next-dflash2" \
   --verify-rows auto --paired-experts --m5-matmul heads --draft-q8 --draft-shortlist
 ```
@@ -340,7 +340,7 @@ Rebuild with `./native/flash-next/build`. The following Flash Next Q4 command en
 BADGER_PROFILE=1 BADGER_COMPACT_DELTA=1 BADGER_DFLASH_TREE=1 \
   BADGER_DFLASH_TREE_ROWS=16 BADGER_DFLASH_OVERLAP=1 BADGER_GROUP_FORK=1 \
   BADGER_CHAIN_EXPERTS=1 BADGER_SPLIT_HEAD=1 BADGER_DEFER_PATH=1 \
-  BADGER_CALIBRATE=1 ./badger serve flash-next \
+  BADGER_CALIBRATE=1 ./badger serve Jundot-Qwen3.8-Flash-Next-oQ4e-mtp \
   --dflash2 "$HOME/.cache/badger-inference/flash-next-dflash2" \
   --verify-rows auto --paired-experts --m5-matmul heads --draft-q8 --draft-shortlist
 ```
@@ -357,7 +357,7 @@ The four switches below default to off. See the [measurements](RESULTS.md) befor
 Rebuild with `./native/flash-next/build`. The build installs a C++ encoder and a small MLX bridge in the isolated Swift package checkout. No system MLX installation changes. To run the experimental path on Flash Next Q4, use the following command.
 
 ```sh
-BADGER_DIRECT_METAL=1 BADGER_PROFILE=1 BADGER_COMPACT_DELTA=1 ./badger serve flash-next \
+BADGER_DIRECT_METAL=1 BADGER_PROFILE=1 BADGER_COMPACT_DELTA=1 ./badger serve Jundot-Qwen3.8-Flash-Next-oQ4e-mtp \
   --dflash2 "$HOME/.cache/badger-inference/flash-next-dflash2" \
   --verify-rows auto --paired-experts --m5-matmul heads --draft-q8 --draft-shortlist
 ```
@@ -380,7 +380,7 @@ To reproduce the grouped tree run, add `BADGER_GROUP_FORK=1 BADGER_DFLASH_TREE_R
 For source edits and repeated text, try the following configuration after rebuilding the Swift worker.
 
 ```sh
-BADGER_DFLASH_LOOKUP=1 BADGER_COMPACT_DELTA=1 BADGER_PROFILE=1 ./badger serve flash-next \
+BADGER_DFLASH_LOOKUP=1 BADGER_COMPACT_DELTA=1 BADGER_PROFILE=1 ./badger serve Jundot-Qwen3.8-Flash-Next-oQ4e-mtp \
   --dflash2 "$HOME/.cache/badger-inference/flash-next-dflash2" \
   --verify-rows auto --paired-experts --m5-matmul heads --draft-q8 --draft-shortlist
 ```
@@ -396,7 +396,7 @@ The Swift DeltaNet kernel stages convolution and normalization for up to eight t
 To try compact checkpoints, rebuild with `./native/flash-next/build` and run the following command.
 
 ```sh
-BADGER_COMPACT_DELTA=1 BADGER_PROFILE=1 ./badger serve flash-next \
+BADGER_COMPACT_DELTA=1 BADGER_PROFILE=1 ./badger serve Jundot-Qwen3.8-Flash-Next-oQ4e-mtp \
   --dflash2 "$HOME/.cache/badger-inference/flash-next-dflash2" \
   --verify-rows auto --paired-experts --m5-matmul heads --draft-q8 --draft-shortlist
 ```
@@ -410,7 +410,7 @@ To compare two patched versions of `MLXLMCommon/Models/Qwen4ExpKernels.swift`, r
 Rebuild with `./native/flash-next/build` and start with the paired expert path alone.
 
 ```sh
-./badger serve flash-next --dflash2 "$HOME/.cache/badger-inference/flash-next-dflash2" \
+./badger serve Jundot-Qwen3.8-Flash-Next-oQ4e-mtp --dflash2 "$HOME/.cache/badger-inference/flash-next-dflash2" \
   --verify-rows auto --paired-experts
 ```
 
@@ -452,7 +452,7 @@ The [measurements](RESULTS.md#shared-expert-reads-and-projection-fusion) separat
 ### M5 tensor multiplication
 
 ```sh
-./badger serve flash-next --dflash2 "$HOME/.cache/badger-inference/flash-next-dflash2" \
+./badger serve Jundot-Qwen3.8-Flash-Next-oQ4e-mtp --dflash2 "$HOME/.cache/badger-inference/flash-next-dflash2" \
   --verify-rows auto --paired-experts --m5-matmul heads
 ```
 
@@ -481,7 +481,7 @@ Run `python3 native/flash-next/verify_m5_experts.py` with MLX and NumPy on an M5
 To try the smaller draft while keeping paired experts, run
 
 ```sh
-./badger serve flash-next --dflash2 "$HOME/.cache/badger-inference/flash-next-dflash2" \
+./badger serve Jundot-Qwen3.8-Flash-Next-oQ4e-mtp --dflash2 "$HOME/.cache/badger-inference/flash-next-dflash2" \
   --verify-rows auto --paired-experts --m5-matmul heads --draft-q8 --draft-shortlist
 ```
 
@@ -520,20 +520,20 @@ The installed binary is ready to use. For a clean checkout, install Xcode and th
 Create the profile once, skipping this step if `./badger list` already shows the alias.
 
 ```sh
-./badger auto-add "$HOME/.omlx/models/Jundot/Qwen3.8-Flash-Next-oQ4e-mtp" --alias flash-next --ram-gb 100
+./badger auto-add "$HOME/.omlx/models/Jundot/Qwen3.8-Flash-Next-oQ4e-mtp" --ram-gb 100
 ```
 
 Stop other large model workers before loading. Keep the checkpoint in place while running.
 
 ```sh
-./badger plan flash-next
-./badger verify flash-next
-./badger serve flash-next --mtp-depth 4 --vscode
+./badger plan Jundot-Qwen3.8-Flash-Next-oQ4e-mtp
+./badger verify Jundot-Qwen3.8-Flash-Next-oQ4e-mtp
+./badger serve Jundot-Qwen3.8-Flash-Next-oQ4e-mtp --mtp-depth 4 --vscode
 ```
 
-Select **flash-next (Badger)** in a new VS Code chat. Reload the window if the profile is missing. Use `./badger status flash-next` in a second terminal. Stop with Ctrl-C. To remove the VS Code registration use `./badger vscode flash-next --remove`.
+Select **Jundot-Qwen3.8-Flash-Next-oQ4e-mtp (Badger)** in a new VS Code chat. Reload the window if the profile is missing. Use `./badger status Jundot-Qwen3.8-Flash-Next-oQ4e-mtp` in a second terminal. Stop with Ctrl-C. To remove the VS Code registration use `./badger vscode Jundot-Qwen3.8-Flash-Next-oQ4e-mtp --remove`.
 
-For a one-shot run with the server stopped, use `./badger run flash-next "Write a Swift stack" --tokens 256 --mtp-depth 4`. Depth zero uses greedy target decoding, one uses the library's single draft step and two through six enable Badger block verification.
+For a one-shot run with the server stopped, use `./badger run Jundot-Qwen3.8-Flash-Next-oQ4e-mtp "Write a Swift stack" --tokens 256 --mtp-depth 4`. Depth zero uses greedy target decoding, one uses the library's single draft step and two through six enable Badger block verification.
 
 ## Experimental fast verification
 
@@ -542,10 +542,10 @@ The normal launch keeps ten experts and requires every accepted proposal to matc
 For a speed and quality tradeoff, stop the current worker and run the following from the repository root.
 
 ```sh
-BADGER_FLASH_FAST=1 BADGER_DRAFT_HEAD=shortlist BADGER_PROFILE=1 ./badger serve flash-next --mtp-depth 4 --vscode
+BADGER_FLASH_FAST=1 BADGER_DRAFT_HEAD=shortlist BADGER_PROFILE=1 ./badger serve Jundot-Qwen3.8-Flash-Next-oQ4e-mtp --mtp-depth 4 --vscode
 ```
 
-The alias and port stay the same. Choose **flash-next (Badger)** in a new VS Code chat. The startup log says `Approximate Flash Next verification enabled`. To restore strict verification, stop the worker and restart without `BADGER_FLASH_FAST`.
+The alias and port stay the same. Choose **Jundot-Qwen3.8-Flash-Next-oQ4e-mtp (Badger)** in a new VS Code chat. The startup log says `Approximate Flash Next verification enabled`. To restore strict verification, stop the worker and restart without `BADGER_FLASH_FAST`.
 
 * The optional mode uses the five highest-scoring routed experts out of the usual ten and renormalizes their weights during block verification. The shared expert remains active. Prompt processing and the MTP head keep their original routing.
 * A proposed ordinary token can win if the five-expert target scores it within 1.5 logits of the top choice. This is roughly 22% or more of the top token's probability. The final bonus token always comes from the target. A mismatch involving a control token or a client stop ID always uses the target choice. The `relaxed` counter records accepted mismatches. Reducing the expert count can also change the target's own choices.
@@ -561,7 +561,7 @@ The worker submits independent GPU work during mapped embedding reads. Set `BADG
 For VS Code Agent, compact mode is on by default for both Q4 and Q8. It asks for reusable code, direct edits and focused checks without a source token target or file-count preference. It keeps the user prompt, requested file structure, tools and verification requirements intact. It applies only to tool-enabled chats. Plain chat is unchanged. Use `--no-compact-agent` to disable it or `--compact-agent` to enable it explicitly.
 
 ```sh
-BADGER_PROFILE=1 BADGER_ADAPTIVE_MTP=0 ./badger serve flash-next --mtp-depth 4 --compact-agent --vscode
+BADGER_PROFILE=1 BADGER_ADAPTIVE_MTP=0 ./badger serve Jundot-Qwen3.8-Flash-Next-oQ4e-mtp --mtp-depth 4 --compact-agent --vscode
 ```
 
 If a trusted local jsdom package is already installed, set `BADGER_AGENT_JSDOM` to its absolute package directory before starting the compact server. The adapter checks for `package.json` and includes the location in tool-enabled Flash Next system guidance. The editor retains control over running tests. This avoids package discovery when the agent uses the hint. Simulated DOM tests cover behavior, not visual rendering. Keep test dependencies outside the generated application. Record this setting and any approval waits when comparing trials.
@@ -576,7 +576,7 @@ helper=$(mktemp -d "$HOME/.config/badger-inference/dom.XXXXXX")/open.cjs
 node native/flash-next/local-dom.cjs /absolute/path/to/jsdom > "$helper" &&
 BADGER_AGENT_DOM_HELPER="$helper" BADGER_PROFILE=1 BADGER_ADAPTIVE_MTP=0 \
 MLX_METAL_RESIDENCY_REFRESH_INTERVAL_MS=500 \
-./badger serve flash-next --mtp-depth 4 --compact-agent --vscode
+./badger serve Jundot-Qwen3.8-Flash-Next-oQ4e-mtp --mtp-depth 4 --compact-agent --vscode
 ```
 
 Use only with reviewed local code. This runs
@@ -612,7 +612,7 @@ any mismatch along with time to first token.
 Q4 draft depth is fixed by default. To experiment with a variable depth, launch from the repository root.
 
 ```sh
-BADGER_ADAPTIVE_MTP=1 BADGER_PROFILE=1 BADGER_DRAFT_HEAD=shortlist ./badger serve flash-next --mtp-depth 4 --vscode
+BADGER_ADAPTIVE_MTP=1 BADGER_PROFILE=1 BADGER_DRAFT_HEAD=shortlist ./badger serve Jundot-Qwen3.8-Flash-Next-oQ4e-mtp --mtp-depth 4 --vscode
 ```
 
 Depth starts at the requested maximum. Two consecutive rounds with less than half the proposals accepted reduce the depth by one, down to two. Two successive fully accepted rounds increase it by one, up to the requested limit. A short tail is excluded from learning. The history resets for each request. `Flash depth counts` shows the number of rounds by actual proposed length, including short tails. Depth zero and one bypass this controller. A different width can change floating point reductions and greedy output even with strict verification. This flag is independent of the approximate five-expert mode.
@@ -631,11 +631,11 @@ The Jundot Q4 checkpoint declares 262,144 tokens. The Swift worker supports 131,
 
 The native Swift worker still accepts 8,192 output tokens per command. For longer replies Badger sends the original prompt plus every generated token ID back to the same worker when a chunk fills. The parser and usage meter stay open across chunks. EOS, cancellation and a complete tool call end generation. An unfinished tool call at the overall output limit still fails validation. No partial file write is sent to the editor.
 
-Existing profiles keep their saved budgets. To upgrade, stop the idle server, set `"input": 114688` and `"output": 16384` in the appropriate entry of `~/.config/badger-inference/models.json`, then restart with `./badger serve flash-next --mtp-depth 4 --vscode` for Q4. For this Q4 profile use `"ram_gb": 95` and `"ple_ram_shards": 0` to keep the 32 GB n-gram table SSD-backed. The full KV estimate is 3.22 GB. The 95 GB target is a planning limit. Run `./badger plan flash-next` to inspect the estimated working set. A 64K worker requires a rebuild with `./native/flash-next/build` before using a 128K profile. Check the installed Q4 binary with `native/.build-flash-next/BadgerSwift --limits`. Checkpoints without a declared context window retain the 32,768-token cap.
+Existing profiles keep their saved budgets. To upgrade, stop the idle server, set `"input": 114688` and `"output": 16384` in the appropriate entry of `~/.config/badger-inference/models.json`, then restart with `./badger serve Jundot-Qwen3.8-Flash-Next-oQ4e-mtp --mtp-depth 4 --vscode` for Q4. For this Q4 profile use `"ram_gb": 95` and `"ple_ram_shards": 0` to keep the 32 GB n-gram table SSD-backed. The full KV estimate is 3.22 GB. The 95 GB target is a planning limit. Run `./badger plan Jundot-Qwen3.8-Flash-Next-oQ4e-mtp` to inspect the estimated working set. A 64K worker requires a rebuild with `./native/flash-next/build` before using a 128K profile. Check the installed Q4 binary with `native/.build-flash-next/BadgerSwift --limits`. Checkpoints without a declared context window retain the 32,768-token cap.
 
 For an Agent regression test use [the pricing-page prompt](../../docs/benchmark-pricing-page.txt) in a fresh workspace. Check the logged output limit, actual tool completions and all three files. A 200 response alone only proves the stream opened.
 
-If VS Code still shows 33K, refresh with `./badger vscode flash-next` and reselect the model. Previously failed requests do not restart automatically. Retry the failed turn after checking which edits already completed. For a request beyond the new limits, compact the conversation or open a new chat. The server's rejection message reports actual formatted input and requested output counts.
+If VS Code still shows 33K, refresh with `./badger vscode Jundot-Qwen3.8-Flash-Next-oQ4e-mtp` and reselect the model. Previously failed requests do not restart automatically. Retry the failed turn after checking which edits already completed. For a request beyond the new limits, compact the conversation or open a new chat. The server's rejection message reports actual formatted input and requested output counts.
 
 ### Agent tools
 
@@ -645,7 +645,7 @@ Compact Qwen [checks the order of tool calls](../../badger_inference/adapters/ag
 
 If the user supplied a verification command on its own line and an explicit stop condition, Badger can stop further tool calls when the last result unambiguously confirms that condition. A failed retry needs a matching retry number. The agent can still report the outcome in text. Required tool calls, ambiguous results and new user requests remain under the usual dispatch rules.
 
-For an existing installation, restart the server with `--vscode` or run `./badger vscode flash-next` after restarting. Open a **new Agent chat** with **flash-next (Badger)** and keep manual permissions. To receive code in chat, select Ask or request a code block without workspace changes.
+For an existing installation, restart the server with `--vscode` or run `./badger vscode Jundot-Qwen3.8-Flash-Next-oQ4e-mtp` after restarting. Open a **new Agent chat** with **Jundot-Qwen3.8-Flash-Next-oQ4e-mtp (Badger)** and keep manual permissions. To receive code in chat, select Ask or request a code block without workspace changes.
 
 VS Code sends available tools with the request. Badger passes their schemas to the checkpoint template, validates the generated function name and arguments, then returns one structured call. VS Code manages approval, execution and results. Badger never runs the proposed command. Check the tool result or file diff before relying on the model's summary.
 
@@ -692,7 +692,7 @@ Compare the continuation IDs and first-token times. Repeat with refresh set to z
 The Swift server uses one private disk checkpoint by default for strict MTP (depth 2–6). A prompt of at least 8,192 tokens can populate it. To run the configuration used for the VS Code trials, use the following command from the repository root.
 
 ```sh
-BADGER_DRAFT_HEAD=shortlist BADGER_PROFILE=1 ./badger serve flash-next --mtp-depth 4 --vscode
+BADGER_DRAFT_HEAD=shortlist BADGER_PROFILE=1 ./badger serve Jundot-Qwen3.8-Flash-Next-oQ4e-mtp --mtp-depth 4 --vscode
 ```
 
 The shortlist affects draft selection. Target verification remains strict. Set `BADGER_FLASH_DISK_PREFIX=0` for RAM-only reuse or `BADGER_PREFIX_CACHE=0` to disable both. Neither flag deletes prior files. Standalone worker clients without the server handshake opt in with `BADGER_FLASH_DISK_PREFIX=1`. Approximate verification disables disk reuse.
@@ -731,7 +731,7 @@ During multi-token verification, Badger submits the current hidden state to MLX 
 Set `BADGER_VERIFY_STRIDE` when starting the server to change the group size. Values from 1 through 48 specify a layer count. Use 0 to defer evaluation to the final logits read. The field applies to this worker only. For a baseline run, stop the active server and use the command below.
 
 ```sh
-BADGER_VERIFY_STRIDE=0 ./badger serve flash-next --mtp-depth 4
+BADGER_VERIFY_STRIDE=0 ./badger serve Jundot-Qwen3.8-Flash-Next-oQ4e-mtp --mtp-depth 4
 ```
 
 Restart without the variable to restore the default. The server log shows the selected stride. Compare the same prompts with matching depth, buffer settings and power conditions.
@@ -743,8 +743,8 @@ The default is `BADGER_EXPERTS=grouped`. With fast verification off, the router 
 Use the commands below for separate launches from the repository root. Stop the previous server before each launch. The first command reproduces the original execution order. The second enables both grouped routing and the experimental draft shortlist. Use `BADGER_DRAFT_HEAD=original` to select the original Q8 draft head with grouped routing.
 
 ```sh
-BADGER_EXPERTS=original BADGER_PROFILE=1 ./badger serve flash-next --mtp-depth 4
-BADGER_EXPERTS=grouped BADGER_DRAFT_HEAD=shortlist BADGER_PROFILE=1 ./badger serve flash-next --mtp-depth 4
+BADGER_EXPERTS=original BADGER_PROFILE=1 ./badger serve Jundot-Qwen3.8-Flash-Next-oQ4e-mtp --mtp-depth 4
+BADGER_EXPERTS=grouped BADGER_DRAFT_HEAD=shortlist BADGER_PROFILE=1 ./badger serve Jundot-Qwen3.8-Flash-Next-oQ4e-mtp --mtp-depth 4
 ```
 
 ### Profiling and tuning paired Q4 experts
@@ -783,7 +783,7 @@ python3 native/flash-next/verify_routes.py --kernels /path/to/mlx-swift-lm/Libra
 Use one server at a time. The grouped, strict Flash Next server uses the shortlist by default. Set `BADGER_DRAFT_HEAD=original` for full Q8 draft selection. The standalone Swift worker still defaults to original. Add `BADGER_PROFILE=1` to get a per-request breakdown on stderr for MTP depths two through six.
 
 ```sh
-BADGER_PROFILE=1 ./badger serve flash-next --mtp-depth 4 2>flash-profile.log
+BADGER_PROFILE=1 ./badger serve Jundot-Qwen3.8-Flash-Next-oQ4e-mtp --mtp-depth 4 2>flash-profile.log
 ```
 
 Run the benchmark below from another terminal. Then aggregate the nine measured requests, excluding the short warmup.
@@ -799,7 +799,7 @@ Omit the filter to include shorter requests, including VS Code chats. Keep separ
 Start the server with the following setting to try it. Stop the current worker first.
 
 ```sh
-BADGER_DRAFT_HEAD=shortlist BADGER_PROFILE=1 ./badger serve flash-next --mtp-depth 4 2>flash-shortlist.log
+BADGER_DRAFT_HEAD=shortlist BADGER_PROFILE=1 ./badger serve Jundot-Qwen3.8-Flash-Next-oQ4e-mtp --mtp-depth 4 2>flash-shortlist.log
 ```
 
 On first use the draft worker builds a Q4 copy of the common 65,536 output rows in memory, about 105 MB at group size 32. It selects one candidate per interleaved group of 256 IDs, rescores the 256 candidates with the original Q8 rows and also considers the special tokens. The target still verifies every position over the full vocabulary. The shortlisting pass can miss the usual draft winner. Check accepted lengths as well as draft time. The checkpoint files are unchanged. Restart with `BADGER_DRAFT_HEAD=original` or omit that setting to disable the experiment.
@@ -860,14 +860,14 @@ On a bundled oMLX install, use the Python environment selected in the root badge
 
 ## Preload part of the n-gram table
 
-Run `./badger set-ram flash-next 112 --ple-shards 83` before restarting the server.
+Run `./badger set-ram Jundot-Qwen3.8-Flash-Next-oQ4e-mtp 112 --ple-shards 83` before restarting the server.
 The 112 decimal GB admission budget includes runtime headroom. The 83 shards
 add 20.75 GB (19.33 GiB) of packed weights to an approximately 70.8 GiB startup
 footprint. macOS manages physical residency. This is not a hard memory lock.
 The worker spreads the selected shards across the table, copies all three planes
 before reporting ready, and reads the remaining 45 shards from the original mapping.
-Check placement with `./badger plan flash-next` while stopped. Restore the fully
-mapped setting with `./badger set-ram flash-next 90 --ple-shards 0` and restart.
+Check placement with `./badger plan Jundot-Qwen3.8-Flash-Next-oQ4e-mtp` while stopped. Restore the fully
+mapped setting with `./badger set-ram Jundot-Qwen3.8-Flash-Next-oQ4e-mtp 90 --ple-shards 0` and restart.
 
 ### Verification and short edits
 

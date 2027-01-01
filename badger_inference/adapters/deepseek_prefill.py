@@ -1,4 +1,4 @@
-"""Badger prefill policy for the oMLX DeepSeek V4.1 text tower."""
+"""Badger prefill policy for the DeepSeek V4.1 text tower."""
 
 import os
 import threading
@@ -61,7 +61,6 @@ def keepalive(pulse):
 
 def run(model, kv, ids, store, log, *, capture=False):
     import mlx.core as mx
-    from omlx.patches.deepseek_v41.head import project_logits
 
     from .deepseek_cache import adjust, keep_expansion, protect_decode
     from .deepseek_prompt import temporary_slots
@@ -99,7 +98,7 @@ def run(model, kv, ids, store, log, *, capture=False):
             else:
                 h = model(mx.array([current]), **options)
             if c == b:
-                scores = project_logits(h[:, -1:, :], model.head.weight)[0, 0]
+                scores = model.head(h[:, -1:, :])[0, 0]
                 if capture:
                     mx.eval(scores, taps)
                 else:

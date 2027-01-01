@@ -9,7 +9,7 @@ import psutil
 from .adapters import ADAPTERS
 from .budget import status_file
 from .checkpoint import Store
-from .config import ROOT, config, discover, path_of, profiles
+from .config import ROOT, libraries, config, discover, path_of, profiles
 
 
 def server_state(alias):
@@ -85,6 +85,11 @@ def size_key(size):
 def show(root=None, configured=False, by_size=False):
     data = profiles()
     library = (root or ROOT).expanduser().resolve()
+    roots = (library,) if root is not None else libraries()
+
+    def label_path(path):
+        return next((str(path.relative_to(r)) for r in roots if path.is_relative_to(r)), path.name)
+
     configured_paths = set()
     rows = []
     hints = []
@@ -96,7 +101,7 @@ def show(root=None, configured=False, by_size=False):
         configured_paths.add(path)
         size, quant, check, reason = describe(path)
         state = server_state(alias)
-        name = str(path.relative_to(library)) if path.is_relative_to(library) else path.name
+        name = label_path(path)
         rows.append((alias, state, check, size, quant, name))
         if reason:
             errors.append(f"{alias}: {reason}")
@@ -109,12 +114,12 @@ def show(root=None, configured=False, by_size=False):
                 hints.append(f"  ./badger vscode {alias}  (register or refresh the picker)")
     downloads = []
     if not configured:
-        for path in discover(library):
+        for path in discover(library if root is not None else None):
             if path.resolve() in configured_paths:
                 continue
             size, quant, check, reason = describe(path)
             label = "can add" if check == "compatible" else check
-            name = str(path.relative_to(library))
+            name = label_path(path)
             downloads.append((label, size, quant, name + (f" ({reason})" if reason else "")))
         downloads.sort(key=lambda r: (size_key(r[1]), r[3]))
     if by_size:

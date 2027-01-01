@@ -9,7 +9,21 @@ from pathlib import Path
 HOME = Path(os.environ.get("BADGER_HOME", "~/.config/badger-inference")).expanduser()
 PROFILES = HOME / "models.json"
 EXAMPLES = Path(__file__).resolve().parents[1] / "examples/models.json"
-ROOT = Path.home() / ".omlx/models"
+ROOT = Path(os.environ.get("BADGER_MODELS", "~/.local/share/badger-inference/models")).expanduser().resolve()
+OMLX_ROOT = (Path.home() / ".omlx/models").resolve()
+
+
+FLASH_Q4 = "Jundot-Qwen3.8-Flash-Next-oQ4e-mtp"
+
+
+def resolve_alias(name, available):
+    if name == "flash-next" and name not in available and FLASH_Q4 in available:
+        return FLASH_Q4
+    return name
+
+
+def libraries():
+    return (ROOT,) if os.getenv("BADGER_INCLUDE_OMLX") == "0" else (ROOT, OMLX_ROOT)
 
 
 def save(path, obj):
@@ -28,6 +42,9 @@ def validate_id(alias):
 
 def profiles():
     data = json.loads((PROFILES if PROFILES.exists() else EXAMPLES).read_text())
+    if not PROFILES.exists():
+        data = {k: p for k, p in data.items()
+                if path_of(p).is_dir() and any(path_of(p).is_relative_to(r) for r in libraries())}
     return validate_profiles(data)
 
 
@@ -63,8 +80,16 @@ def config(path):
     return json.loads((path / "config.json").read_text())
 
 
-def discover(root=ROOT):
+def discover(root=None):
     seen = set()
+    if root is None:
+        for library in libraries():
+            for path in discover(library):
+                real = path.resolve()
+                if real not in seen:
+                    seen.add(real)
+                    yield path
+        return
     for folder, dirs, files in os.walk(root, followlinks=True):
         real = Path(folder).resolve()
         if real in seen:

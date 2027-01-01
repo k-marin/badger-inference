@@ -34,9 +34,8 @@ class Overlap(TestCase):
         self.bank._route_counts = Counter()
         def read(reader,specs,views,jobs):
             self.assertEqual(jobs, [(5, 0), (8, 3)])
-        vendor = NS(EVICTION_HALF_LIFE=64)
-        with patch.dict("sys.modules", {"omlx.patches.deepseek_v41.moe_offload": vendor}):
-            self.assertEqual(self.run_load(read), [0,1,1,3,2,0])
+        self.bank.eviction_half_life = 64
+        self.assertEqual(self.run_load(read), [0,1,1,3,2,0])
         self.assertEqual(self.bank._route_groups,256)
         self.assertEqual(self.bank._route_counts, {5:1,4:1,8:1,7:1})
         self.assertEqual(self.bank._hotness.call_count, 2)

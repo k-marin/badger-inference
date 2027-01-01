@@ -1,5 +1,5 @@
-# Fallback for a separate Apple Silicon Python 3.11 environment.
-# See docs/configuration.md for the tested bundled versions.
+# Unlocked alternative for local development. Prefer ./install on macOS 26 arm64.
+huggingface-hub>=1.0
 mlx>=0.32.5
 mlx-lm>=0.32.0
 numpy
@@ -10,4 +10,4 @@ jsonschema>=4.20
 referencing
 jinja2
 # DeepSeek V4 and GLM 5.3 require the corresponding language modules.
-mlx-vlm>=0.8.1
+mlx-vlm>=0.8.6

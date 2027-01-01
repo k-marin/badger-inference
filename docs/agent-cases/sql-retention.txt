@@ -7,6 +7,6 @@ A retained account had at least one event with kind exactly 'active' during the 
 Return exactly these four columns in order, sorted chronologically by cohort. cohort is YYYY-MM, signups and retained are integer counts, and retention_pct is 100 times retained divided by signups rounded to two decimal places. Handle year boundaries and leap years. Do not hardcode a reporting date, modify data, create views, or include any other statements. Save the query directly.
 
 For verification, run only the following command from the workspace after completing the requested files.
-python3 "$HOME/dev/badger-inference/tools/agent_suite/verify.py"
+python3 "../tools/agent_suite/verify.py"
 
 Do not install packages, write tests, modify the verifier or change files outside the workspace. If the verifier reports FAIL, repair only the requested application files and rerun the same command with --retry appended. Allow at most two repair rounds. Stop on PASS, BLOCKED or the second failed retry. Report the result, remaining failures and retry count. If you cannot write files or run verification, report BLOCKED.

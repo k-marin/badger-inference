@@ -1,10 +1,9 @@
-"""Optional V4.1 decode and verification kernels for oMLX MXFP4 offloaded experts.
+"""Optional V4.1 decode and verification kernels for MXFP4 offloaded experts.
 
 Reuse the installed runtime's projections and rounding. Global router IDs never
 index a resident projection. Bank.route loads missing rows and returns local IDs.
 """
 import os
-from types import SimpleNamespace
 
 
 def slot_source(source):
@@ -184,73 +183,3 @@ def verify_rows(mx, df, dm, kernels, layer, h, pre, cache, shared, start):
     y = project_rows(mx, dm, kernels, layer.ffn, x, c)
     out = df.hc_post_nb(y, state, f[:, m:2*m], f[:, 2*m:], c)
     return out.reshape(h.shape), f[:, :m].reshape(pre.shape)
-
-
-def install(model, lookup=False):
-    """Specialize only this text tower. Keep prefill and the first token upstream."""
-    import mlx.core as mx
-    from omlx.patches.deepseek_v41 import decode_fused as df, decode_moe as dm, language
-
-    c = model._config
-    if (c.n_activated_experts != 6 or c.n_routed_experts != 384
-            or c.moe_inter_dim % 32 or c.dim % 1024):
-        return 0
-    formats = (("mxfp4", 4, 32),) * 3 + (("mxfp8", 8, 32),) * 3
-    for layer in model.layers:
-        if (type(layer) is not language.Block or layer._tensor_group is not None
-                or getattr(layer, "_omlx_verify_exact", False)):
-            return 0
-        # Check the actual resident layout without making ordinary full-model
-        # kernels believe the offloaded bank has all 384 experts.
-        moe = layer.ffn
-        proxy = SimpleNamespace(experts=moe.experts.slots.expert,
-                                shared_experts=moe.shared_experts)
-        if dm._formats(proxy) != formats or not df.supported(
-                SimpleNamespace(ffn=proxy, attn=layer.attn), c):
-            return 0
-    pair = kernels(mx, dm, formats)
-    if lookup:
-        if (not callable(getattr(model, "mtp_partial_rollback", None))
-                or not all(callable(getattr(df, method, None)) for method in (
-                    "_verify_attention", "mix_nb", "_qa_kv_nb", "_cos_sin_nb",
-                    "attn_mid_nb", "_q_nb", "_out_nb", "hc_post_nb"))):
-            raise ValueError("DeepSeek verification unavailable in this oMLX build")
-        rows = row_kernels(mx, dm, formats)
-
-    class SlotBlock(language.Block):
-        def __call__(self, h, pre, cache, shared, start, image_mask, ced_tail=None):
-            if (lookup and start and ced_tail is None and image_mask is None
-                    and h.shape[0] == 1 and 2 <= h.shape[1] <= 16
-                    and getattr(cache, "_mtp_verify_state", None) is not None):
-                return verify_rows(mx, df, dm, rows, self, h, pre, cache, shared, start)
-            if (ced_tail is not None or image_mask is not None or h.shape[:2] != (1, 1)
-                    or not start or getattr(cache, "_mtp_verify_state", None) is not None):
-                return super().__call__(h, pre, cache, shared, start, image_mask, ced_tail)
-            n = c.hc_mult
-            residual = h.reshape(-1)
-            a, x, q, _ = df.mix(self, "attn", c, residual, pre.reshape(-1))
-            attn = df.decode_attention(self.attn, x, q, cache, shared, start, c, False)
-            f, x, _, state = df.mix(self, "ffn", c, residual, a[:n], sub=attn,
-                                    post=a[n:2*n], comb=a[2*n:])
-            y = routed(mx, dm, pair, self.ffn, x, c)
-            out = df.hc_post(y, state, f[n:2*n], f[2*n:], c)
-            return out.reshape(h.shape), f[:n].reshape(pre.shape)
-
-    router = None
-    if os.getenv("BADGER_DEEPSEEK_SIMD_ROUTE", "0") == "1":
-        from .deepseek_router import kernel
-        router = kernel(mx)
-    changed = []
-    try:
-        for layer in model.layers:
-            object.__setattr__(layer, "__class__", SlotBlock)
-            changed.append(layer)
-            if router is not None:
-                layer.ffn.experts.slots._badger_route = router
-    except BaseException:
-        for layer in changed:
-            if hasattr(layer.ffn.experts.slots, "_badger_route"):
-                del layer.ffn.experts.slots._badger_route
-            object.__setattr__(layer, "__class__", language.Block)
-        raise
-    return len(changed)

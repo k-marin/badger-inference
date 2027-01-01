@@ -1,0 +1,78 @@
+name: Release checks
+on: [push, pull_request]
+permissions:
+  contents: read
+jobs:
+  secrets:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Check full history and source package
+        run: |
+          set -eu
+          archive=gitleaks_8.30.1_linux_x64.tar.gz
+          curl -fsSL "https://github.com/gitleaks/gitleaks/releases/download/v8.30.1/$archive" -o "$RUNNER_TEMP/$archive"
+          echo "551f6fc83ea457d62a0d98237cbad105af8d557003051f41f3e7ca7b3f2470eb  $RUNNER_TEMP/$archive" | sha256sum -c -
+          tar -xzf "$RUNNER_TEMP/$archive" -C "$RUNNER_TEMP" gitleaks
+          "$RUNNER_TEMP/gitleaks" git --redact --log-opts='--all' .
+          python3 tools/release.py
+          (cd dist && sha256sum -c *.sha256)
+          tar -xzf dist/*.tar.gz -C "$RUNNER_TEMP"
+          "$RUNNER_TEMP/gitleaks" dir --redact --config .gitleaks.toml "$RUNNER_TEMP"/badger-inference-*/
+      - name: Preserve scanned release files
+        if: github.event_name == 'push' && github.event.created && startsWith(github.ref, 'refs/heads/release/badger-inference/') && github.event.repository.private
+        uses: actions/upload-artifact@v4
+        with:
+          name: scanned-source
+          path: dist/badger-inference-*.tar.gz*
+          if-no-files-found: error
+          overwrite: true
+  macos:
+    runs-on: macos-26
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v6
+        with:
+          python-version: '3.12'
+      - run: ./install
+      - run: ./badger list
+      - run: node --test vscode/speed/meter.test.js
+      - run: ./test
+        env:
+          BADGER_INCLUDE_OMLX: '0'
+
+  release:
+    needs: [secrets, macos]
+    if: github.event_name == 'push' && github.event.created && startsWith(github.ref, 'refs/heads/release/badger-inference/') && github.event.repository.private
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: scanned-source
+          path: dist
+      - name: Publish verified private alpha
+        working-directory: dist
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          set -euo pipefail
+          version="${GITHUB_REF_NAME#release/badger-inference/}"
+          [[ "$version" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]] || { echo "Invalid release version" >&2; exit 1; }
+          [[ "$(gh api "repos/$GH_REPO" --jq .visibility)" == private ]] || { echo "Private review repository required" >&2; exit 1; }
+          [[ "$(gh api "repos/$GH_REPO/git/ref/heads/main" --jq .object.sha)" == "$GITHUB_SHA" ]] || { echo "Main has moved" >&2; exit 1; }
+          [[ "$(gh api "repos/$GH_REPO/git/ref/heads/$GITHUB_REF_NAME" --jq .object.sha)" == "$GITHUB_SHA" ]] || { echo "Release branch has moved" >&2; exit 1; }
+          asset="badger-inference-$version-alpha.tar.gz"
+          test -s "$asset"
+          sha256sum -c "$asset.sha256"
+          tag="v$version-alpha"
+          gh release create "$tag" "$asset" "$asset.sha256" --target "$GITHUB_SHA" --prerelease --generate-notes --title "Badger Inference $tag"

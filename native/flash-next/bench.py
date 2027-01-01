@@ -8,9 +8,12 @@ from tools.bench_prompts import TASKS
 if len(sys.argv) != 3 or int(sys.argv[2]) < 1:
     raise SystemExit("Usage: bench.py OUTPUT_PREFIX POSITIVE_REPEAT_COUNT")
 name = sys.argv[1]
-model = "flash-next"
 base = Path(os.environ.get("BADGER_HOME", "~/.config/badger-inference")).expanduser()
-profile = json.loads((base / "models.json").read_text())[model]
+profiles = json.loads((base / "models.json").read_text())
+model = "Jundot-Qwen3.8-Flash-Next-oQ4e-mtp"
+if model not in profiles:
+    model = "flash-next"
+profile = profiles[model]
 tok = Tokenizer.from_file(str(Path(profile["path"]).expanduser() / "tokenizer.json"))
 key = (base / (model + ".key")).read_text().strip()
 port = profile["port"]

@@ -85,7 +85,10 @@ def temporary_slots(mx, model, store, length):
         return
     from badger_inference.adapters.deepseek_overlap import spans
     from badger_inference.muse_io import load_reader
-    from omlx.patches.deepseek_v41 import language, moe_offload
+    allocate = getattr(model, "make_scratch_bank", None)
+    if allocate is None:
+        yield
+        return
 
     reader = load_reader()
     targets = []
@@ -110,7 +113,7 @@ def temporary_slots(mx, model, store, length):
             mx.get_active_memory() + b.plan.capacity*b.expert_bytes + reserve > limit):
         yield
         return
-    spare = moe_offload._ExpertSlots(language.Expert(model._config), b.plan, b.prefix)
+    spare = allocate(b.plan, b.prefix)
     if not spare._views_current():
         yield
         return

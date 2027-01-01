@@ -1,19 +1,10 @@
-"""Bridge converted DeepSeek V4.1 checkpoints to oMLX's bounded expert loader.
-
-Keep discovery and planning header-only. The runtime comes from the installed
-application, never the checkpoint. The editor uses the native DSML protocol.
-"""
+"""Plan and validate V4.1 checkpoints without importing an inference runtime."""
 import os
-import sys
 import time
-from pathlib import Path
-
-import psutil
 
 from ..budget import GB, PROC, status_file
 from ..config import save
 
-RESOURCES = Path("/Applications/oMLX.app/Contents/Resources")
 RESERVE = 12 * GB
 
 
@@ -108,43 +99,28 @@ def placement(store, requested, gb, usable):
     depth = getattr(store, "mtp_depth", 0)
     extra = store.mtp_bytes if depth else 0
     draft = f"DSpark depth {depth} ({extra / GB:.2f} GB)" if depth else "MTP off"
-    minimum = (store.base + extra + floor) * 105 // 100 + RESERVE
+    minimum = ((store.base + extra + floor) * 105 + 99) // 100 + RESERVE
     if usable < minimum:
         raise MemoryError(f"V4.1 needs at least {minimum / GB:.2f} GB available")
     return Plan("hybrid", gb, store.indexed_bytes + RESERVE, minimum, usable,
-                f"oMLX V4.1, {store.engram_bytes / GB:.2f} GB Engram mapped on SSD, "
+                f"V4.1 standalone, {store.engram_bytes / GB:.2f} GB Engram mapped on SSD, "
                 f"{(usable - RESERVE) / GB:.2f} GB admission budget, {draft}")
 
 
-def runtime():
-    if RESOURCES.is_dir() and str(RESOURCES) not in sys.path:
-        sys.path.insert(0, str(RESOURCES))
-    from omlx.patches.deepseek_v41 import loading, moe_offload
-    from omlx.patches.mlx_lm_mtp import is_mtp_active
-
-    if is_mtp_active():
-        raise ValueError("Badger must own the oMLX MTP construction flag during loading")
-    return loading, moe_offload
-
-
 def verify(store):
-    """Compare real decoded loader slices to direct reads from the validated index."""
-    import numpy as np
-
-    _, offload = runtime()
-    plan = offload._plan(store.root, 0.1)
-    try:
-        for prefix in (store.prefixes[0], store.prefixes[-1]):
-            expert = store.layouts[prefix][0] - 1
-            for proj in ("w1", "w3", "w2"):
-                actual = plan.fetch(prefix, proj, expert)
-                for field in ("weight", "scales"):
-                    key = f"{prefix}.{proj}.{field}"
-                    if not np.array_equal(np.asarray(actual[field]), store.tensor(key, expert)):
+    """Compare boundary expert slices against the original indexed bytes."""
+    from .deepseek_portable import Bank
+    for prefix in (store.prefixes[0], store.prefixes[-1]):
+        bank = Bank(store, prefix, 1)
+        for expert in (0, bank.plan.count - 1):
+            for part, fields in bank.row(expert).items():
+                for field, value in fields.items():
+                    key = f"{prefix}.{part}.{field}"
+                    fd, offset, size, _, shape = store.index[key]
+                    count = size // shape[0]
+                    if value.tobytes() != os.pread(fd, count, offset + count * expert):
                         raise ValueError("Offloaded expert mismatch: " + key)
-        print("V4.1 first and last bank MXFP4 weights and scales match direct reads")
-    finally:
-        plan.close()
+    print("Portable V4.1 first and last banks match direct reads")
 
 
 class ExpertProfile:
@@ -188,13 +164,17 @@ class ExpertProfile:
 
 
 class Budget:
-    # Slots are allocated by the vendor at startup, populated on demand.
+    # Count real routes separately from speculative SSD reads.
     mode = "deepseek_v41"
 
     def __init__(self, store, alias, gb, live):
         self.store, self.alias, self.gb, self.live = store, alias, gb, live
         self.phase = "idle"
         self.last = 0
+
+    def sample(self):
+        slots = self.store.vendor._moe_offload_slots
+        return time.monotonic(), sum(b.misses for b in slots), sum(b.hits for b in slots)
 
     def tick(self, active=None, force=False):
         now = time.monotonic()
@@ -224,107 +204,8 @@ def fit_budget(available, width):
 
 
 def load(store, alias, plan, live):
-    import mlx.core as mx
+    from . import deepseek_portable
 
-    loading, offload = runtime()
-    available = min(plan.usable, psutil.virtual_memory().available)
-    budget = available - RESERVE
-    depth = getattr(store, "mtp_depth", 0)
-    check_depth(store, depth)
-    forecast = os.getenv("BADGER_DEEPSEEK_NEXT_ROUTER", "off")
-    direct = os.getenv("BADGER_DEEPSEEK_ZERO_COPY", "0")
-    if direct not in ("0", "1"):
-        raise ValueError("BADGER_DEEPSEEK_ZERO_COPY must be 0 or 1")
-    if direct == "1" and (not depth or os.getenv("BADGER_DEEPSEEK_PREFETCH") != "draft"
-                          or os.getenv("BADGER_DEEPSEEK_OVERLAP") != "1"):
-        raise ValueError("Direct slots require draft prefetch, overlap and DSpark")
-    if forecast not in ("off", "shadow", "auto"):
-        raise ValueError("BADGER_DEEPSEEK_NEXT_ROUTER must be off, shadow or auto")
-    if forecast != "off":
-        if (not depth or os.getenv("BADGER_DEEPSEEK_PREFETCH") != "draft"
-                or os.getenv("BADGER_DEEPSEEK_OVERLAP") != "1"):
-            raise ValueError("Next router requires draft prefetch, overlap and DSpark")
-        from omlx.patches.deepseek_v41 import decode_moe
-        if not callable(getattr(decode_moe, "route", None)):
-            raise ValueError("This oMLX build lacks the next-layer gate")
-    if depth and not getattr(store, "prefill_width", None):
-        raise ValueError("DeepSeek DSpark requires the optimized prefill path")
-    layout = {"mtp_resident": True} if depth else {}
-    fraction = offload.fit_resident_fraction(
-        store.root, budget, engram_ssd_offload=True, **layout)
-    if fraction is None or offload.admission_bytes(store.root, fraction, **layout) > budget:
-        raise MemoryError("Insufficient RAM for the V4.1 offload floor")
-    mx.set_cache_limit(512 * 1024**2)
-    mx.set_wired_limit(min(available, mx.device_info()["max_recommended_working_set_size"]))
-    fast = bool(getattr(store, "prefill_width", None))
-    if depth:
-        from omlx.patches import mlx_lm_mtp
-
-        mlx_lm_mtp.set_mtp_active(True)
-    try:
-        model, processor = loading.load(
-            store.root, engram_ssd_offload=True, moe_expert_offload_resident_fraction=fraction,
-            ced_prefill=fast and os.getenv("BADGER_DEEPSEEK_CED", "1") == "1",
-        )
-    finally:
-        if depth:
-            mlx_lm_mtp.set_mtp_active(False)
-    if depth:
-        # Use Badger's slot-aware verifier and explicit context management.
-        # Keep the resident DSpark stages, disable upstream scheduler capture.
-        model.language_model.configure_mtp(False)
-        if not getattr(model.language_model, "mtp", None):
-            model.close()
-            raise ValueError("The checkpoint does not contain DSpark stages")
-        print(f"V4.1 DSpark depth {depth} | {store.mtp_bytes/GB:.2f} GB resident draft",
-              file=sys.stderr)
-    if fast:
-        print(f"V4.1 bounded decoder prefill: {model.language_model._config.ced_prefill}",
-              file=sys.stderr)
-    store.vendor = model
-    lookup = getattr(store, "lookup_depth", 0)
-    count = 0
-    if fast and os.getenv("BADGER_DEEPSEEK_METAL", "1") == "1":
-        from . import deepseek_metal
-
-        try:
-            count = deepseek_metal.install(model.language_model, lookup=bool(lookup or depth))
-        except (ImportError, AttributeError, ValueError, TypeError) as exc:
-            print(f"V4.1 Metal adapter unavailable: {exc}", file=sys.stderr)
-            count = 0
-        print(f"V4.1 fused Metal decode: {count} layers", file=sys.stderr)
-    if (lookup or depth) and not count:
-        raise ValueError("DeepSeek verification needs the supported Metal adapter. Disable --lookup and --mtp-depth.")
-    if count:
-        from . import deepseek_cache
-
-        growth_budget = fit_budget(available, store.prefill_width) if depth else 0
-        deepseek_cache.tune(mx, model.language_model, budget=growth_budget)
-        if depth:
-            deepseek_cache.configure_elastic(store, model._moe_offload_slots, available)
-        if (depth or lookup) and os.getenv("BADGER_DEEPSEEK_OVERLAP", "0") == "1":
-            mode = os.getenv("BADGER_DEEPSEEK_PREFETCH")
-            if mode in ("1", "draft"):
-                from .deepseek_ahead import DraftRoutes, NextLayer
-                predictor = DraftRoutes if mode == "draft" else NextLayer
-                store.ahead = predictor([layer.ffn.experts.slots
-                                         for layer in model.language_model.layers])
-                if forecast != "off":
-                    from .deepseek_forecast import NextRouter
-                    store.ahead.router = NextRouter(model.language_model.layers, forecast)
-            print("V4.1 overlapping resident Metal projections and SSD reads", file=sys.stderr)
-        if lookup:
-            print(f"V4.1 verified prompt lookup up to {lookup} tokens", file=sys.stderr)
-    if os.getenv("BADGER_PROFILE") == "1":
-        store.expert_profile = ExpertProfile(model._moe_offload_slots)
-        router = getattr(getattr(store, "ahead", None), "router", None)
-        if router is not None:
-            # The joint evaluation moves the actual ID readback outside bank.route.
-            # Keep that wait in the same profiling bucket as the control.
-            router.predict = store.expert_profile._timed(router.predict, "route_seconds")
-    store.budget = Budget(store, alias, plan.gb, live)
-    store.budget.tick(force=True)
-    capacities = [b.capacity for b in model._moe_offload_slots]
-    print(f"V4.1 SSD offload | {min(capacities)}-{max(capacities)} slots per layer | "
-          f"{mx.get_active_memory() / GB:.2f} GB MLX allocated", file=sys.stderr)
-    return model.language_model, processor
+    if os.getenv("BADGER_V41_BACKEND", "portable") not in ("portable", "standalone"):
+        raise ValueError("Only standalone V4.1 is supported. Unset BADGER_V41_BACKEND.")
+    return deepseek_portable.load(store, alias, plan, live)

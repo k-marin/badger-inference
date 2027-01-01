@@ -1,0 +1,4 @@
+interface:
+  display_name: "GitHub Release"
+  short_description: "Cut the next Badger Inference release from main"
+  default_prompt: "Use $github-release to cut the next Badger Inference release."

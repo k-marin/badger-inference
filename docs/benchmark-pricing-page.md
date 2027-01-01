@@ -82,14 +82,14 @@ so it can exercise the page without relying on CSS classes or IDs:
 - Keep controls readable and reachable on mobile. Avoid extra actions.
 
 From the pricing-page working directory run exactly this command once:
-node "$HOME/dev/badger-inference/tools/pricing/verify.cjs"
+node "../tools/pricing/verify.cjs"
 
 The script checks files and offline loading, desktop layout, prices,
 theme and billing persistence, keyboard and modal behavior, and mobile
 layout. Do not write, modify or substitute any tests. Do not install
 anything, start a server, or run other verification commands.
 If it reports FAIL, fix only the application and run:
-node "$HOME/dev/badger-inference/tools/pricing/verify.cjs" --retry
+node "../tools/pricing/verify.cjs" --retry
 
 The verifier selects failed checks automatically. Allow at most two
 repair rounds. Stop on PASS, BLOCKED, or the second failed retry.

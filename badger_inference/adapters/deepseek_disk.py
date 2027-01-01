@@ -1,14 +1,14 @@
 """Private bounded V4.1 system-state checkpoints. No response or raw token IDs."""
 import hashlib
 import os
-from pathlib import Path
 import tempfile
+from pathlib import Path
 
 
 def fingerprint(root, mx):
-    from omlx.patches.deepseek_v41 import cache
-    digest = hashlib.sha256(b'badger-v41-system-v1')
-    for path in [root, Path(cache.__file__).parent, Path(__file__).parent]:
+    digest = hashlib.sha256(b'badger-v41-system-v2')
+    paths = [root, Path(__file__).parent]
+    for path in paths:
         digest.update(str(path.resolve()).encode())
         for file in sorted(path.iterdir()):
             if file.suffix == '.py':

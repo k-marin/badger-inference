@@ -6,6 +6,25 @@ from tools.agent_suite import score, verify
 
 
 class AgentSuite(unittest.TestCase):
+    def test_portable_workspace(self):
+        with tempfile.TemporaryDirectory(prefix="benchmark path ") as tmp:
+            for case in score.CASES:
+                with self.subTest(case=case):
+                    work = verify.prepare(case, Path(tmp))
+                    if case == "subscription":
+                        self.assertEqual(work.name, "pricing-page")
+                        self.assertEqual(list(work.iterdir()), [])
+                        path = verify.PROMPTS.parent / "benchmark-pricing-page.txt"
+                        self.assertEqual(path.read_bytes(), path.with_suffix(".md").read_bytes())
+                        verifier = "pricing/verify.cjs"
+                    else:
+                        path = verify.PROMPTS / (case + ".txt")
+                        verifier = "agent_suite/verify.py"
+                        self.assertEqual({p.name for p in work.iterdir()}, set(verify.casespec(case)[0]))
+                    relative = "../tools/" + verifier
+                    self.assertIn('"' + relative + '"', path.read_text())
+                    self.assertTrue((work / relative).samefile(verify.HERE.parent / verifier))
+
     def test_case_contract(self):
         self.assertEqual(set(score.CASES) - {"subscription"}, set(verify.CASES))
         for case in verify.CASES:

@@ -80,10 +80,9 @@ Run the test with other models unloaded and the Muse server stopped. It resets e
 ```sh
 ./test
 ./badger verify muse-spark
-PY=/Applications/oMLX.app/Contents/Resources/Python
-export PYTHONPATH="$PY/framework-mlx-base/lib/python3.11/site-packages"
-"$PY/cpython-3.11/bin/python3.11" -B native/muse/verify_prefill.py
-"$PY/cpython-3.11/bin/python3.11" -B native/muse/verify_prefill.py --staged-first
+export PYTHONPATH="$PWD"
+"$PWD/.badger/venv/bin/python" -B native/muse/verify_prefill.py
+"$PWD/.badger/venv/bin/python" -B native/muse/verify_prefill.py --staged-first
 ```
 
 ## Reproduce the request sequence
@@ -101,10 +100,10 @@ bench muse-spark --show --tokens 104 \
   --prompt 'Implement a JavaScript todo list in a single HTML file. Return only HTML.'
 bench muse-spark --show --tokens 84 \
   --prompt 'Write a Swift function to return the first non-repeated character of a string. Include an example. Code only.'
-export PYTHONPATH="$PY/framework-mlx-base/lib/python3.11/site-packages"
+export PYTHONPATH="$PWD"
 for pass in 1 2
 do
-  "$PY/cpython-3.11/bin/python3.11" -B examples/benchmark_muse_edits.py --case sum
+  "$PWD/.badger/venv/bin/python" -B examples/benchmark_muse_edits.py --case sum
 done
 ```
 

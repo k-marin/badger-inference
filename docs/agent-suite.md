@@ -19,18 +19,19 @@ Use the same physical Mac on AC power, checkpoint, quantization, editor build, e
 Use a new campaign directory. The example schedules four pairs per case, 40 chats in total. Alternate the starting engine per case and rotate task order. Choose the number of pairs and timeout before looking at results. Use four pairs for exploration and repeat with more pairs for a stronger claim. Keep cold and warm trials in separate campaigns. Start a fresh server for cold trials and confirm zero reused prompt tokens. If disk reuse cannot be disabled, label the comparison as configured and report the difference.
 
 ```sh
-export REPO="$HOME/dev/badger-inference"
-export RUN="$(mktemp -d "$HOME/sample-project/campaign.XXXXXX")"
+# From the repository root
+export REPO="$(pwd -P)"
+export RUN="$(mktemp -d "${TMPDIR:-/tmp}/campaign.XXXXXX")"
 python3 "$REPO/tools/agent_suite/score.py" --template 4 > "$RUN/results.csv"
 ```
 
 ## Run a scheduled row
 
-For subscription, follow the [subscription procedure](benchmark-template.md#subscription-prompt-test) verbatim, including its own preflight and unchanged Playwright verifier. Do not use the new verifier for that case.
+For subscription, follow the [subscription procedure](benchmark-template.md#subscription-prompt-test) verbatim, including its own preflight and unchanged Playwright verifier. Use `--prepare subscription` for workspace setup only. The pricing prompt runs the original Playwright verifier.
 
 For the other four cases use Python 3.11+, Node.js 20+ and a working Swift compiler. No package downloads are required. The verifier executes model-written code on the local machine. A temporary copy protects the fixture from accidental build artifacts but provides no security isolation. Use a disposable test account or sandbox without credentials or sensitive files for untrusted code.
 
-Set CASE to the row ID. Repeat preflight before timing each row. The checkout lives at the path above. A fresh parent keeps reports outside the editable workspace.
+Set CASE to the row ID. Repeat preflight before timing each row. Keep the checkout in place during the campaign. Preparation links the shared verifier under `../tools/` outside each editable workspace. A fresh parent keeps reports outside the editable workspace.
 
 ```sh
 CASE=swift-cache

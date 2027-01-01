@@ -1,15 +1,6 @@
 #!/bin/zsh
-# Experimental 128 GiB Mac profile. Expert goal applies to decode growth.
+# Used by the model manager for an already registered VS Code profile.
 set -eu
 cd "${0:A:h:h}"
-export BADGER_DEEPSEEK_EXPERT_GB="${BADGER_DEEPSEEK_EXPERT_GB:-96}"
-export BADGER_DEEPSEEK_ROUTE_AGE="${BADGER_DEEPSEEK_ROUTE_AGE:-5}"
-export BADGER_DEEPSEEK_PRESSURE="${BADGER_DEEPSEEK_PRESSURE:-1}"
-export BADGER_DEEPSEEK_SUFFIX="${BADGER_DEEPSEEK_SUFFIX:-1}"
-export BADGER_DEEPSEEK_BACKOFF="${BADGER_DEEPSEEK_BACKOFF:-1}"
-export BADGER_DEEPSEEK_WEB="${BADGER_DEEPSEEK_WEB:-1}"
-# VS Code can rewrite context just after token 3396.
-export BADGER_DEEPSEEK_EARLY_TOKENS="${BADGER_DEEPSEEK_EARLY_TOKENS:-3072}"
 export BADGER_DEEPSEEK_VERIFY_GUIDE="${BADGER_DEEPSEEK_VERIFY_GUIDE:-1}"
-export BADGER_DIRECT_ROWS="${BADGER_DIRECT_ROWS:-1}"
-exec zsh examples/serve_deepseek_opencode.zsh --ram-gb 123 --output-tokens 12288 "$@"
+exec zsh examples/serve_deepseek_opencode.zsh --output-tokens 12288 "$@"

@@ -2,7 +2,6 @@
 
 import json
 import os
-import sys
 import unittest
 from types import SimpleNamespace
 from unittest.mock import Mock, patch
@@ -153,11 +152,16 @@ class TestDSML(unittest.TestCase):
         self.assertNotIn(ARGS["path"], text + str(log.call_args))
         self.assertNotIn("output limit", "".join(dsml.response([dsml.OPEN, BLOCK[:-20]], TOOLS)))
 
+    def test_real_parser(self):
+        self.assertEqual(json.loads(dsml.parse(BLOCK, TOOLS)[0]["function"]["arguments"]), ARGS)
+        self.assertEqual(len(dsml.parse(BLOCK + BLOCK, TOOLS)), 2)
+        for bad in (BLOCK[:-1], BLOCK + "junk", BLOCK.replace('name="path"', 'name="file_text"')):
+            with self.assertRaises(dsml.InvalidCall):
+                dsml.parse(bad, TOOLS)
+
     def test_parser_contract(self):
-        # Isolate the vendor import, which normally also initializes the GPU.
         parser = Mock(return_value=[CALL])
-        module = SimpleNamespace(parse_tool_call=parser)
-        with patch.dict(sys.modules, {"omlx.patches.deepseek_v41.tool_parser": module}):
+        with patch.object(dsml, "parse_tool_call", parser):
             output = list(dsml.response(iter("Creating.\n\n" + REPLY), TOOLS))
             self.assertEqual("".join(output[:-1]), "Creating.\n\n")
             self.assertEqual(parser.call_args.args[0].strip(), BLOCK)
@@ -168,8 +172,7 @@ class TestDSML(unittest.TestCase):
 
     def test_reject_entire_batch_on_bad_call(self):
         parser = Mock()
-        module = SimpleNamespace(parse_tool_call=parser)
-        with patch.dict(sys.modules, {"omlx.patches.deepseek_v41.tool_parser": module}):
+        with patch.object(dsml, "parse_tool_call", parser):
             for invalid in (dict(CALL, name="bash"), dict(CALL, arguments="{}"),
                             dict(CALL, arguments='{"path":1,"file_text":"x"}')):
                 parser.return_value = [CALL, invalid]
@@ -208,8 +211,7 @@ class FileDecoding(unittest.TestCase):
         tok.decode.side_effect = lambda ids, **kw: "".join(map(chr, ids))
         tok.encode.side_effect = lambda text, **kw: SimpleNamespace(ids=list(map(ord, text)))
         self.parser = Mock(return_value=[CALL])
-        module = SimpleNamespace(parse_tool_call=self.parser)
-        self.enterContext(patch.dict(sys.modules, {"omlx.patches.deepseek_v41.tool_parser": module}))
+        self.enterContext(patch.object(dsml, "parse_tool_call", self.parser))
         self.enterContext(patch.multiple(server, store=store, worker=worker, tok=tok, meter=None,
                                          stops={0}, log=Mock(), create=True))
 

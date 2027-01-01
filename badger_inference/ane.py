@@ -7,7 +7,7 @@ import numpy as np
 
 
 def compile_network(dim, rows, forward):
-    # The bundled oMLX interpreter has no pip. Allow an isolated optional install.
+    # Allow an isolated optional install.
     optional = str(Path(__file__).resolve().parents[1] / ".badger" / "ane")
     if optional not in sys.path and Path(optional).is_dir():
         sys.path.append(optional)

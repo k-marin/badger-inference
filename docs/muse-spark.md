@@ -147,10 +147,9 @@ On the installed version, the same alternating rotation measured 4.87, 4.04, 4.1
 Run the target server first. Use a Python environment with the checkpoint's `tokenizers` package. This example uses the bundled interpreter on the test Mac. Replace the alias to compare other models. Run your direct client and editor trials sequentially.
 
 ```sh
-PY=/Applications/oMLX.app/Contents/Resources/Python
 bench() {
-  PYTHONPATH="$PY/framework-mlx-base/lib/python3.11/site-packages" \
-    "$PY/cpython-3.11/bin/python3.11" examples/benchmark_stream.py "$@"
+  PYTHONPATH="$PWD" \
+    "$PWD/.badger/venv/bin/python" examples/benchmark_stream.py "$@"
 }
 bench muse-spark --repeats 2 --tokens 28 \
   --prompt "Write a Swift function that returns the sum of two Int arguments. Return only the code."
