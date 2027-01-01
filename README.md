@@ -2,7 +2,7 @@
 
 Run large mixture-of-experts language models locally on Apple Silicon. Badger reads MLX checkpoints in place, plans memory use and serves one model at a time through a local chat API. Depending on the model, it keeps weights resident, pages experts from SSD or reads only the n-gram rows needed for each token.
 
-**0.1.0-alpha · local review candidate.** Original Badger contributions use [Apache 2.0](LICENSE). **Built with Muse Spark Open.** The [Muse text tower](badger_inference/adapters/tower.py) retains its [separate license](licenses/Muse.md) and [usage policy](licenses/Muse-Usage.md). Public redistribution review remains open. See [third-party notices](THIRD_PARTY.md).
+**0.1.0-alpha · public prerelease.** Original Badger contributions use [Apache 2.0](LICENSE). **Built with Muse Spark Open.** The [Muse text tower](badger_inference/adapters/tower.py) retains its [separate license](licenses/Muse.md) and [usage policy](licenses/Muse-Usage.md). See [third-party notices](THIRD_PARTY.md).
 
 ## Quick start
 

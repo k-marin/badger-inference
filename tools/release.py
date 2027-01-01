@@ -34,6 +34,7 @@ def build():
             raise SystemExit(f"Review unexpected index entry: {name}")
         entries[name] = (mode, blob)
     required = PLAIN | {"THIRD_PARTY.md", "README.md", "requirements-macos-arm64-py312.lock",
+                        "badger_inference/adapters/tower.py", "CHANGELOG.md",
                         "requirements-bootstrap.lock", "licenses/Muse.md", "licenses/Muse-Usage.md"}
     if required - entries.keys():
         raise SystemExit(f"Missing from index: {sorted(required - entries.keys())}")

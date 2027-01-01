@@ -5,7 +5,7 @@
 | MLX | Metal dispatch, encoder and tracing patches | [MLX notice](licenses/mlx.txt) |
 | MLX Swift | Binding changes for custom operations | [MLX Swift notice](licenses/mlx-swift.txt) |
 | MLX Swift LM | Flash Next model, cache and routing changes | [MLX Swift LM notice](licenses/mlx-swift-lm.txt) |
-| Muse Spark Open | Adapted [text tower](badger_inference/adapters/tower.py) | [License](licenses/Muse.md) and [usage policy](licenses/Muse-Usage.md). Redistribution review outstanding. |
+| Muse Spark Open | Adapted [text tower](badger_inference/adapters/tower.py) | [License](licenses/Muse.md) and [usage policy](licenses/Muse-Usage.md). Built with Muse Spark Open. |
 
 The [Swift package resolution](native/Package.resolved) records the upstream revisions. Build scripts apply local patches to disposable checkouts. Keep those patches and notices together. Review all transitive dependencies again before distributing compiled binaries.
 

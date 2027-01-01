@@ -23,7 +23,7 @@ jobs:
           tar -xzf dist/*.tar.gz -C "$RUNNER_TEMP"
           "$RUNNER_TEMP/gitleaks" dir --redact --config .gitleaks.toml "$RUNNER_TEMP"/badger-inference-*/
       - name: Preserve scanned release files
-        if: github.event_name == 'push' && github.event.created && startsWith(github.ref, 'refs/heads/release/badger-inference/') && github.event.repository.private
+        if: github.event_name == 'push' && github.event.created && startsWith(github.ref, 'refs/heads/release/badger-inference/') && (github.event.repository.private || (github.repository == 'k-marin/badger-inference' && github.ref == 'refs/heads/release/badger-inference/0.1.0'))
         uses: actions/upload-artifact@v4
         with:
           name: scanned-source
@@ -49,7 +49,7 @@ jobs:
 
   release:
     needs: [secrets, macos]
-    if: github.event_name == 'push' && github.event.created && startsWith(github.ref, 'refs/heads/release/badger-inference/') && github.event.repository.private
+    if: github.event_name == 'push' && github.event.created && startsWith(github.ref, 'refs/heads/release/badger-inference/') && (github.event.repository.private || (github.repository == 'k-marin/badger-inference' && github.ref == 'refs/heads/release/badger-inference/0.1.0'))
     runs-on: ubuntu-latest
     permissions:
       contents: write
@@ -58,21 +58,25 @@ jobs:
         with:
           name: scanned-source
           path: dist
-      - name: Publish verified private alpha
+      - name: Publish verified alpha
         working-directory: dist
         shell: bash
         env:
           GH_TOKEN: ${{ github.token }}
+          EXPECTED_VISIBILITY: ${{ github.event.repository.private && 'private' || 'public' }}
           GH_REPO: ${{ github.repository }}
         run: |
           set -euo pipefail
           version="${GITHUB_REF_NAME#release/badger-inference/}"
           [[ "$version" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]] || { echo "Invalid release version" >&2; exit 1; }
-          [[ "$(gh api "repos/$GH_REPO" --jq .visibility)" == private ]] || { echo "Private review repository required" >&2; exit 1; }
+          [[ "$(gh api "repos/$GH_REPO" --jq .visibility)" == "$EXPECTED_VISIBILITY" ]] || { echo "Repository visibility changed" >&2; exit 1; }
           [[ "$(gh api "repos/$GH_REPO/git/ref/heads/main" --jq .object.sha)" == "$GITHUB_SHA" ]] || { echo "Main has moved" >&2; exit 1; }
           [[ "$(gh api "repos/$GH_REPO/git/ref/heads/$GITHUB_REF_NAME" --jq .object.sha)" == "$GITHUB_SHA" ]] || { echo "Release branch has moved" >&2; exit 1; }
           asset="badger-inference-$version-alpha.tar.gz"
           test -s "$asset"
           sha256sum -c "$asset.sha256"
+          tar -xOf "$asset" "badger-inference-$version-alpha/CHANGELOG.md" > notes.md
+          sed -i "s|(docs/|(https://github.com/$GH_REPO/blob/$GITHUB_SHA/docs/|g" notes.md
+          grep -F 'Built with Muse Spark Open' notes.md
           tag="v$version-alpha"
-          gh release create "$tag" "$asset" "$asset.sha256" --target "$GITHUB_SHA" --prerelease --generate-notes --title "Badger Inference $tag"
+          gh release create "$tag" "$asset" "$asset.sha256" --target "$GITHUB_SHA" --prerelease --notes-file notes.md --title "Badger Inference $tag"

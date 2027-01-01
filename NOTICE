@@ -6,7 +6,7 @@ It does not relicense third-party material, models or data.
 
 The Muse Spark Open text tower in badger_inference/adapters/tower.py is
 adapted from the staccs lecore checkpoint. Its separate terms remain in
-licenses/Muse.md and licenses/Muse-Usage.md. Redistribution review is pending.
+licenses/Muse.md and licenses/Muse-Usage.md. Built with Muse Spark Open.
 
 Patches in native/flash-next and native/dflash contain modified portions of
 MLX, MLX Swift and MLX Swift LM. The corresponding MIT notices appear in
