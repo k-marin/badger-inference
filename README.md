@@ -142,7 +142,9 @@ flowchart LR
 | [Qwen4-35B-A3B oQ4e](docs/qwen4-35b.md) | Badger’s MLX/MLX-VLM decoder with a Metal draft projection and verified copying | MTP included in the checkpoint |
 | [Qwen3.8 Flash Next Q4](docs/flash-presets.md) | Badger’s Swift and Metal worker with all ten experts | Separate [IncoAI DFlash2 weights](docs/flash-presets.md#setup), packed to Q8 locally |
 
-For a registered Qwen4 alias, run `./badger serve qwen4-35b-q4 --preset fast --vscode`. Use `--preset normal` for the baseline. Flash Next also supports an approximate `fastest` preset.
+For a registered Qwen4 alias, run `./badger serve qwen4-35b-q4 --preset fast --vscode` with the included MTP head. The [Qwen4 fastest preset](docs/qwen4-35b.md#native-dflash2) uses a separate DFlash2 weight file, verifies every proposal and retains all eight routed experts. Use `--preset normal` for the baseline. Flash Next has a different, approximate `fastest` preset.
+
+Qwen4 supports [local streamed Responses, keyed prompt reuse, predicted file contents and parallel function calls](docs/qwen4-35b.md#local-api). Continuous batching is available separately for target-only serving. See the [matched HTTP measurements](docs/qwen4-35b.md#matched-streaming-measurements) for decode speed and first-token latency.
 
 The environment also supports experimental [standalone DeepSeek V4.1](docs/configuration.md#deepseek-v41-backends) and Inkling. V4.1 DSpark uses the embedded draft weights, Badger’s SSD pager and MLX-VLM. The oMLX model folder is an optional discovery source. See [standalone DSpark setup and measurements](docs/standalone-dspark.md).
 

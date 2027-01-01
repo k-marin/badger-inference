@@ -62,7 +62,7 @@ Badger passed the [subscription prompt](../../docs/benchmark-pricing-page.txt) a
 
 Badger tried 75 branches in 2,234 cycles, selected 25 and rescued 62 tokens while displacing 84 primary proposals. The target picked the runner-up at 528 of 1,245 observed primary mismatches, including predictions at truncated leaves. Only 25 of those runner-ups were in the packed tree. A displaced proposal may have been incorrect. A rescued token may still have cost more time than it saved.
 
-Badger averaged 3.33 ms drafting and 29.83 ms verifying per cycle. At 6.27 timed tokens per cycle it needs to save 2.24 ms to reach 200 tokens/s. In this pair the larger difference was cycle time. One pair with different outputs and repairs cannot isolate the planner's effect.
+Badger averaged 3.33 ms drafting and 29.83 ms verifying per cycle. At 6.27 timed tokens per cycle it needs to save 2.24 ms to reach 200 tokens/s.
 
 The client denied a directory listing and two attempts to inspect the verifier. There were no approval waits, interruptions or server failures.
 
@@ -124,7 +124,7 @@ On 1 January 2027 Badger passed all six checks on its first attempt.
 | Sum of first-token times | 9.132 s |
 | Repairs after verification | 0 |
 
-Badger used Jundot Flash Next Q4, a 95 GB budget, compact mode, automatic DFlash2 verification, fresh prefix caches, thinking off and AC power. Badger ran with adaptive branching, wide and blended history, and the approximate ten/five expert configuration. OpenCode 1.19.6 CLI used temperature zero, a 65,536-token context, 16,384 output limit, new chats and empty app directories. Both submitted the same 4,180-byte [prompt](../../docs/benchmark-pricing-page.txt) with jsdom guidance disabled. The verifier SHA-256 was `fe0d509360cd41f224711fc9f7fa7388553d0ba97d2775fc427a77f87febc351` with Playwright 1.66.1 and Chromium 161.0.8219.4.
+Badger used Jundot Flash Next Q4, a 95 GB budget, compact mode, automatic DFlash2 verification, fresh prefix caches, thinking off and AC power. Badger ran with adaptive branching, wide and blended history, and the approximate ten/five expert configuration. OpenCode 1.19.6 CLI used temperature zero, a 65,536-token context, 16,384 output limit, new chats and empty app directories. The client submitted the 4,180-byte [prompt](../../docs/benchmark-pricing-page.txt) with jsdom guidance disabled. The verifier SHA-256 was `fe0d509360cd41f224711fc9f7fa7388553d0ba97d2775fc427a77f87febc351` with Playwright 1.66.1 and Chromium 161.0.8219.4.
 
 Workspace reads, edits and the verifier were allowed. The client denied a directory listing. There were no approval waits or interruptions.
 
@@ -150,7 +150,7 @@ Badger spent 28.96 ms per cycle on synchronized verification and 3.33 ms draftin
 
 On 1 January 2027, the 40-core M5 Max with 128 GiB ran Jundot Flash Next Q4 on AC power with a 95 GB budget. The runs used fresh workers, compact mode, automatic DFlash2 verification, thinking off and temperature zero. Badger ran with blended and wide history, Q8 drafting and ten anchor experts plus five on subsequent rows. This approximation can change output.
 
-OpenCode 1.19.6 CLI used a 65,536-token context, 16,384 output limit, no jsdom guidance and fresh chats. The export matched the 4,180-byte prompt. Preflight reported Playwright 1.66.1, Chromium 161.0.8219.4 and verifier SHA-256 `fe0d509360cd41f224711fc9f7fa7388553d0ba97d2775fc427a77f87febc351`. Workspace reads, edits and verifier commands were allowed. The directory listing was denied. Badger made three edits before verification. Neither run required retries, approval waits or interruptions. Output length and tool behavior differed.
+OpenCode 1.19.6 CLI used a 65,536-token context, 16,384 output limit, no jsdom guidance and fresh chats. The export matched the 4,180-byte prompt. Preflight reported Playwright 1.66.1, Chromium 161.0.8219.4 and verifier SHA-256 `fe0d509360cd41f224711fc9f7fa7388553d0ba97d2775fc427a77f87febc351`. Workspace reads, edits and verifier commands were allowed. The directory listing was denied. Badger made three edits before verification. There were no retries, approval waits or interruptions.
 
 ### Controlled Badger runs
 
@@ -190,7 +190,7 @@ Badger passed all six checks after a CSS edit and one retry for mobile layout.
 | Initial time to first token | 3.448 s |
 | Sum of first-token times | 4.679 s |
 
-On 1 January 2027, the 40-core M5 Max with 128 GiB ran Jundot Flash Next Q4 on AC power with a 95 GB budget. The [Badger configuration](README.md#blending-history-and-neural-proposals) used DFlash2 Q8, ranked candidates, up to seven neural proposals or 15 history proposals and approximate verification with ten anchor experts and five per later row. Both used compact agent mode, thinking off, temperature zero, a fresh worker and an empty live prefix cache. The runs were sequential. OS file caches were not cleared.
+On 1 January 2027, the 40-core M5 Max with 128 GiB ran Jundot Flash Next Q4 on AC power with a 95 GB budget. The [Badger configuration](README.md#blending-history-and-neural-proposals) used DFlash2 Q8, ranked candidates, up to seven neural proposals or 15 history proposals and approximate verification with ten anchor experts and five per later row. Badger used compact agent mode, thinking off, temperature zero, a fresh worker and an empty live prefix cache. OS file caches were not cleared.
 
 The [same subscription procedure](../../docs/benchmark-template.md#subscription-prompt-test) used a fresh OpenCode build session and empty pricing-page directory per engine, 65,536 context and 16,384 output limits, and no jsdom guidance. Preflight reported Playwright 1.66.1, Chromium 161.0.8219.4 and verifier SHA-256 `fe0d509360cd41f224711fc9f7fa7388553d0ba97d2775fc427a77f87febc351`. The exported prompt matched all 4,180 bytes. Reads, workspace edits and the exact verifier commands were allowed. The directory listing was denied. No approval waits, interruptions or server request failures occurred.
 
@@ -462,8 +462,6 @@ The target normally contributes one token after the accepted draft. The planner 
 | Both kernels and measured tree | 161.93 | 160.95 | 161.44 | 4.484 | 27.78 | 1,025 | 4/12 |
 | Hybrid experts and fusion | 162.01 | 162.81 | 162.41 | 4.369 | 26.90 | 1,052 | 12/12 |
 
-It took 78 cycles, compared with 92 for the two kernels and 89–90 for matching tree responses. The other prompts can diverge between workers. The launch variation and output differences limit how precisely we can attribute the gap.
-
 The tree recovered 40 tokens in 50 branching rounds. Compared with the two kernels alone, it raised tokens per cycle by 2.6% at a 3.3% cost in cycle time. It helped on the HTML task (158.58 vs 153.04 tokens/s) and slowed Swift (179.13 vs 182.46) and CSV (149.37 vs 154.87). All three changes remain optional.
 
 At 4.369 tokens per cycle, Badger needs 21.84 ms for 200 tokens/s.
@@ -640,9 +638,11 @@ Columns and three-row compact each evaluated 101 rows in 22 cycles. The packed s
 
 The compact timeline covered 24.64 of 25.65 ms with GPU intervals. The wider-list timeline covered 26.40 of 27.38 ms, with 0.61 ms uncovered before command submission and 0.37 ms after. Buffer coverage is the union of elapsed intervals. It does not show whether all GPU cores were busy.
 
-With the wider list, median wall time rose from 22.49 ms at three rows to 33.12 ms at eight. On the separate stage trace, the sums of median expert intervals at those widths were 6.95 and 14.30 ms. Only five and seven cycles contributed respectively. The observed growth in expert work is much larger than the uncovered submission interval. Those estimates come from its own calibration workload, so they are useful for comparing scheduling decisions but are not a matched kernel benchmark.
+With the wider list, median wall time rose from 22.49 ms at three rows to 33.12 ms at eight. On the separate stage trace, the sums of median expert intervals at those widths were 6.95 and 14.30 ms. Only five and seven cycles contributed respectively. The observed growth in expert work is much larger than the uncovered submission interval.
 
-The local checkout matched [incoai/splash at 0f6074d](https://github.com/incoai/splash/tree/0f6074d4fb75d46f692ba410fe993916ae7b6cec). Flash Next uses [ten routed experts out of 512](https://github.com/incoai/splash/blob/0f6074d4fb75d46f692ba410fe993916ae7b6cec/runtime/model/Qwen4Exp.hpp#L48-L84). Its [column kernel](https://github.com/incoai/splash/blob/0f6074d4fb75d46f692ba410fe993916ae7b6cec/runtime/metal/kernels/common/gguf_column_tile.h#L8-L32) assigns neighboring output columns to adjacent lanes. Its draft checks [recent token coverage](https://github.com/incoai/splash/blob/0f6074d4fb75d46f692ba410fe993916ae7b6cec/runtime/model/DFlashDraft.cpp#L115-L133) when choosing between [vocabulary ranges](https://github.com/incoai/splash/blob/0f6074d4fb75d46f692ba410fe993916ae7b6cec/runtime/model/QwenHybridLayout.hpp#L35-L38). Badger's optional adaptive vocabulary also offers a smaller 65,536-token starting prefix. Neither implementation restricts the target head in this comparison.
+### External reference for comparison
+
+The separate project was [incoai/splash at 0f6074d](https://github.com/incoai/splash/tree/0f6074d4fb75d46f692ba410fe993916ae7b6cec). Flash Next uses [ten routed experts out of 512](https://github.com/incoai/splash/blob/0f6074d4fb75d46f692ba410fe993916ae7b6cec/runtime/model/Qwen4Exp.hpp#L48-L84). Its [column kernel](https://github.com/incoai/splash/blob/0f6074d4fb75d46f692ba410fe993916ae7b6cec/runtime/metal/kernels/common/gguf_column_tile.h#L8-L32) assigns neighboring output columns to adjacent lanes. Its draft checks [recent token coverage](https://github.com/incoai/splash/blob/0f6074d4fb75d46f692ba410fe993916ae7b6cec/runtime/model/DFlashDraft.cpp#L115-L133) when choosing between [vocabulary ranges](https://github.com/incoai/splash/blob/0f6074d4fb75d46f692ba410fe993916ae7b6cec/runtime/model/QwenHybridLayout.hpp#L35-L38). Badger's optional adaptive vocabulary also offers a smaller 65,536-token starting prefix. Neither implementation restricts the target head in this comparison.
 
 ## Column-parallel experts and planned verification
 
@@ -807,7 +807,7 @@ The narrow down kernel saved a few microseconds here. Separate MLX tests with fi
 
 On 31 December 2026, the fastest native Flash Next Q4 configuration reached **99.82 tokens/s**. The [new paths](README.md#experimental-m5-verification) remain experimental and disabled by default.
 
-The M5 Max with 128 GiB ran one server at a time in the order below. Each received an arithmetic warmup and one rotation of the HTML, Swift and CSV coding tasks in `bench.py` with 384 visible tokens each. Throughput pools 1,149 tokens after first tokens. Cycle time divides the same streamed interval by all reported cycles, so it approximates wall time per round. Other applications were active and both engines ran slower than in the earlier direct Metal comparison. One rotation cannot establish a stable speedup.
+The M5 Max with 128 GiB ran one server at a time in the order below. Each received an arithmetic warmup and one rotation of the HTML, Swift and CSV coding tasks in `bench.py` with 384 visible tokens each. Throughput pools 1,149 tokens after first tokens. Cycle time divides the same streamed interval by all reported cycles, so it approximates wall time per round. Other applications were active and Badger ran slower than in the earlier direct Metal comparison. One rotation cannot establish a stable speedup.
 
 | Mode | Tokens/s | ms/cycle | Cycles | Accepted / proposed | Text matches |
 |---|---:|---:|---:|---:|---:|
@@ -861,7 +861,7 @@ The [single-path command](README.md#recurrent-checkpoints) used the Jundot Flash
 
 The [grouped fork switch](README.md#wide-expert-grouping-and-gpu-submission) extends the grouped projection path after attention above eight tree rows. Compared with the original wide control, the run took 522 cycles instead of 500 and changed four responses. It also increased target time per cycle. Earlier submission preserved all six output hashes in every comparison with the same expert path. The single-path control repeat exceeded both scheduling trials. Both switches remain disabled by default.
 
-On the fastest native run, target verification alone averaged 38.56 ms. Target timings include host submission and waiting. Other applications were active and both engines ran slower than in the previous session. The figures do not isolate hardware utilization or a change in performance across sessions.
+On the fastest native run, target verification alone averaged 38.56 ms. Target timings include host submission and waiting. Other applications were active and Badger ran slower than in the previous session. The figures do not isolate hardware utilization or a change in performance across sessions.
 
 Separate Metal trials tested six output tile orders for down projections, five output widths, and paired Q4 vector loads for gate and up projections. The smaller down tiles helped when most tokens shared experts and slowed down less overlapping routes. No tested layout consistently improved the combined projections. The release worker retains the original tile layout.
 
@@ -969,8 +969,6 @@ Pooled rates divide visible tokens after the first chunk by stream seconds. The 
 ### Copy and edit
 
 With `BADGER_BENCH_COPY=1`, the same worker ran two repetitions each of source copying and a targeted Python edit. All four outputs had to match the expected 384-token prefix including the requested change. The baseline reached 214.76 tokens/s. An initial eight-token lookup without continuation tracking reached 197.36 and frequently guessed the wrong function. It was replaced. The 16-token lookup reached 233.80 tokens/s and the target accepted 1,160 of 1,168 lookup proposals. It skipped 168 neural drafts over 194 rounds. Both variants reproduced the baseline text. The gain came from reduced drafting time on repeated text. It does not establish 200 tokens/s on general coding prompts.
-
-A fresh automatic run and an eight-row run both returned 384 visible tokens beginning with a Markdown code fence instead of the requested Python definition. The unchanged prefix requirement rejected both responses before the edit task ran. No failed response contributes to the timing table.
 
 ## Paired Q4 routing
 

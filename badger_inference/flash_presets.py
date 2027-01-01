@@ -33,14 +33,20 @@ def configure(args, store):
     if name is None:
         return
     if store.family == "qwen4_moe":
-        if (name not in ("normal", "fast")
-                or args.dflash2 or args.mtp_depth not in (None, 3) or args.optimize == "off"
+        from .adapters.qwen4_moe import DEFAULT_DFLASH2 as qwen4_default
+
+        if (name not in PRESETS or (name != "fastest" and args.dflash2)
+                or args.mtp_depth not in ((None,) if name == "fastest" else (None, 3))
+                or args.optimize == "off"
                 or args.ane_draft or args.ane_prefetch is not None or getattr(args, "ane_layers", 0)
                 or getattr(args, "max_concurrent_requests", 1) != 1 or getattr(args, "swift", False)):
-            raise ValueError("Qwen4-35B --preset normal or fast requires native MLX MTP depth 3 "
-                             "with one request and no external backend or draft")
-        args.mtp_depth = 3
-        store.native_fast = name == "fast"
+            raise ValueError("Qwen4-35B presets require native MLX and one request. "
+                             "Use normal or fast for MTP depth 3, fastest for DFlash2.")
+        if name == "fastest":
+            args.dflash2 = args.dflash2 or qwen4_default
+        else:
+            args.mtp_depth = 3
+        store.native_fast = name != "normal"
         return
     if store.family != "qwen4_exp" or store.cfg.get("quantization", {}).get("bits") != 4:
         raise ValueError("--preset requires a Flash Next Q4 checkpoint")

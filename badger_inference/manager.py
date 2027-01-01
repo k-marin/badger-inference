@@ -15,6 +15,7 @@ from pathlib import Path
 from socketserver import TCPServer
 
 from .config import HOME, resolve_alias
+from .responses import PATH as RESPONSES
 from .vscode import token
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -159,7 +160,7 @@ class Handler(BaseHTTPRequestHandler):
             self.forward(m, None)
 
     def do_POST(self):
-        if self.path not in (CHAT, CHAT + "/count_tokens"):
+        if self.path not in (CHAT, CHAT + "/count_tokens", RESPONSES):
             return self.send_error(404)
         if not self.authorized():
             return self.send_error(401)
@@ -174,13 +175,16 @@ class Handler(BaseHTTPRequestHandler):
             if body["model"] != self.server.alias:
                 body["model"] = self.server.alias
                 raw = json.dumps(body, ensure_ascii=False).encode()
-            if not isinstance(body.get("messages"), list) or not body["messages"]:
+            if self.path == RESPONSES:
+                if not isinstance(body.get("input"), (str, list)):
+                    raise ValueError("Expected Responses input")
+            elif not isinstance(body.get("messages"), list) or not body["messages"]:
                 raise ValueError("Expected chat messages")
         except (ValueError, RecursionError) as exc:
             return self.reply(400, dict(error=dict(message=str(exc))))
 
         m = self.server.manager
-        streaming = self.path == CHAT and body.get("stream") is True
+        streaming = self.path in (CHAT, RESPONSES) and body.get("stream") is True
         self.started = False
         last = time.monotonic()
 

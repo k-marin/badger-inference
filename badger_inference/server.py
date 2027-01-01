@@ -14,6 +14,7 @@ import psutil
 from mlx_lm.models.cache import make_prompt_cache
 from tokenizers import Tokenizer
 
+from . import responses
 from .adapters import agent_checks, dsml, protocol, qwen
 from .budget import status_file
 from .engine import G, load, log
@@ -341,7 +342,8 @@ prefix = Prefix()
 
 
 def generate(ids, limit, recipients=("user",), tools=None, lookup=0, pattern=0,
-             file_path="", mtp_depth=None, bundle=(), agent=False, verify_rows=None):
+             file_path="", mtp_depth=None, bundle=(), agent=False, verify_rows=None, request=None):
+    request = request or {}
     if store.family == "inkling_mm_model":
         yield from model.generate(ids, limit, tools or {}, recipients, meter)
         return
@@ -379,6 +381,9 @@ def generate(ids, limit, recipients=("user",), tools=None, lookup=0, pattern=0,
     # Qwen4-35B registers the XML wrappers as special tokens. Retain them
     # for schema validation and avoid re-decoding long file bodies per token.
     q4_xml = store.family == "qwen4_moe"
+    parallel = q4_xml and bool(tools) and request.get("parallel_tool_calls") is True
+    call_start = None
+    seen_calls = set()
     close_id = tok.token_to_id(qwen.CLOSE) if q4_xml else None
     decoder = None
     if q4_xml and isinstance(tok, Tokenizer):
@@ -386,7 +391,7 @@ def generate(ids, limit, recipients=("user",), tools=None, lookup=0, pattern=0,
 
         decoder = DecodeStream(skip_special_tokens=False)
     partial = ""
-    reasoning = store.family in qwen.FLASH_FAMILIES and getattr(store, "reasoning_effort", None) and not required
+    reasoning = qwen.request_effort(request, store.family, getattr(store, "reasoning_effort", None)) and not required
     reasoning_end = tok.token_to_id("</think>") if reasoning else None
     visible_start = 0
     stream = None
@@ -401,12 +406,15 @@ def generate(ids, limit, recipients=("user",), tools=None, lookup=0, pattern=0,
             stream = paged_generate(model, ids, limit, stops, stats, model.draft,
                                     chunk=BATCH, pulse=prefix.heartbeat)
             target = "user"
-        elif store.family == "qwen4_moe" and worker is None:
+        elif store.family == "qwen4_moe" and worker is None and not batch:
             from .adapters.qwen4_moe import tokens as qwen4_tokens
 
+            prediction = request.get("prediction")
             stream = qwen4_tokens(
                 model, ids, limit, store.mtp_depth, BATCH, prefix.heartbeat,
                 speed.current if speed else None, agent=agent,
+                cache_key=request.get("prompt_cache_key"),
+                prediction=tokens(prediction["content"]) if prediction else None,
             )
             target = "user"
         elif batch:
@@ -533,6 +541,28 @@ def generate(ids, limit, recipients=("user",), tools=None, lookup=0, pattern=0,
                 elif len(result) % 256 == 0 and getattr(store, "pulse", None):
                     store.pulse()
                 continue
+            if call_start is not None:
+                # Qwen4 emits the delimiters as individual special tokens.
+                # Only accept adjacent, independently validated XML calls.
+                if not pending:
+                    if i == tok.token_to_id(qwen.OPEN):
+                        pending = True
+                        call_start = len(result)
+                    elif tok.decode([i], skip_special_tokens=False).strip():
+                        return
+                    continue
+                if i == close_id:
+                    call = tok.decode(result[call_start:-1], skip_special_tokens=False)
+                    item = qwen.parse(call, tools)
+                    signature = protocol.dump(item["function"])
+                    if signature in seen_calls:
+                        return
+                    seen_calls.add(signature)
+                    yield item
+                    if len(seen_calls) >= 8:
+                        return
+                    pending = False
+                continue
             if pending and close_id is not None and i != close_id:
                 continue
             if decoder is not None and not pending:
@@ -572,8 +602,14 @@ def generate(ids, limit, recipients=("user",), tools=None, lookup=0, pattern=0,
                 if pending and not tools:
                     raise qwen.InvalidCall("No functions available")
                 if pending and qwen.CLOSE in call:
-                    yield qwen.parse(call.split(qwen.CLOSE, 1)[0], tools)
-                    return
+                    item = qwen.parse(call.split(qwen.CLOSE, 1)[0], tools)
+                    yield item
+                    if not parallel:
+                        return
+                    seen_calls.add(protocol.dump(item["function"]))
+                    call_start = len(result)
+                    pending = False
+                    continue
                 text = visible
             if file_path:
                 if "</atem:parameter>" in text:
@@ -613,6 +649,8 @@ def generate(ids, limit, recipients=("user",), tools=None, lookup=0, pattern=0,
                         return
             if step + 1 < limit and stream is None:
                 scores = prefix.feed([i])
+        if seen_calls:
+            return
         if pending and native:
             raise qwen.InvalidCall("Tool request exceeded output budget")
         if target != "user" or pending:
@@ -766,6 +804,7 @@ def chat_response(body, ids, limit, recipients, tools, compact=False):
                 body.get("badger_pattern", 0),
                 file_path=step.path if step else "",
                 agent=compact and bool(tools) and store.family in qwen.FLASH_FAMILIES,
+                request=body,
             )
             if store.family == "muse_spark" and tools:
                 pieces = protocol.checked_reply(body, tools, pieces)
@@ -776,11 +815,11 @@ def chat_response(body, ids, limit, recipients, tools, compact=False):
                     if terminal:
                         pieces.close()
                         raise qwen.InvalidCall("Verification reached the requested stopping point")
-                    if (guarded and not dispatched and tools.keys() & {"write", "create_file", "create"}
+                    if (guarded and tools.keys() & {"write", "create_file", "create"}
                             and agent_checks.premature_check(body, piece)):
                         pieces.close()
                         raise qwen.PrematureCheck("One-time verification before file creation")
-                    if guarded and not dispatched and agent_checks.redundant(body, piece):
+                    if guarded and agent_checks.redundant(body, piece):
                         # Release the single-flight worker before local regeneration.
                         pieces.close()
                         raise qwen.RepeatedCall("Repeated denied call or unchanged verification")
@@ -790,6 +829,8 @@ def chat_response(body, ids, limit, recipients, tools, compact=False):
             return
         except qwen.InvalidCall as exc:
             log("Rejected tool call", str(exc))
+            if dispatched:
+                return
             if terminal:
                 yield ("\n\n" if sent else "") + terminal
                 return
@@ -866,9 +907,13 @@ def prepare(body, compact=False, *, retry=False):
             ids += tokens("\n\n" + dsml.OPEN + "\n")
         return ids, recipients, tools
     if store.family in qwen.FAMILIES:
+        if store.family == "qwen4_moe":
+            qwen.validate_options(body, getattr(store, "mtp_depth", 0) or getattr(store, "qwen4_dflash", None))
+            if body.get("prompt_cache_key") and getattr(store, "scheduler", None):
+                raise ValueError("Keyed prompt caching requires a single Qwen4 lane")
         return qwen.prepare(
             chat, body, compact=compact, retry=retry, flash=store.family in qwen.FLASH_FAMILIES,
-            effort=getattr(store, "reasoning_effort", None),
+            effort=qwen.request_effort(body, store.family, getattr(store, "reasoning_effort", None)),
         )
     if store.family == "muse_spark":
         text, recipients, tools = protocol.prompt(body, compact=compact)
@@ -1012,7 +1057,7 @@ class Handler(BaseHTTPRequestHandler):
         self.send_error(404)
 
     def do_POST(self):
-        if self.path not in ("/v1/chat/completions", "/v1/chat/completions/count_tokens"):
+        if self.path not in ("/v1/chat/completions", "/v1/chat/completions/count_tokens", responses.PATH):
             return self.send_error(404)
         if not any(
             secrets.compare_digest(self.headers.get(k, "").encode(), expected)
@@ -1029,6 +1074,10 @@ class Handler(BaseHTTPRequestHandler):
             if not 0 < size <= 2**20:
                 raise ValueError("Invalid request length")
             body = json.loads(self.rfile.read(size))
+            if self.path == responses.PATH:
+                if store.family != "qwen4_moe":
+                    raise ValueError("Local Responses currently requires Qwen4-35B")
+                body = responses.as_chat(body)
             from .config import resolve_alias
             body["model"] = resolve_alias(body["model"], (NAME,))
             if body["model"] != NAME:
@@ -1065,7 +1114,7 @@ class Handler(BaseHTTPRequestHandler):
                 tools and (worker is not None or store.family == "muse_spark")
             )
             default_limit = OUTPUT if full_budget else min(1024, OUTPUT)
-            if (store.family in qwen.FLASH_FAMILIES and getattr(store, "reasoning_effort", None)
+            if (qwen.request_effort(body, store.family, getattr(store, "reasoning_effort", None))
                     and not (body.get("max_completion_tokens") or body.get("max_tokens"))):
                 from .adapters.flash_next import MAX_OUTPUT
                 default_limit = min(MAX_OUTPUT, INPUT + OUTPUT - len(ids))
@@ -1092,6 +1141,7 @@ class Handler(BaseHTTPRequestHandler):
         include_usage = isinstance(options, dict) and options.get("include_usage") is True
         batch = getattr(store, "scheduler", None)
         before = meter.history
+        output = None
 
         def send(delta, reason=None):
             chunk = dict(
@@ -1107,13 +1157,16 @@ class Handler(BaseHTTPRequestHandler):
                 self.send_header("Content-Type", "text/event-stream")
                 self.send_header("Cache-Control", "no-cache")
                 self.end_headers()
-                send(dict(role="assistant"))
+                if self.path != responses.PATH:
+                    send(dict(role="assistant"))
 
                 def pulse():
                     self.wfile.write(b": processing\n\n")
 
                 if not batch:
                     store.pulse = pulse
+            if self.path == responses.PATH:
+                output = responses.Output(NAME, self.wfile.write if stream else None)
             answer = ""
             reason = "stop"
             msg = dict(role="assistant")
@@ -1130,15 +1183,23 @@ class Handler(BaseHTTPRequestHandler):
                     calls.append(piece)
                     if store.family in ("deepseek_v4", "deepseek_v41"):
                         log("DeepSeek validated tool call", piece["function"]["name"])
-                    if stream:
+                    if output:
+                        output.call(piece)
+                    elif stream:
                         send(dict(tool_calls=[dict(index=len(calls) - 1, **piece)]))
                 else:
-                    if stream:
+                    if output:
+                        output.text(piece)
+                    elif stream:
                         send(dict(content=piece))
                     answer += piece
             msg["content"] = answer or None
             usage = batch.usage() if batch else meter.usage_since(before, len(ids))
-            if stream:
+            if output:
+                response = output.finish(usage, reason == "length")
+                if not stream:
+                    self.reply(200, response)
+            elif stream:
                 send({}, reason)
                 if include_usage:
                     # A separate terminal event carries usage. No user-visible text
@@ -1163,6 +1224,8 @@ class Handler(BaseHTTPRequestHandler):
             log("Tool validation failed", str(e))
             if not stream:
                 self.reply(422, dict(error=dict(message=str(e))))
+            elif output:
+                output.fail(str(e))
             else:
                 self.wfile.write(
                     ("data: " + json.dumps(dict(error=dict(message=str(e)))) + "\n\n").encode()
@@ -1178,6 +1241,8 @@ class Handler(BaseHTTPRequestHandler):
             log(str(e))
             if not stream:
                 self.reply(503, dict(error=dict(message=str(e))))
+            elif output:
+                output.fail(str(e))
             else:
                 self.wfile.write(
                     ("data: " + json.dumps(dict(error=dict(message=str(e)))) + "\n\n").encode()

@@ -98,7 +98,7 @@ def parser():
             q.add_argument("--ane-prefetch", type=int, choices=(0, 4, 5, 6, 7, 8),
                            help="Flash Next SSD paging with ANE lookahead in layers (0 for demand only)")
             q.add_argument("--preset", choices=flash_presets.PRESETS,
-                           help="Qwen4-35B supports normal and fast with embedded MTP. Flash Next Q4 speed preset. Normal uses MTP, fast uses M5 DFlash2, "
+                           help="Qwen4-35B normal and fast use MTP, fastest uses local DFlash2. Flash Next Q4 normal uses MTP, fast uses M5 DFlash2, "
                                 "fastest reduces later experts to five and can change output")
             q.add_argument("--activations", choices=("int8",),
                            help="use experimental INT8 Swift DFlash2 verification")
@@ -117,7 +117,7 @@ def parser():
             q.add_argument("--verify-rows", choices=("auto", "all", "measured"),
                            help="adaptive or full width, or measured costs for Swift DFlash2 or DeepSeek V4.1 DSpark")
             q.add_argument("--dflash2", type=Path, metavar="DIR",
-                           help="local DFlash2 directory for Flash Next Q4")
+                           help="local DFlash2 directory for Qwen4-35B or Flash Next Q4")
             q.add_argument("--ane-draft", action="store_true",
                            help="verify a background ANE draft in Flash Next SSD mode")
             q.add_argument("--muse-draft", type=int, choices=range(7),
@@ -126,7 +126,7 @@ def parser():
                            help="MTP depth for Qwen4-35B or Flash Next (0-6) or DeepSeek V4.1 (0-5, default 0)")
         if cmd in ("serve", "plan"):
             q.add_argument("--max-concurrent-requests", type=int, choices=range(1, 5), default=1,
-                           help="continuous batching for Qwen3-Next or Flash Next Q4 (default 1)")
+                           help="continuous batching for Qwen4-35B, Qwen3-Next or Flash Next Q4 (default 1)")
             q.add_argument("--ane-layers", type=int, default=0, metavar="N",
                            help="experimental Core ML shared-expert prefill on N Qwen3-Next or Flash Next Q4 layers")
         if cmd == "serve":
@@ -233,7 +233,10 @@ def main():
     args = parser().parse_args()
     cmd = args.command
     if cmd == "presets":
+        from .adapters.qwen4_moe import DEFAULT_DFLASH2
+
         print("Qwen4-35B Q4 | normal and fast use embedded MTP depth 3. Fast adds adaptive copy verification.")
+        print(f"Qwen4-35B Q4 | fastest uses native DFlash2 with all eight experts from {DEFAULT_DFLASH2}")
         print("Flash Next Q4")
         for name, description in flash_presets.PRESETS.items():
             print(f"--preset {name:8}  {description}")
@@ -418,7 +421,16 @@ def main():
             s.ane_draft = args.ane_draft
             s.flash_ssd = args.ane_prefetch is not None or args.ane_draft
             mlx_only = s.concurrency > 1 or s.ane_layers != 0 or s.flash_ssd
-            if args.dflash2 is not None:
+            if args.dflash2 is not None and s.family == "qwen4_moe":
+                from .adapters.qwen4_moe import dflash2_weights
+                if (kernels or swift or mlx_only or args.mtp_depth is not None
+                        or args.optimize == "off" or args.verify_rows == "measured"):
+                    raise ValueError("Qwen4 DFlash2 requires native MLX, one request, auto or all "
+                                     "verification and no MTP, ANE or Swift options")
+                s.qwen4_dflash = dflash2_weights(args.dflash2)
+                s.native_fast = True
+                s.adaptive_rows = args.verify_rows != "all"
+            elif args.dflash2 is not None:
                 if (s.family != "qwen4_exp" or s.cfg.get("quantization", {}).get("bits") != 4
                         or mlx_only or args.mtp_depth is not None or args.optimize == "off"):
                     raise ValueError("--dflash2 requires Swift Flash Next Q4 without --mtp-depth, "
@@ -433,10 +445,12 @@ def main():
                 if s.concurrency != 1 or s.ane_layers:
                     raise ValueError("Flash Next SSD mode needs a single request and --ane-layers 0")
             elif mlx_only:
-                if swift or requested == "hybrid" or s.family not in ("qwen3_next", "qwen4_exp"):
-                    raise ValueError("Batching and ANE require MLX Qwen3-Next or Flash Next Q4")
-                if s.family == "qwen4_exp" and args.mtp_depth:
-                    raise ValueError("Flash Next batching and ANE require --mtp-depth 0")
+                if swift or requested == "hybrid" or s.family not in ("qwen3_next", "qwen4_exp", "qwen4_moe"):
+                    raise ValueError("Batching requires MLX Qwen3-Next, Qwen4-35B or Flash Next Q4")
+                if s.family == "qwen4_moe" and s.ane_layers:
+                    raise ValueError("Qwen4-35B batching does not support ANE layers")
+                if s.family in ("qwen4_exp", "qwen4_moe") and args.mtp_depth:
+                    raise ValueError("Flash Next and Qwen4 batching require --mtp-depth 0")
                 if not 0 <= s.ane_layers <= len(s.layouts):
                     raise ValueError(f"--ane-layers must be 0..{len(s.layouts)}")
                 if s.family == "qwen3_next":
@@ -468,7 +482,7 @@ def main():
             elif s.family == "qwen4_moe":
                 if swift or lookup or pattern or (depth and args.optimize == "off"):
                     raise ValueError("Qwen4-35B uses MLX MTP")
-                default_depth = 0 if args.optimize == "off" else 3
+                default_depth = 0 if args.optimize == "off" or args.dflash2 or mlx_only else 3
                 s.mtp_depth = default_depth if depth is None else depth
             elif s.family == "deepseek_v41" and depth is not None:
                 from .adapters.deepseek_v41 import check_depth
@@ -520,7 +534,9 @@ def main():
             )
             if s.family == "qwen4_moe":
                 backend = f"MLX MTP depth {s.mtp_depth}"
-                if getattr(s, "native_fast", False):
+                if getattr(s, "qwen4_dflash", None):
+                    backend = "Badger MLX DFlash2 | " + ("adaptive" if s.adaptive_rows else "8 rows")
+                elif getattr(s, "native_fast", False):
                     backend += " | Badger fast, adaptive copy"
                 print(f"Qwen4-35B | {backend} | mapped PLE {s.ple_bytes/1e9:.2f} GB | "
                       f"estimated working set {plan.resident/1e9:.2f} GB", file=sys.stderr)

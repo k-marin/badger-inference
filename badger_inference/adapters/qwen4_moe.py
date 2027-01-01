@@ -1,5 +1,8 @@
 """Text inference for the full Qwen4-35B-A3B oQ4e MTP checkpoint."""
 
+from pathlib import Path
+from types import SimpleNamespace
+
 from .flash_next import PLE
 
 MODEL = "mlx-community/Qwen4-35B-A3B-oQ4e-mtp"
@@ -8,6 +11,25 @@ ANCHOR = 16384
 FAST_POINTS = {512: "early", 4096: "system_prefix", 8192: "tools_prefix", 20480: "shared"}
 MATCH = 14
 COPY = 7
+DEFAULT_DFLASH2 = Path("~/.cache/badger-inference/qwen4-35b-dflash2")
+
+
+def dflash2_weights(directory):
+    """Pin the causal draft, including its tap layout, before allocating the target."""
+    import hashlib
+
+    root = directory.expanduser().resolve()
+    for name, digest in (
+        ("config.json", "62812584d0cb5a1824a8141d7996cd546a97df952fe785a8e6e0c07e96a0801f"),
+        ("model.safetensors", "9b707b7f542bedc150929ccaa303f1d9a86214d9ea8dabdb24f09189373881a1"),
+    ):
+        path = root / name
+        if not path.is_file():
+            raise ValueError(f"Missing Qwen4 DFlash2 file {path}")
+        with path.open("rb") as stream:
+            if hashlib.file_digest(stream, "sha256").hexdigest() != digest:
+                raise ValueError(f"Expected incoai/Qwen4-35B-A3B-DFlash2 revision c57d1bbc ({name})")
+    return root
 
 
 def validate(store):
@@ -43,10 +65,21 @@ def choose_plan(store, profile, requested, gb, usable):
     kv = 4 * 2 * 256 * 10 * (profile["input"] + profile["output"])
     # Budget for temporary arrays, recurrent state and speculative verification.
     need = store.total - store.ple_bytes + kv + 12 * G
-    if gb >= 48 and profile["input"] > ANCHOR:
+    lanes = getattr(store, "concurrency", 1)
+    if lanes > 1:
+        if getattr(store, "mtp_depth", 0) or getattr(store, "qwen4_dflash", None):
+            raise ValueError("Continuous batching requires target-only Qwen4")
+        # Per-sequence KV, recurrent windows, index blocks and padding.
+        need += (lanes - 1) * (kv + G)
+    if lanes == 1 and gb >= 48 and profile["input"] > ANCHOR:
         need += 2 * G
     if gb >= 64 and getattr(store, "native_fast", False):
         need += 4 * G
+    if lanes == 1 and gb >= 64:
+        need += 2 * G  # Two keyed 16K prompt snapshots, plus short anchors.
+    if getattr(store, "qwen4_dflash", None):
+        # BF16 draft, sliding context, projections and cached prompt tails.
+        need += 2 * G
     if usable < need:
         raise MemoryError(f"Qwen4-35B needs {need / GB:.2f} GB, usable {usable / GB:.2f} GB")
     return Plan("flash-mlx", gb, need, need, usable,
@@ -86,13 +119,17 @@ def _snapshot(state, copy):
     return state if state is None or isinstance(state, int) else copy(state)
 
 
-def _restore(target, ids, cache, stats=None):
+def _restore(target, ids, cache, stats=None, context=None):
     # A compacted turn may still share a shorter exact system/tool prefix.
     slots = ("prompt", "anchor", *FAST_POINTS.values())
     points = [(key, saved) for key in slots if (saved := getattr(target, key, None)) is not None]
-    for key, (prefix, states) in sorted(points, key=lambda item: -len(item[1][0])):
+    for key, (prefix, states, *tail) in sorted(points, key=lambda item: -len(item[1][0])):
         if len(ids) <= len(prefix) or ids[:len(prefix)] != prefix:
             continue
+        if context is not None:
+            if not tail:
+                continue
+            context.tail = tail[0]
         setattr(target, key, None)
         for layer, state in zip(cache, states, strict=True):
             layer.state = state
@@ -102,28 +139,54 @@ def _restore(target, ids, cache, stats=None):
     return 0
 
 
-def tokens(target, ids, limit, depth, batch, heartbeat, stats=None, *, agent=False):
+def prefix_slots(target, key):
+    """Keep independent single-lane sessions. A key never bypasses token equality."""
+    if key is None:
+        return target
+    if not hasattr(target, "keyed"):
+        target.keyed = {}
+    slots = target.keyed.pop(key, None)
+    if slots is None:
+        if len(target.keyed) >= getattr(target, "key_limit", 1):
+            target.keyed.pop(next(iter(target.keyed)))
+        slots = SimpleNamespace()
+    target.keyed[key] = slots
+    return slots
+
+
+def tokens(target, ids, limit, depth, batch, heartbeat, stats=None, *, agent=False,
+           cache_key=None, prediction=None):
     """Reuse an exact prefill boundary and verify every draft against the target."""
     import mlx.core as mx
 
     language = target.language
     cache = target.make_cache()
-    reused = _restore(target, ids, cache, stats)
+    context = None
+    if getattr(target, "dflash", None) is not None:
+        from . import qwen4_dflash
+        context = qwen4_dflash.Context(language)
+    slots = prefix_slots(target, cache_key)
+    reused = _restore(slots, ids, cache, stats, context)
     if stats is not None:
         stats["cached"] = reused
         stats["mtp_depth"] = depth
     # Leave a suffix for the final logits. Bound retained KV/index data.
-    boundary = min(32768, len(ids) - 1) // batch * batch
+    boundary = min(32768 if cache_key is None else ANCHOR, len(ids) - 1) // batch * batch
     points = {boundary: "prompt"}
-    if getattr(target, "keep_anchor", False):
+    if cache_key is not None:
+        points.update({512: "early", 4096: "system_prefix"})
+    elif getattr(target, "keep_anchor", False):
         points[ANCHOR] = "anchor"
-    if agent and getattr(target, "agent_resume", False):
+    if cache_key is None and agent and getattr(target, "agent_resume", False):
         points.update(FAST_POINTS)
 
     def checkpoint(end):
         if end in points and end % batch == 0:
             states = [_snapshot(c.state, mx.array) for c in cache]
-            setattr(target, points[end], (ids[:end], states))
+            saved = (ids[:end], states)
+            if context is not None:
+                saved += (context.tail,)
+            setattr(slots, points[end], saved)
 
     if reused:
         checkpoint(reused)
@@ -131,14 +194,28 @@ def tokens(target, ids, limit, depth, batch, heartbeat, stats=None, *, agent=Fal
         heartbeat()
         chunk = mx.array([ids[start:start + batch]])
         last = start + batch >= len(ids)
-        positions = mx.arange(start, start + chunk.shape[1])
-        result = language(chunk, cache=cache, position_ids=mx.broadcast_to(
-            positions, (3, 1, chunk.shape[1])), logits_to_keep=1,
-            skip_logits=not last, return_hidden=bool(depth and last))
-        mx.eval(result.logits if last else [], [c.state for c in cache])
+        positions = mx.broadcast_to(mx.arange(start, start + chunk.shape[1]), (3, 1, chunk.shape[1]))
+        if context is not None:
+            logits = context.prefill(chunk, cache, positions, last)
+        else:
+            result = language(chunk, cache=cache, position_ids=positions, logits_to_keep=1,
+                              skip_logits=not last, return_hidden=bool(depth and last))
+            logits = result.logits
+        mx.eval(logits if last else [], [c.state for c in cache])
         checkpoint(start + chunk.shape[1])
 
-    token = mx.argmax(result.logits[:, -1], axis=-1)
+    token = mx.argmax(logits[:, -1], axis=-1)
+    hint = None
+    if prediction:
+        from .qwen4_fast import Prediction
+        hint = Prediction(prediction, token.item(), stats)
+    if context is not None:
+        bonus = token.item()
+        yield bonus
+        if limit > 1:
+            yield from qwen4_dflash.rounds(target, cache, context, bonus, len(ids), limit - 1,
+                                          stats, hint=hint, prompt=ids)
+        return
     if not depth:
         # Queue one forward step while the host decodes and streams the previous token.
         for i in range(limit):
@@ -154,12 +231,13 @@ def tokens(target, ids, limit, depth, batch, heartbeat, stats=None, *, agent=Fal
     bonus = token.item()
     yield bonus
     if limit > 1:
-        decode = _rounds
-        if getattr(target, "native_fast", False):
+        hidden = result.hidden_states[-1][:, -1:]
+        if getattr(target, "native_fast", False) or hint is not None:
             from .qwen4_fast import rounds
-            decode = rounds
-        yield from decode(target, cache, result.hidden_states[-1][:, -1:], bonus,
-                          len(ids), limit - 1, depth, stats)
+            yield from rounds(target, cache, hidden, bonus, len(ids), limit - 1, depth,
+                              stats, prompt=ids, hint=hint)
+        else:
+            yield from _rounds(target, cache, hidden, bonus, len(ids), limit - 1, depth, stats)
 
 
 class _Continuations:

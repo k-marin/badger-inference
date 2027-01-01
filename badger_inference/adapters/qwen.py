@@ -55,13 +55,43 @@ class PrematureCheck(InvalidCall):
     """A one-time final check was proposed before starting a creation task."""
 
 
+def request_effort(body, family, default):
+    """Resolve thinking before formatting and use the same choice while streaming."""
+    if family not in FLASH_FAMILIES:
+        return None
+    reasoning = body.get("reasoning") or {}
+    if not isinstance(reasoning, dict):
+        raise ValueError("Expected reasoning.effort")
+    value = body.get("reasoning_effort", reasoning.get("effort", default))
+    if value is None or value == "none":
+        return None
+    if value not in ("low", "high" if family == "qwen4_moe" else "medium", "xhigh"):
+        raise ValueError(f"Unsupported reasoning effort for {family}")
+    return value
+
+
+def validate_options(body, speculative):
+    key = body.get("prompt_cache_key")
+    if key is not None and (not isinstance(key, str) or not 1 <= len(key) <= 256):
+        raise ValueError("prompt_cache_key must be a nonempty string of up to 256 characters")
+    if "parallel_tool_calls" in body and type(body["parallel_tool_calls"]) is not bool:
+        raise ValueError("parallel_tool_calls must be a boolean")
+    prediction = body.get("prediction")
+    if prediction is not None:
+        if not speculative:
+            raise ValueError("prediction requires Qwen4-35B MTP or DFlash2")
+        if (not isinstance(prediction, dict) or prediction.get("type") != "content"
+                or not isinstance(prediction.get("content"), str) or not prediction["content"]):
+            raise ValueError("Expected prediction with type content and a nonempty content string")
+
+
 def prepare(chat, body, *, retry=False, compact=False, flash=False, effort=None):
     messages, choice, tools = protocol.normalize(body, flash=flash)
-    if compact:
+    if compact or body.get("prompt_cache_key") is not None:
         # Tool discovery can return identical definitions in different orders.
         # Keep each schema, its property order and the original history intact.
         tools = dict(sorted(tools.items()))
-        if flash and choice == "auto" and "write" in tools:
+        if compact and flash and choice == "auto" and "write" in tools:
             source_checks.annotate_writes(messages)
     # Required calls already prefill the XML opening token, so there is
     # no free generation before the tool arguments on that path.
@@ -97,6 +127,9 @@ def prepare(chat, body, *, retry=False, compact=False, flash=False, effort=None)
             + ". Ignore examples of any other tool names. Answer directly if no tool is needed."
         )
         if flash:
+            if body.get("parallel_tool_calls") is True and len(tools) > 1:
+                guide += (" You may request independent operations together in separate tool_call"
+                          " blocks. Wait for results before proposing dependent operations.")
             # Copilot can put thousands of tokens between the XML template and
             # the task. Repeat required keys without inventing tool aliases.
             required = {

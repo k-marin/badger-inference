@@ -91,12 +91,21 @@ def load(store, alias, plan, live):
     size = sum(w.nbytes for _, w in weights)
     target = Target(model)
     target.keep_anchor = store.family == "qwen4_moe" and plan.gb >= 48
+    target.key_limit = 2 if plan.gb >= 64 else 1
     depth = getattr(store, "mtp_depth", 0)
-    if store.family == "qwen4_moe" and depth:
-        from .qwen4_moe import load_draft
+    draft_path = getattr(store, "qwen4_dflash", None)
+    if store.family == "qwen4_moe" and (depth or draft_path):
         target.native_fast = getattr(store, "native_fast", False)
         target.agent_resume = target.native_fast and plan.gb >= 64
-        target.draft, extra = load_draft(store, model, depth)
+        if draft_path:
+            from . import qwen4_dflash
+            target.dflash, extra = qwen4_dflash.load(draft_path)
+            target.dflash.embed_tokens = model.model.embed_tokens
+            target.dflash.lm_head = model.lm_head
+            target.adaptive_rows = getattr(store, "adaptive_rows", True)
+        else:
+            from .qwen4_moe import load_draft
+            target.draft, extra = load_draft(store, model, depth)
         size += extra
     store.budget = ResidentBudget(alias, plan.gb, size, live)
     if paged:
@@ -104,7 +113,8 @@ def load(store, alias, plan, live):
         store.budget.flash_settings = dict(slots=store.ssd_slots, gap=store.ane_prefetch,
                                            draft=getattr(store, "ane_draft", False))
     store.budget.tick()
-    log(f"{store.family} MLX target {size / 1e9:.2f} GB, PLE mapped, MTP depth {depth}")
+    draft_label = "Badger DFlash2" if draft_path else f"MTP depth {depth}"
+    log(f"{store.family} MLX target {size / 1e9:.2f} GB, PLE mapped, {draft_label}")
     if paged:
         from .flash_ssd import Pager
         target.pager = Pager(store, model)

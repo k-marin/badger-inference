@@ -190,6 +190,11 @@ class Qwen4Moe(TestCase):
         head = SimpleNamespace(weight=packed, scales=scales, biases=biases)
         ref = x @ mx.dequantize(packed, scales, biases, group_size=64, bits=6).T
         self.assertTrue(mx.allclose(scores(head, x), ref, atol=0.001).item())
+        compact = scores(head, x, ranges=(12, 28))
+        expected = mx.concatenate([ref[..., :12], ref[..., 28:]], axis=-1)
+        self.assertTrue(mx.allclose(compact, expected, atol=0.001).item())
+        with self.assertRaises(ValueError):
+            scores(head, x, ranges=(26, 14))
 
     def test_fast_resume_chooses_longest_exact_prefix_and_keeps_suffix(self):
         cache = [SimpleNamespace(state=None)]
@@ -205,3 +210,71 @@ class Qwen4Moe(TestCase):
         self.assertEqual(q4._restore(self.store, [1, 2, 3, 4, 5], cache, stats), 4)
         self.assertEqual(cache[0].state, "shared")
         self.assertEqual(stats["cache_source"], "shared")
+
+    def test_fast_prompt_copy_requires_complete_non_control_tokens(self):
+        from badger_inference.adapters.qwen4_fast import prompt_index
+
+        key = tuple(range(q4.MATCH))
+        text = list(key) + [52] * q4.COPY
+        self.assertEqual(prompt_index(text, q4.MATCH, q4.COPY)[key], q4.MATCH)
+        for invalid in (text[:-1], text[:-1] + [248046], text + [0] * 16384):
+            self.assertNotIn(key, prompt_index(invalid, q4.MATCH, q4.COPY))
+        repeated = text + text
+        self.assertEqual(prompt_index(repeated, q4.MATCH, q4.COPY)[key], len(text) + q4.MATCH)
+
+    def test_sparse_verification_keeps_pair_order_and_per_row_causal_ends(self):
+        try:
+            import mlx.core as mx
+            from badger_inference.adapters import qwen4_verify as verify
+        except ModuleNotFoundError as exc:
+            if exc.name not in ("mlx", "mlx_vlm"):
+                raise
+            self.skipTest("requires MLX")
+        block = verify.BlockVerifier()
+        cache = SimpleNamespace(offset=2052)
+        index = Mock(block_topk=512, compress_ratio=4)
+        att = Mock(indexer=index)
+        offsets = []
+
+        def select(x, state, pos):
+            offsets.append(state.offset)
+            self.assertEqual(pos[0, 0].item(), state.offset)
+            return SimpleNamespace(selected_blocks=pos[..., None], query_ends=pos + 1)
+
+        def prepare(q, k, v, state, *args):
+            state.offset += q.shape[1]
+            return q[:, None], k, v, q, None
+
+        index.select_from_projected.side_effect = select
+        att._prepare_projected_qkv.side_effect = prepare
+        x = mx.ones((1, 7, 4))
+        positions = mx.arange(2052, 2059)[None]
+        with patch.object(block, "_linear", side_effect=lambda layer, value: value), \
+             patch.object(block, "_linears", return_value=(x, x, x)) as project, \
+             patch.object(verify, "dispatch_qsa_attention", return_value=x[:, None]) as dispatch:
+            out = block._qsa_attention(att, x, cache, positions, None)
+        self.assertEqual(out.shape, x.shape)
+        self.assertEqual(offsets, [2052, 2054, 2056, 2058])
+        self.assertEqual(cache.offset, 2059)
+        project.assert_called_once()
+        dispatch.assert_called_once()
+        self.assertEqual(dispatch.call_args.args[4].tolist(), (positions + 1).tolist())
+        self.assertTrue(dispatch.call_args.kwargs["causal"])
+
+    def test_shortlist_restores_control_token_ids(self):
+        try:
+            import mlx.core as mx
+        except ModuleNotFoundError:
+            self.skipTest("requires MLX")
+        if not mx.metal.is_available():
+            self.skipTest("requires Metal")
+        from badger_inference.adapters import qwen4_fast, qwen4_metal
+
+        head = SimpleNamespace(weight=SimpleNamespace(shape=(248320, 384)),
+                               group_size=64, bits=6, mode="affine")
+        for token in (0, 98303, 247808, 248046, 248319):
+            scores = mx.zeros((1, 1, 98304 + 512))
+            scores[0, 0, token if token < 98304 else token - 247808 + 98304] = 1
+            with patch.object(qwen4_metal, "scores", return_value=scores):
+                predicted = qwen4_fast.predict_token(head, mx.zeros((1, 1, 2048)), True)
+            self.assertEqual(predicted.item(), token)

@@ -56,11 +56,22 @@ class Switching(unittest.TestCase):
             else:
                 data = dict(model=model or alias, messages=[dict(role="user", content="hi")],
                             stream=stream)
+                if path == "/v1/responses":
+                    data.pop("messages")
+                    data["input"] = "hi"
                 c.request("POST", path, json.dumps(data), headers)
             response = c.getresponse()
             return response.status, response.read()
         finally:
             c.close()
+
+    def test_stateless_responses_forwarding(self):
+        path = "/v1/responses"
+        self.assertEqual(self.request("a", key="b", path=path)[0], 401)
+        self.assertIsNone(self.manager.proc)
+        status, body = self.request("a", path=path)
+        self.assertEqual(status, 200)
+        self.assertEqual(json.loads(body)["input"], "hi")
 
     def test_switch_reuse_and_idle(self):
         self.assertEqual(self.request("a", key="b")[0], 401)

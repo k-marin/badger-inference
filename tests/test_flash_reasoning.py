@@ -68,6 +68,21 @@ class FlashReasoning(unittest.TestCase):
         self.assertEqual("".join(p for p in out if isinstance(p, str)), visible)
         self.assertEqual(out[-1]["function"]["name"], "list")
 
+    def test_qwen4_opt_in_adjacent_parallel_calls(self):
+        self.store.family = "qwen4_moe"
+        self.store.reasoning_effort = None
+        vocab = {1: "<tool_call>", 2: "</tool_call>", 3: "<function=a></function>",
+                 4: "<function=b></function>", 5: "\n", 6: "<function=unknown></function>"}
+        self.tok.decode.side_effect = lambda ids, **kw: "".join(vocab[i] for i in ids)
+        self.tok.token_to_id.side_effect = lambda name: 1 if name == "<tool_call>" else 2
+        tools = {n: {"parameters": {"type": "object", "properties": {}}} for n in ("a", "b")}
+        for enabled, second, expected in [(False, 4, ["a"]), (True, 4, ["a", "b"]),
+                                          (True, 3, ["a"]), (True, 6, ["a"])]:
+            self.worker.tokens.return_value = (x for x in [1, 3, 2, 5, 1, second, 2, 0])
+            out = list(server.chat_response({"parallel_tool_calls": enabled}, [7], 16, ("auto",), tools))
+            self.assertEqual([p["function"]["name"] for p in out if isinstance(p, dict)], expected)
+            self.assertFalse(any(isinstance(p, str) and p.strip() for p in out))
+
     def test_unterminated_reasoning(self):
         self.worker.tokens.return_value = (x for x in [1, 0])
         with self.assertRaisesRegex(ValueError, "reasoning"):

@@ -70,6 +70,10 @@ class SpeedMeter:
         usage = dict(prompt_tokens=prompt, completion_tokens=output, total_tokens=prompt + output)
         if "cached" in sample:
             usage["prompt_tokens_details"] = dict(cached_tokens=sample["cached"])
+        if "prediction_accepted" in sample:
+            usage["completion_tokens_details"] = dict(
+                accepted_prediction_tokens=sample["prediction_accepted"],
+                rejected_prediction_tokens=sample["prediction_rejected"])
         return usage
 
     def close(self):
