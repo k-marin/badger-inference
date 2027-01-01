@@ -7,13 +7,13 @@ This is an opt-in Swift Metal experiment for the NexVeridian Qwen3-Coder-Next-8b
 Run one server at a time. From the Badger root, after stopping any prior instance with Ctrl-C and unloading this checkpoint in oMLX, start the experimental server.
 
 ~~~bash
-BADGER_DFLASH=1 ./badger serve qwen-coder --swift --compact-agent
+BADGER_DFLASH=1 ./badger serve NexVeridian-Qwen3-Coder-Next-8bit --swift --compact-agent
 ~~~
 
-Select **qwen-coder (Badger)** in VS Code. The alias and port are unchanged. The server prints draft, verification and repair timings to stderr. A draft trace confirms that this worker is active. Stop it with Ctrl-C. To return to the previous pattern-only worker, run the following command.
+Select **NexVeridian-Qwen3-Coder-Next-8bit (Badger)** in VS Code. The alias and port are unchanged. The server prints draft, verification and repair timings to stderr. A draft trace confirms that this worker is active. Stop it with Ctrl-C. To return to the previous pattern-only worker, run the following command.
 
 ~~~bash
-./badger serve qwen-coder --swift --compact-agent --pattern 64
+./badger serve NexVeridian-Qwen3-Coder-Next-8bit --swift --compact-agent --pattern 64
 ~~~
 
 The DFlash worker ignores prompt lookup and numerical pattern settings. It proposes up to 15 tokens after the first Q8 prediction, with a 0.60 confidence cutoff and fused expert kernels. Q8 verifies the proposed sequence causally. Rejections trim attention KV and recompute the recurrent state of the accepted prefix from cached intermediate tensors. The draft sees up to 512 prompt feature positions and then accepted output. The target keeps full context. Different reductions and block sizes can change greedy text. Test generated code before use. Very long prompts, cancellation and all tool combinations have not been exhaustively tested.
@@ -40,7 +40,7 @@ The isolated build now applies `mlx-attention.patch` to MLX's C++ Metal dispatch
 
 ### M5 Max validation, 2026-12-23
 
-In three fresh VS Code Agent chats per build, select qwen-coder (Badger) and submit this exact prompt with the same workspace and 27 tools available.
+In three fresh VS Code Agent chats per build, select NexVeridian-Qwen3-Coder-Next-8bit (Badger) and submit this exact prompt with the same workspace and 27 tools available.
 
 > create todo app html js. Return the complete standalone HTML in chat only. No tools or file edits.
 

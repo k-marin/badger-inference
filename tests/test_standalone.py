@@ -11,6 +11,15 @@ from badger_inference.adapters import dsml
 
 
 class Standalone(unittest.TestCase):
+    def test_starter_profile_names(self):
+        import json
+        examples = json.loads(config.EXAMPLES.read_text())
+        for short in ("qwen-coder", "muse-spark"):
+            full = config.resolve_alias(short, examples)
+            self.assertEqual(full, "-".join(Path(examples[full]["path"]).parts[-2:]))
+            self.assertEqual(config.resolve_alias(short, [short, full]), short)
+            self.assertEqual(config.resolve_alias(short, ["qwen-coder-fast"]), short)
+
     def test_flash_shortcut_only_selects_jundot_q4(self):
         q4 = "Jundot-Qwen3.8-Flash-Next-oQ4e-mtp"
         q8 = "mlx-community-Qwen3.8-Flash-Next-oQ8e-mtp"

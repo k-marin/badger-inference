@@ -24,7 +24,7 @@ Decode uses checkpoint-tokenized visible text after the first content chunk divi
 Run the following from the repository root with this model unloaded elsewhere.
 
 ~~~bash
-./badger serve qwen-coder --swift --compact-agent --pattern 64
+./badger serve NexVeridian-Qwen3-Coder-Next-8bit --swift --compact-agent --pattern 64
 ~~~
 
 In a second terminal from the same directory run
@@ -39,7 +39,7 @@ for i in 1 2 3; do
 done
 ~~~
 
-The server accepts widths from 0 to 256. Zero is the default on restart. A request can override the setting with `badger_pattern`. The 64-token width worked well across four structured tasks in an exploratory sweep of 32, 64, 96 and 128. The sweep reused prompt prefixes and is separate from the final measurements. VS Code can use the existing qwen-coder (Badger) entry. These measurements use the local streaming API.
+The server accepts widths from 0 to 256. Zero is the default on restart. A request can override the setting with `badger_pattern`. The 64-token width worked well across four structured tasks in an exploratory sweep of 32, 64, 96 and 128. The sweep reused prompt prefixes and is separate from the final measurements. VS Code can use the existing NexVeridian-Qwen3-Coder-Next-8bit (Badger) entry. These measurements use the local streaming API.
 
 ## Why ordinary code remains slower
 

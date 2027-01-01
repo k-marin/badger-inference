@@ -147,11 +147,11 @@ For Qwen3-Next the planner counts full-attention layers using the configured int
 On the test Mac the example limits produced resident estimates of 92.00 GB for Qwen and 279.18 GB for Muse. At a 100 GB target with enough free memory, the same planner chose resident for Qwen and hybrid for Muse. Inspect both without loading weights.
 
 ```sh
-./badger plan qwen-coder --ram-gb 100
-./badger plan muse-spark --ram-gb 100
+./badger plan NexVeridian-Qwen3-Coder-Next-8bit --ram-gb 100
+./badger plan staccs-Muse-Spark-Open-816B-A42B-lecore-mlx --ram-gb 100
 ```
 
-For a running hybrid Muse instance, `./badger set-ram muse-spark 80` changes the saved target to 80 decimal GB. Use `./badger status muse-spark` to inspect the running process. A resident worker uses its startup budget until restarted.
+For a running hybrid Muse instance, `./badger set-ram staccs-Muse-Spark-Open-816B-A42B-lecore-mlx 80` changes the saved target to 80 decimal GB. Use `./badger status staccs-Muse-Spark-Open-816B-A42B-lecore-mlx` to inspect the running process. A resident worker uses its startup budget until restarted.
 
 ### Worked example — Muse Spark at a 100 GB target
 
@@ -279,11 +279,11 @@ Prefer the smallest change that addresses the profile. These wins came from C++ 
 Start with one of these server commands at a time from the repository root. Stop the previous process and release any other loaded copy of the checkpoint first. The DFlash command assumes the separate [DFlash build](native/dflash/README.md) has completed.
 
 ```sh
-./badger serve qwen-coder --swift
-./badger serve qwen-coder --swift --compact-agent
-./badger serve qwen-coder --swift --lookup 96
-./badger serve qwen-coder --swift --pattern 64
-BADGER_PROFILE=1 BADGER_DFLASH=1 ./badger serve qwen-coder --swift --compact-agent
+./badger serve NexVeridian-Qwen3-Coder-Next-8bit --swift
+./badger serve NexVeridian-Qwen3-Coder-Next-8bit --swift --compact-agent
+./badger serve NexVeridian-Qwen3-Coder-Next-8bit --swift --lookup 96
+./badger serve NexVeridian-Qwen3-Coder-Next-8bit --swift --pattern 64
+BADGER_PROFILE=1 BADGER_DFLASH=1 ./badger serve NexVeridian-Qwen3-Coder-Next-8bit --swift --compact-agent
 ```
 
 | Workload | Technique to isolate | How to check it |
@@ -300,7 +300,7 @@ For the standard worker, profile the [native benchmark](native/README.md) with t
 With the experimental worker and draft already installed, stop other loaded engines and run this from the repository root. This command is specific to the Q8 profile.
 
 ```sh
-BADGER_PROFILE=1 BADGER_DFLASH=1 ./badger serve qwen-coder --swift --compact-agent --vscode
+BADGER_PROFILE=1 BADGER_DFLASH=1 ./badger serve NexVeridian-Qwen3-Coder-Next-8bit --swift --compact-agent --vscode
 ```
 
 Use a fresh VS Code Agent chat for each trial, the same workspace and enabled tools, and this exact prompt.
@@ -325,7 +325,7 @@ For a separate file-writing task, [Agent measurements](native/Agent-Q8.md) recor
 - Use one loaded engine at a time. Record a fresh worker, at least three warm repeats, a changed suffix and an unrelated control. Preserve failures. Include both repetitive and open-ended tasks.
 - Log rendered and reused input tokens, prefill time, first visible text, generated tokens, decode time, HTTP completion and client elapsed time. Count tool rounds, finish reasons, peak memory, swap, cache hits, read bytes and errors.
 - For speculation, record block width, accepted positions, draft, verify, repair and residual time. Synchronize GPU work at measurement boundaries. Compare a microbenchmark with full generation before shipping.
-- Check output quality with task-specific tests. Keep a baseline command for rollback. For Qwen, stop the experimental process and run `./badger serve qwen-coder --swift --compact-agent` with `BADGER_DFLASH` unset for ordinary Swift, or omit both Swift flags for Python.
+- Check output quality with task-specific tests. Keep a baseline command for rollback. For Qwen, stop the experimental process and run `./badger serve NexVeridian-Qwen3-Coder-Next-8bit --swift --compact-agent` with `BADGER_DFLASH` unset for ordinary Swift, or omit both Swift flags for Python.
 - Save reproducible synthetic prompts and aggregate timings. Keep local keys, provider backups, private workspace contents and model weights outside the repository.
 
 ## 7. Diagnose the client before changing the model

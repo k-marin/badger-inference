@@ -59,7 +59,7 @@ def main():
     parser.add_argument("--layers", type=int, help="Use only the first N layers")
     parser.add_argument("--staged-first", action="store_true")
     opts = parser.parse_args()
-    alias = "muse-spark"
+    alias = "staccs-Muse-Spark-Open-816B-A42B-lecore-mlx"
     check_idle(alias)
     profile = profiles()[alias]
     if not 6144 <= opts.tokens <= min(20480, profile["input"]):

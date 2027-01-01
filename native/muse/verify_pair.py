@@ -12,7 +12,7 @@ from badger_inference.engine import Page, metal_rows
 
 
 def main():
-    store = Store(path_of(profiles()["muse-spark"])).validate()
+    store = Store(path_of(profiles()["staccs-Muse-Spark-Open-816B-A42B-lecore-mlx"])).validate()
     metal_rows(store)
     mx.random.seed(42)
     checked = 0

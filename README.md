@@ -29,17 +29,93 @@ If you need the weights, replace the `auto-add` command with the following downl
 
 Badger uses the publisher and checkpoint name as the model ID, `Jundot-Qwen3.8-Flash-Next-oQ4e-mtp`. The legacy `flash-next` CLI shortcut still works for this Q4 profile.
 
-Check placement before loading. Use the last command when you want Badger to update the VS Code model configuration.
+Check placement and try a short prompt. Then [connect VS Code or OpenCode](#connect-vs-code-or-opencode).
 
 ```sh
 ./badger plan Jundot-Qwen3.8-Flash-Next-oQ4e-mtp --preset normal
 ./badger run Jundot-Qwen3.8-Flash-Next-oQ4e-mtp "What is 6 times 7? Reply in digits." --preset normal --tokens 16
-./badger serve Jundot-Qwen3.8-Flash-Next-oQ4e-mtp --preset normal --vscode
 ```
 
-Wait for **Badger ready**, select **Jundot-Qwen3.8-Flash-Next-oQ4e-mtp (Badger)** in VS Code Chat, and keep Terminal open. Stop the server with Control-C. Other checkpoints need a supported adapter. See [configuration](docs/configuration.md), [VS Code and API](docs/vscode.md), [architecture](architecture.md), [benchmark results](docs/alpha-benchmarks.md), [contributing](CONTRIBUTING.md) and [release checks](docs/release.md).
-
 For Flash Next Q4 on M5, start with [the fast setup](docs/flash-presets.md#setup). It includes the draft download, memory checks, VS Code setup and [launch options](docs/flash-presets.md#launch-options). The [optimization map](docs/optimization-playbook.md#which-optimizations-apply) explains which techniques transfer between models.
+
+## Connect VS Code or OpenCode
+
+Both clients can share one Badger server. Install the client you want, complete [Quick start](#quick-start) through model registration, then run these commands from the Badger repository root.
+
+### 1. Find your model and start Badger
+
+```sh
+./badger profiles
+```
+
+The first two columns give the **model ID** and **port**. The examples below use `Jundot-Qwen3.8-Flash-Next-oQ4e-mtp` and `18107`. Use the values printed on your machine. Badger assigns an available port during registration.
+
+| If you want to use | Run one command |
+|---|---|
+| VS Code or both clients | `./badger serve Jundot-Qwen3.8-Flash-Next-oQ4e-mtp --preset normal --vscode` |
+| OpenCode only | `./badger serve Jundot-Qwen3.8-Flash-Next-oQ4e-mtp --preset normal` |
+
+Wait for **Badger ready**. Keep this terminal open and use a second terminal for the client. Stop the foreground server with Control-C. For [M5 fast mode](docs/flash-presets.md#setup), replace `normal` with `fast` after installing the draft. For a different model family, omit `--preset normal`.
+
+**Already running the [Badger manager](docs/vscode.md#automatic-model-switching)?** Skip both launch commands. The manager listens on the same profile ports and loads the model on the first request. For VS Code, register the picker entry once with `./badger vscode Jundot-Qwen3.8-Flash-Next-oQ4e-mtp`.
+
+### 2A. VS Code
+
+1. Open the folder you want to work on in VS Code and open Chat. The `--vscode` flag configures the local URL and key for you.
+2. Start a new chat. In the model picker, choose **Jundot-Qwen3.8-Flash-Next-oQ4e-mtp (Badger)** under **Badger**.
+3. Choose **Ask** for a text response. Try “What is 6 times 7? Reply in digits.”
+4. Choose **Agent** for file edits and tools. Try “List the workspace root using the directory tool. Make no changes.” Check the tool call and approve only the actions you intend.
+
+If the model is missing, open the Command Palette with **⌘⇧P**, run **Developer: Reload Window** and start a new chat. The picker entry persists after shutdown. See [VS Code registration and troubleshooting](docs/vscode.md) for removal, automatic switching and the speed meter.
+
+### 2B. OpenCode
+
+Open or create `~/.config/opencode/opencode.json`. For a new file, use this example. If you already have providers, merge only the `badger-flash` entry into the existing `provider` object. Replace the example port and model ID everywhere they appear, including the key filename.
+
+```json
+{
+  "$schema": "https://opencode.ai/config.json",
+  "provider": {
+    "badger-flash": {
+      "npm": "@ai-sdk/openai-compatible",
+      "name": "Badger Flash",
+      "options": {
+        "baseURL": "http://127.0.0.1:18107/v1",
+        "apiKey": "{file:~/.config/badger-inference/Jundot-Qwen3.8-Flash-Next-oQ4e-mtp.key}"
+      },
+      "models": {
+        "Jundot-Qwen3.8-Flash-Next-oQ4e-mtp": {
+          "name": "Jundot-Qwen3.8-Flash-Next-oQ4e-mtp",
+          "tool_call": true,
+          "limit": { "context": 65536, "output": 8192 }
+        }
+      }
+    }
+  }
+}
+```
+
+Badger creates the key file when you start the server. Keep the file reference in the config and keep the key private. If you set `BADGER_HOME`, point the reference to the key in that directory. The limits above are conservative Flash Next Q4 client settings. For other models match tool support and token limits to the [registered profile](docs/configuration.md).
+
+From the project folder you want OpenCode to work in, check that it sees the model, then start a session.
+
+```sh
+opencode models badger-flash
+opencode -m badger-flash/Jundot-Qwen3.8-Flash-Next-oQ4e-mtp
+```
+
+The part before the slash is the OpenCode provider ID. The part after it is the Badger model ID. Try the same arithmetic prompt to verify generation.
+
+### Connection checks
+
+From a terminal, replace `18107` with the port from `./badger profiles`.
+
+```sh
+curl -fsS http://127.0.0.1:18107/ready
+curl -fsS http://127.0.0.1:18107/v1/models
+```
+
+A manager reporting `loaded: false` is waiting for a request. For a refused connection, check the server and port. For a 401, check that the key file belongs to the selected model. For an unknown model, compare the requested ID with the one returned by `/v1/models`. Other OpenAI-compatible clients use the same base URL ending in `/v1`, the model ID and the local key.
 
 ## How it works
 
@@ -102,48 +178,50 @@ In automatic tool mode, compact Qwen also checks the immediately preceding singl
 
 Compact mode sets no code-length targets or preferred file count. Model and client output limits still apply. Requested checks, accessibility and design remain part of the task. Plain chats receive no compact guidance. To disable it for a session, run `./badger serve Jundot-Qwen3.8-Flash-Next-oQ4e-mtp --no-compact-agent --vscode`. The startup log shows the selected mode.
 
-Stop the foreground server with Control-C. For Muse, first check the older standalone server with `muse-spark --status`. Once any active request finishes, stop that server with `muse-spark --stop` if you want to free its memory. Then run the following from the repository.
+### Muse Spark
+
+Before launching Muse in the foreground, stop any other inference server that is using the available memory or the same port. Run this command from the repository root.
 
 ```sh
-./badger serve muse-spark --vscode
+./badger serve staccs-Muse-Spark-Open-816B-A42B-lecore-mlx --vscode
 ```
 
-Select **muse-spark (Badger)**. Use Ask for chat or Agent for a tool-assisted task. Keep manual permissions enabled. The original **Muse Spark SSD (Local)** points to the earlier server on port 18081 and is independent of Badger.
+Select **staccs-Muse-Spark-Open-816B-A42B-lecore-mlx (Badger)**. Use Ask for chat or Agent for a tool-assisted task. Keep manual permissions enabled.
 
 ## Choosing a loading mode
 
 Use [automatic optimization](docs/automatic-optimization.md) to select compatible paging and compute paths. Preview the actual alias, then launch it. These options apply only to this process.
 
 ```sh
-./badger plan muse-spark --ram-gb 100 --optimize auto
-./badger serve muse-spark --ram-gb 100 --optimize auto --vscode
+./badger plan staccs-Muse-Spark-Open-816B-A42B-lecore-mlx --ram-gb 100 --optimize auto
+./badger serve staccs-Muse-Spark-Open-816B-A42B-lecore-mlx --ram-gb 100 --optimize auto --vscode
 ```
 
-For a capacity estimate with the same architecture and Q4 routed experts, use `./badger plan muse-spark --ram-gb 100 --estimate-q4`. It reads metadata only and leaves the original weights unchanged.
+For a capacity estimate with the same architecture and Q4 routed experts, use `./badger plan staccs-Muse-Spark-Open-816B-A42B-lecore-mlx --ram-gb 100 --estimate-q4`. It reads metadata only and leaves the original weights unchanged.
 
 `auto` is the default. It chooses resident when the full weights and estimated runtime fit the target and available memory. Otherwise it chooses hybrid if the base model and working space fit. A failed safety check stops startup. Run one server at a time on this Mac.
 
 ```sh
 ./badger list --by-size
-./badger plan qwen-coder --ram-gb 100
-./badger plan muse-spark --ram-gb 100
+./badger plan NexVeridian-Qwen3-Coder-Next-8bit --ram-gb 100
+./badger plan staccs-Muse-Spark-Open-816B-A42B-lecore-mlx --ram-gb 100
 ```
 
 Choose one launch command. The VS Code picker uses each model's alias in either mode.
 
 ```sh
-./badger serve qwen-coder --mode auto --ram-gb 100 --vscode
+./badger serve NexVeridian-Qwen3-Coder-Next-8bit --mode auto --ram-gb 100 --vscode
 # Or, after stopping Qwen
-./badger serve muse-spark --mode hybrid --ram-gb 100 --vscode
+./badger serve staccs-Muse-Spark-Open-816B-A42B-lecore-mlx --mode hybrid --ram-gb 100 --vscode
 ```
 
-Use `--mode resident` to require a full load. Check the running mode with `./badger status qwen-coder`. Running `plan` while a server holds memory estimates a second load. See [mode settings and estimates](docs/configuration.md#loading-modes).
+Use `--mode resident` to require a full load. Check the running mode with `./badger status NexVeridian-Qwen3-Coder-Next-8bit`. Running `plan` while a server holds memory estimates a second load. See [mode settings and estimates](docs/configuration.md#loading-modes).
 
 ## Which name do I type?
 
 For new profiles, use **`Publisher-Checkpoint`** for oMLX downloads and **`OBadger-Model-4bit`** for our own 4-bit conversions. For example, `NexVeridian-Qwen3-Coder-Next-8bit` identifies the original and `OBadger-Qwen3-Coder-Next-4bit` identifies the local conversion. Preview a new name with `./badger auto-add /path/to/checkpoint --dry-run`. See [model naming and provenance](docs/configuration.md#model-naming-and-provenance) for the rules and existing aliases.
 
-Run `./badger list --configured` and copy the **ALIAS** column. For instance, the checkpoint `Qwen3-Coder-Next-8bit` has alias `qwen-coder`. Use `./badger status qwen-coder` in Terminal and select **qwen-coder (Badger)** in VS Code. If the server is already running, do not launch a second copy. Refresh the provider with `./badger vscode qwen-coder` if needed.
+Run `./badger list --configured` and copy the **ALIAS** column. For instance, the checkpoint `Qwen3-Coder-Next-8bit` has alias `NexVeridian-Qwen3-Coder-Next-8bit`. Use `./badger status NexVeridian-Qwen3-Coder-Next-8bit` in Terminal and select **NexVeridian-Qwen3-Coder-Next-8bit (Badger)** in VS Code. If the server is already running, do not launch a second copy. Refresh the provider with `./badger vscode NexVeridian-Qwen3-Coder-Next-8bit` if needed.
 
 `./badger list` also shows unconfigured downloads. **can add** means the layout passed inspection and still needs an alias. **inspect only** means there is no registered adapter. **incomplete** shows a specific validation error. The size column uses indexed weight bytes for supported models and safetensors file sizes otherwise. BITS shows configured precisions including mixed-bit projections.
 
@@ -166,8 +244,8 @@ See [DeepSeek and GLM setup](docs/deepseek-glm.md) for DeepSeek V4.1 Flash 1214 
 | [`mlx-community-DeepSeek-V4.1-Flash-1214-oQ4e-ngram-mtp`](docs/deepseek-glm.md#overlapping-ssd-reads-with-metal) | mlx-community DeepSeek V4.1 Flash 1214 oQ4e | 511.91 GB | 12.32 GB including vision | 110 GB | 18108 | Ask and Agent with optional DSpark |
 | [`mlx-community-Qwen3.8-Flash-Next-oQ8e-mtp`](native/flash-next/README.md) | mlx-community/Qwen3.8-Flash-Next-oQ8e-mtp | 194.9 GB | 91.74 GB loaded with 334 experts per layer | 100 GB | 18109 locally | Swift Metal, SSD expert paging, mapped PLE, MTP and Agent tools |
 | [`Jundot-Qwen3.8-Flash-Next-oQ4e-mtp`](native/flash-next/README.md) | Jundot Qwen3.8-Flash-Next-oQ4e-mtp | 107.67 GB | 38.82 GB including 32 GB mapped PLE | 100 GB | 18107 | Ask or Agent with Swift Metal and MTP |
-| `qwen-coder` | NexVeridian Qwen3-Coder-Next-8bit | 84.66 GB | 2.51 GB | 100 GB | 18102 | Ask and Qwen3-Coder function calls |
-| `muse-spark` | staccs Muse Spark Open 816B A42B lecore | 260.26 GB | 10.62 GB | 100 GB | 18101 | Ask and function calls |
+| `NexVeridian-Qwen3-Coder-Next-8bit` | NexVeridian Qwen3-Coder-Next-8bit | 84.66 GB | 2.51 GB | 100 GB | 18102 | Ask and Qwen3-Coder function calls |
+| `staccs-Muse-Spark-Open-816B-A42B-lecore-mlx` | staccs Muse Spark Open 816B A42B lecore | 260.26 GB | 10.62 GB | 100 GB | 18101 | Ask and function calls |
 
 For the [DeepSeek V4.1 breakdown](docs/deepseek-glm.md#checkpoint-specifications-and-memory), treat mapped Engram, routed experts and optional draft weights separately. The 110 GB target is shared between the expert cache and the rest of the runtime.
 
@@ -178,10 +256,10 @@ These historical profiles passed live inference tests on the development Mac. Pr
 Run these in another Terminal from the project directory while serving.
 
 ```sh
-./badger status muse-spark
-./badger set-ram muse-spark 80
-./badger set-ram muse-spark 100
-python3 examples/client.py muse-spark --stream
+./badger status staccs-Muse-Spark-Open-816B-A42B-lecore-mlx
+./badger set-ram staccs-Muse-Spark-Open-816B-A42B-lecore-mlx 80
+./badger set-ram staccs-Muse-Spark-Open-816B-A42B-lecore-mlx 100
+python3 examples/client.py staccs-Muse-Spark-Open-816B-A42B-lecore-mlx --stream
 ```
 
 Targets saved with `set-ram` are decimal GB and persist across restarts. In hybrid mode the cache fills on demand and contracts under memory pressure. Expect the first large Agent request to take minutes. Each process handles one request at a time by default. Resident Qwen3-Next and Flash Next Q4 support [continuous batching and experimental Neural Engine prefill](docs/qwen-batching.md). Running multiple servers can exhaust unified memory. Budget each process separately.
@@ -197,8 +275,8 @@ Targets saved with `set-ram` are decimal GB and persist across restarts. In hybr
 
 ```sh
 ./test
-./badger verify qwen-coder
-./badger run qwen-coder "What is the capital of Italy? One word." --tokens 8
+./badger verify NexVeridian-Qwen3-Coder-Next-8bit
+./badger run NexVeridian-Qwen3-Coder-Next-8bit "What is the capital of Italy? One word." --tokens 8
 ```
 
 The first command uses small synthetic fixtures. The other two use real weights and require Metal. Stop other heavy models first. `verify` compares the first paged expert bank against the whole bank on the same inputs. It does not prove full-model equivalence.

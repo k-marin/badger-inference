@@ -1,5 +1,5 @@
 {
-  "muse-spark": {
+  "staccs-Muse-Spark-Open-816B-A42B-lecore-mlx": {
     "path": "~/.omlx/models/staccs/Muse-Spark-Open-816B-A42B-lecore-mlx",
     "port": 18101,
     "mode": "auto",
@@ -8,7 +8,7 @@
     "output": 4096,
     "batch": 20480
   },
-  "qwen-coder": {
+  "NexVeridian-Qwen3-Coder-Next-8bit": {
     "path": "~/.omlx/models/NexVeridian/Qwen3-Coder-Next-8bit",
     "port": 18102,
     "mode": "auto",

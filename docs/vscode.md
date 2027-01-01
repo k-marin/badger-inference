@@ -31,21 +31,21 @@ Wait for **Badger ready** and open a new Agent chat with **Jundot-Qwen3.8-Flash-
 
 ```sh
 # From the repository root
-./badger serve muse-spark --vscode
+./badger serve staccs-Muse-Spark-Open-816B-A42B-lecore-mlx --vscode
 ```
 
-The server binds to 127.0.0.1, loads the base weights, and adds the model to the shared **Badger** provider. Registration also consolidates older per-model Badger groups. In VS Code Chat, choose **muse-spark (Badger)**. Start a fresh chat after switching models. If necessary use ⌘⇧P and **Developer: Reload Window**. The picker entry persists while the server is offline. Start the same server again before sending a request when using standalone mode.
+The server binds to 127.0.0.1, loads the base weights, and adds the model to the shared **Badger** provider. Registration also consolidates older per-model Badger groups. In VS Code Chat, choose **staccs-Muse-Spark-Open-816B-A42B-lecore-mlx (Badger)**. Start a fresh chat after switching models. If necessary use ⌘⇧P and **Developer: Reload Window**. The picker entry persists while the server is offline. Start the same server again before sending a request when using standalone mode.
 
-Use `./badger serve qwen-coder --vscode` for Qwen. Select **qwen-coder (Badger)** in Ask or Agent. Qwen3-Coder-Next, [Flash Next](../native/flash-next/README.md), Muse and [DeepSeek V4.1 Flash 1214](deepseek-glm.md#deepseek-v41-flash-1214) support functions. For Agent mode, retain manual permissions and start with a read-only instruction such as “List the workspace root with the directory tool. Make no changes.” VS Code provides tool definitions, executes approved calls, and passes results back. The server has no commands to access the workspace itself. Check all proposed edits and shell commands.
+Use `./badger serve NexVeridian-Qwen3-Coder-Next-8bit --vscode` for Qwen. Select **NexVeridian-Qwen3-Coder-Next-8bit (Badger)** in Ask or Agent. Qwen3-Coder-Next, [Flash Next](../native/flash-next/README.md), Muse and [DeepSeek V4.1 Flash 1214](deepseek-glm.md#deepseek-v41-flash-1214) support functions. For Agent mode, retain manual permissions and start with a read-only instruction such as “List the workspace root with the directory tool. Make no changes.” VS Code provides tool definitions, executes approved calls, and passes results back. The server has no commands to access the workspace itself. Check all proposed edits and shell commands.
 
 For V4.1, restart the server with `--vscode` after upgrading from the text-only adapter. Start a new Agent chat and search the picker for `1214`. Select the **mlx-community** entry ending in **(Badger)**. A previous session can still be using an offline model. Verify the model in the response details and check for a positive tool count in the server log. Literal `<bash>` text means no shell call was issued by that text. Look for the editor's tool result and verify the actual file before accepting a claim that it was created.
 
 ### Preview, update and remove
 
 ```sh
-./badger vscode muse-spark --dry-run
-./badger vscode muse-spark
-./badger vscode muse-spark --remove
+./badger vscode staccs-Muse-Spark-Open-816B-A42B-lecore-mlx --dry-run
+./badger vscode staccs-Muse-Spark-Open-816B-A42B-lecore-mlx
+./badger vscode staccs-Muse-Spark-Open-816B-A42B-lecore-mlx --remove
 ```
 
 Registration edits the stable macOS VS Code file `~/Library/Application Support/Code/User/chatLanguageModels.json`. It requires a JSON array. Comments or trailing commas cause a parse error before a write. A private copy of the old file goes in `~/.config/badger-inference/backups`. The writer verifies the replacement, updates the one Badger group and leaves other groups intact. Re-registering updates only the selected model and preserves the other entries. To remove just the Badger entry, use the remove command. Restoring an entire backup would also undo unrelated later edits.
@@ -110,8 +110,8 @@ The desktop extension reads only matching `ID.speed.json` and `ID.status.json` f
 
 ```sh
 curl -fsS http://127.0.0.1:18101/v1/models
-python3 examples/client.py muse-spark --stream
-python3 examples/client.py muse-spark "What is 3 plus 9?" --tokens 8
+python3 examples/client.py staccs-Muse-Spark-Open-816B-A42B-lecore-mlx --stream
+python3 examples/client.py staccs-Muse-Spark-Open-816B-A42B-lecore-mlx "What is 3 plus 9?" --tokens 8
 python3 examples/tool_roundtrip.py
 ```
 
@@ -143,4 +143,4 @@ Requests are serialized. The body limit is 1 MiB. Decoding is greedy. Images, au
 
 ### Qwen prints a command or raw tool markup
 
-A literal Python block containing `view` is text. It does not read a file. Qwen3-Coder and Flash Next use the native XML template, validate the requested name and arguments, and return a structured tool call for VS Code to run. Badger never executes Markdown examples. After updating and restarting the server, refresh with `./badger vscode qwen-coder` or `./badger vscode Jundot-Qwen3.8-Flash-Next-oQ4e-mtp`, and start a **new** Agent chat so earlier placeholders are not replayed. The server log should show a positive tools count. Turn on only the tools needed for the task. When no functions are supplied, attach the file directly.
+A literal Python block containing `view` is text. It does not read a file. Qwen3-Coder and Flash Next use the native XML template, validate the requested name and arguments, and return a structured tool call for VS Code to run. Badger never executes Markdown examples. After updating and restarting the server, refresh with `./badger vscode NexVeridian-Qwen3-Coder-Next-8bit` or `./badger vscode Jundot-Qwen3.8-Flash-Next-oQ4e-mtp`, and start a **new** Agent chat so earlier placeholders are not replayed. The server log should show a positive tools count. Turn on only the tools needed for the task. When no functions are supplied, attach the file directly.

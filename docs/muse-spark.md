@@ -4,11 +4,11 @@ Badger serves a local text model to a single client at a time. It discovers loca
 
 ## VS Code speed profile
 
-The [model manager](vscode.md#automatic-model-switching) uses the saved 110 GB Muse target on this Mac. Select **muse-spark (Badger)** and send a message. When reproducing this configuration, merge the following entry into `~/.config/badger-inference/manager.json` and restart the manager. Build the optional reader with `./native/muse/build` first.
+The [model manager](vscode.md#automatic-model-switching) uses the saved 110 GB Muse target on this Mac. Select **staccs-Muse-Spark-Open-816B-A42B-lecore-mlx (Badger)** and send a message. When reproducing this configuration, merge the following entry into `~/.config/badger-inference/manager.json` and restart the manager. Build the optional reader with `./native/muse/build` first.
 
 ```json
 {
-  "muse-spark": {
+  "staccs-Muse-Spark-Open-816B-A42B-lecore-mlx": {
     "args": ["--optimize", "auto", "--compact-agent", "--muse-draft", "6"],
     "env": {
       "BADGER_PROFILE": "1",
@@ -61,17 +61,17 @@ See [native paging and verified edits](../native/muse/README.md) for the C reade
 From the checkout, with the other inference engines unloaded, run the commands below. The verifier exits before the server loads.
 
 ```sh
-./badger plan muse-spark --ram-gb 100
-./badger verify muse-spark
-BADGER_PROFILE=1 ./badger serve muse-spark --ram-gb 100 --vscode
+./badger plan staccs-Muse-Spark-Open-816B-A42B-lecore-mlx --ram-gb 100
+./badger verify staccs-Muse-Spark-Open-816B-A42B-lecore-mlx
+BADGER_PROFILE=1 ./badger serve staccs-Muse-Spark-Open-816B-A42B-lecore-mlx --ram-gb 100 --vscode
 ```
 
-Search for **muse-spark (Badger)** in a new VS Code chat. Select **Ask** for a text benchmark. The provider offers 45,056 input tokens and 4,096 output tokens. The editor may ask for fewer. Agent prompts can include much larger tool definitions. Check progress from another terminal with `./badger status muse-spark`. Use `./badger set-ram muse-spark 80` to change the saved target to 80 GB while serving. Restore 100 with the same command. The target includes base and runtime allocations. Actual usage depends on pressure and temporary staging.
+Search for **staccs-Muse-Spark-Open-816B-A42B-lecore-mlx (Badger)** in a new VS Code chat. Select **Ask** for a text benchmark. The provider offers 45,056 input tokens and 4,096 output tokens. The editor may ask for fewer. Agent prompts can include much larger tool definitions. Check progress from another terminal with `./badger status staccs-Muse-Spark-Open-816B-A42B-lecore-mlx`. Use `./badger set-ram staccs-Muse-Spark-Open-816B-A42B-lecore-mlx 80` to change the saved target to 80 GB while serving. Restore 100 with the same command. The target includes base and runtime allocations. Actual usage depends on pressure and temporary staging.
 
 To restore the previous NumPy pager, stop the server before starting the control.
 
 ```sh
-BADGER_METAL_ROWS=0 BADGER_PROFILE=1 ./badger serve muse-spark --ram-gb 100
+BADGER_METAL_ROWS=0 BADGER_PROFILE=1 ./badger serve staccs-Muse-Spark-Open-816B-A42B-lecore-mlx --ram-gb 100
 ```
 
 ## File creation in VS Code
@@ -151,11 +151,11 @@ bench() {
   PYTHONPATH="$PWD" \
     "$PWD/.badger/venv/bin/python" examples/benchmark_stream.py "$@"
 }
-bench muse-spark --repeats 2 --tokens 28 \
+bench staccs-Muse-Spark-Open-816B-A42B-lecore-mlx --repeats 2 --tokens 28 \
   --prompt "Write a Swift function that returns the sum of two Int arguments. Return only the code."
-bench muse-spark --tokens 24 \
+bench staccs-Muse-Spark-Open-816B-A42B-lecore-mlx --tokens 24 \
   --prompt "Write a Swift function that reverses a string. Return only the code."
-bench muse-spark --tokens 48 --repeats 2 \
+bench staccs-Muse-Spark-Open-816B-A42B-lecore-mlx --tokens 48 --repeats 2 \
   --prompt "Write a Swift function that checks whether a string is a palindrome. Code only." \
   --prompt "Write a Python function that returns only the even integers in a list. Code only."
 ```

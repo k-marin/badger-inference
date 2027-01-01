@@ -20,7 +20,7 @@ def main():
         parser.error("Expected 2049..20480")
     check()
     mx.set_cache_limit(512 * 1024**2)
-    store = Store(path_of(profiles()["muse-spark"])).validate()
+    store = Store(path_of(profiles()["staccs-Muse-Spark-Open-816B-A42B-lecore-mlx"])).validate()
     cfg = store.cfg
     a = tower.ModelArgs.from_dict(cfg)
     a.num_hidden_layers = 2

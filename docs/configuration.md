@@ -41,7 +41,7 @@ Choose the alias by who supplied the weights. Use the same spelling in the CLI, 
 - **Badger conversions** use `OBadger-<model>-<precision>` for both the new folder and alias. Write `4bit` to match `8bit` and the existing MLX folder convention. Q4 is fine in prose. Keep any meaningful variant tags and replace the source precision. Record the source publisher, original checkpoint, conversion command and any mixed-precision exceptions alongside the results. Using Badger to serve or offload an unchanged download keeps the original publisher.
 - **Other locations** use `--alias Publisher-Checkpoint` when the publisher cannot be inferred. An `OBadger-` folder outside the oMLX library keeps its name. Other standalone folders retain the previous lowercase fallback. Preview the result with `--dry-run` and use `--alias` to resolve a collision or shorten a name over 96 characters while keeping the publisher and precision.
 
-Existing profiles, starter examples and historical benchmark names remain valid. The original `qwen-coder` profile points to `NexVeridian/Qwen3-Coder-Next-8bit`. The original `qwen-coder-fast` profile points to our 4-bit conversion of those weights. The two 78.9 GiB downloads have different publishers. The [Q8 comparison](../native/Badger-vs-oMLX.md) used NexVeridian on both engines. See the [conversion procedure](../native/README.md#fast-4-bit-profile) for the 4-bit variant.
+The CLI accepts `qwen-coder` and `muse-spark` as shortcuts for `NexVeridian-Qwen3-Coder-Next-8bit` and `staccs-Muse-Spark-Open-816B-A42B-lecore-mlx`. Explicitly configured aliases take precedence. The original `qwen-coder-fast` profile points to our 4-bit conversion of those weights. The two 78.9 GiB downloads have different publishers. The [Q8 comparison](../native/Badger-vs-oMLX.md) used NexVeridian on both engines. See the [conversion procedure](../native/README.md#fast-4-bit-profile) for the 4-bit variant.
 
 Use `./badger list --configured` to see the registered alias beside the source. Use `./badger profiles` for the full path. Avoid registering the same folder again.
 
@@ -87,13 +87,13 @@ Edit models.json to change paths, ports or token settings. Restart the affected 
 `--mode auto` controls placement. The optional [`--optimize auto`](automatic-optimization.md) additionally selects the compute path, reserves prompt staging space for hybrid startup, and tunes supported pagers. Use `--optimize off` for a reference comparison. Omitting the flag preserves the existing family defaults.
 
 ```sh
-./badger plan qwen-coder
-./badger plan qwen-coder --mode resident --ram-gb 100
-./badger plan muse-spark --mode hybrid --ram-gb 100
-./badger run qwen-coder "What is 6 times 7?" --mode auto --ram-gb 24 --tokens 16
+./badger plan NexVeridian-Qwen3-Coder-Next-8bit
+./badger plan NexVeridian-Qwen3-Coder-Next-8bit --mode resident --ram-gb 100
+./badger plan staccs-Muse-Spark-Open-816B-A42B-lecore-mlx --mode hybrid --ram-gb 100
+./badger run NexVeridian-Qwen3-Coder-Next-8bit "What is 6 times 7?" --mode auto --ram-gb 24 --tokens 16
 ```
 
-`plan` reads headers by default. Adding `--probe-io` to an optimized hybrid plan also reads a bounded sample of expert rows. `plan`, `run` and `serve` accept the same mode and RAM overrides. Command flags take precedence over the profile for one invocation. The mode stays fixed until restart. `./badger set-ram muse-spark 80` saves a new target. A running hybrid server picks up a changed value and adjusts its cache. Resident servers apply it on restart.
+`plan` reads headers by default. Adding `--probe-io` to an optimized hybrid plan also reads a bounded sample of expert rows. `plan`, `run` and `serve` accept the same mode and RAM overrides. Command flags take precedence over the profile for one invocation. The mode stays fixed until restart. `./badger set-ram staccs-Muse-Spark-Open-816B-A42B-lecore-mlx 80` saves a new target. A running hybrid server picks up a changed value and adjusts its cache. Resident servers apply it on restart.
 
 | Mode | Startup behavior |
 |---|---|

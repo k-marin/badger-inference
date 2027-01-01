@@ -34,7 +34,7 @@ def main():
     parser.add_argument("--case", choices=CASES, default="filtered")
     args = parser.parse_args()
     source = CASES[args.case]
-    alias = "muse-spark"
+    alias = "staccs-Muse-Spark-Open-816B-A42B-lecore-mlx"
     base = Path(os.environ.get("BADGER_HOME", "~/.config/badger-inference")).expanduser()
     profile = json.loads((base / "models.json").read_text())[alias]
     tok = Tokenizer.from_file(str(Path(profile["path"]).expanduser() / "tokenizer.json"))

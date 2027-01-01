@@ -9,16 +9,16 @@ For Flash Next Q4, use [`--preset normal`, `fast` or `fastest`](flash-presets.md
 ```sh
 # From the repository root
 ./badger list --by-size
-./badger plan muse-spark --ram-gb 100 --optimize auto
-./badger serve muse-spark --ram-gb 100 --optimize auto --vscode
+./badger plan staccs-Muse-Spark-Open-816B-A42B-lecore-mlx --ram-gb 100 --optimize auto
+./badger serve staccs-Muse-Spark-Open-816B-A42B-lecore-mlx --ram-gb 100 --optimize auto --vscode
 ```
 
-Use one engine at a time. Wait for **Badger ready**, then select **muse-spark (Badger)** in VS Code Ask. Stop the server with Control-C before starting another. A plan made with a server running sees the memory available for a second load.
+Use one engine at a time. Wait for **Badger ready**, then select **staccs-Muse-Spark-Open-816B-A42B-lecore-mlx (Badger)** in VS Code Ask. Stop the server with Control-C before starting another. A plan made with a server running sees the memory available for a second load.
 
 ## Before choosing a larger Q4 checkpoint
 
 ```sh
-./badger plan muse-spark --ram-gb 100 --estimate-q4
+./badger plan staccs-Muse-Spark-Open-816B-A42B-lecore-mlx --ram-gb 100 --estimate-q4
 ./badger plan deepseek-v4 --ram-gb 100 --estimate-q4
 ```
 

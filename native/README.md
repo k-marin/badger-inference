@@ -16,10 +16,10 @@ For VS Code, start the server from the repository root after building. Stop any 
 
 ```sh
 # From the repository root
-./badger serve qwen-coder --swift --vscode
+./badger serve NexVeridian-Qwen3-Coder-Next-8bit --swift --vscode
 ```
 
-Keep it running. Choose **qwen-coder (Badger)** in a new VS Code chat. From another terminal, run `./badger status qwen-coder` to check for `Engine Swift fused`. The worker keeps up to six bounded prompt checkpoints in RAM. It copies the attention and recurrent state only for exactly matching token prefixes. Restarting clears this cache. Long Agent prompts can take several seconds before streaming begins. Badger validates tool calls and the client controls execution. To switch back, stop this server with Ctrl-C and omit `--swift` when starting it again.
+Keep it running. Choose **NexVeridian-Qwen3-Coder-Next-8bit (Badger)** in a new VS Code chat. From another terminal, run `./badger status NexVeridian-Qwen3-Coder-Next-8bit` to check for `Engine Swift fused`. The worker keeps up to six bounded prompt checkpoints in RAM. It copies the attention and recurrent state only for exactly matching token prefixes. Restarting clears this cache. Long Agent prompts can take several seconds before streaming begins. Badger validates tool calls and the client controls execution. To switch back, stop this server with Ctrl-C and omit `--swift` when starting it again.
 
 See [the local oMLX comparison](Badger-vs-oMLX.md) for streaming timings and reproduction steps.
 
@@ -39,7 +39,7 @@ Run from the Badger repository root with the selected server stopped.
 ```sh
 native/build
 native/bench qwen-coder-fast --compare-metal --tokens 128 --repeats 8
-native/bench qwen-coder --compare-metal --tokens 128 --repeats 8
+native/bench NexVeridian-Qwen3-Coder-Next-8bit --compare-metal --tokens 128 --repeats 8
 ```
 
 The benchmark compares all 22,528 first-layer projection values on a deterministic
@@ -53,7 +53,7 @@ For an individual run set `BADGER_SWIFT_METAL_ROWS` to 2, 4 or 8. Zero or unset
 uses the built-in kernel. For example, from the repository root run
 
 ```sh
-BADGER_SWIFT_METAL_ROWS=2 ./badger serve qwen-coder --swift --vscode
+BADGER_SWIFT_METAL_ROWS=2 ./badger serve NexVeridian-Qwen3-Coder-Next-8bit --swift --vscode
 ```
 
 ### M5 Max results, 31 December 2026
@@ -66,7 +66,7 @@ checkpoint's baseline token IDs.
 | Checkpoint | Built-in | 2 rows | 4 rows | 8 rows |
 | --- | ---: | ---: | ---: | ---: |
 | qwen-coder-fast Q4 | 149.85 | 149.74 | 149.84 | 149.33 |
-| qwen-coder Q8 | 102.67 | 103.12 | 102.57 | 101.36 |
+| NexVeridian-Qwen3-Coder-Next-8bit Q8 | 102.67 | 103.12 | 102.57 | 101.36 |
 
 Q8 with two rows won four of eight rounds against the built-in kernel.
 Its median within-round change was −0.05%. The difference between the two
@@ -80,10 +80,10 @@ Use this when the prompt contains source code and the answer will include substa
 
 ```sh
 # From the repository root
-./badger serve qwen-coder --swift --lookup 96 --vscode
+./badger serve NexVeridian-Qwen3-Coder-Next-8bit --swift --lookup 96 --vscode
 ```
 
-Select **qwen-coder (Badger)** in VS Code. Start only one resident Qwen profile at a time. Omit `--lookup` for standard decoding. The flag accepts 0 through 256. The request field `badger_lookup` overrides the server setting, including 0 to disable verification. A larger block amortizes more weight reads when text stays the same and costs more to replay after a mismatch.
+Select **NexVeridian-Qwen3-Coder-Next-8bit (Badger)** in VS Code. Start only one resident Qwen profile at a time. Omit `--lookup` for standard decoding. The flag accepts 0 through 256. The request field `badger_lookup` overrides the server setting, including 0 to disable verification. A larger block amortizes more weight reads when text stays the same and costs more to replay after a mismatch.
 
 After a ten-token suffix matches the current prompt, the next greedy token must also agree. Swift verifies a block with a causal Q8 forward pass on copied attention and recurrent state. Only matching proposals are emitted. A mismatch discards the trial state and replays the accepted inputs. The server never retrieves an earlier answer. Ordinary single-token decoding handles unmatched text. As with other batch shapes, floating-point rounding can affect near-tied logits, so exact output equivalence is workload dependent.
 
@@ -122,7 +122,7 @@ Start this profile from the repository root after building. Keep just one Qwen s
 ./badger serve qwen-coder-fast --swift --vscode
 ```
 
-Select **qwen-coder-fast (Badger)**. Use Ctrl-C in the serving terminal to release the model before starting `./badger serve qwen-coder --swift --vscode` for the original 8-bit version. The 4-bit profile uses a 64 GB planning target. The 44.84 GB checkpoint needs an estimated 52.19 GB at startup.
+Select **qwen-coder-fast (Badger)**. Use Ctrl-C in the serving terminal to release the model before starting `./badger serve NexVeridian-Qwen3-Coder-Next-8bit --swift --vscode` for the original 8-bit version. The 4-bit profile uses a 64 GB planning target. The 44.84 GB checkpoint needs an estimated 52.19 GB at startup.
 
 For new conversions, use the [Badger naming convention](../docs/configuration.md#model-naming-and-provenance). Our original source was `NexVeridian/Qwen3-Coder-Next-8bit`. The new folder and alias are both `OBadger-Qwen3-Coder-Next-4bit`. The existing local alias remains `qwen-coder-fast`.
 
@@ -157,8 +157,8 @@ The previous Badger 8-bit run on this suite reached 105.12 tokens/s. The precisi
 Stop the Qwen server before running the CLI. The launcher checks the selected server's status and requires a resident plan. Close other large models for comparable measurements. The benchmark never stops or starts a server.
 
 ```sh
-./bench qwen-coder --generate --prompt 'Write a Swift function to reverse a string.' --tokens 128
-./bench qwen-coder --tokens 64 --repeats 5
+./bench NexVeridian-Qwen3-Coder-Next-8bit --generate --prompt 'Write a Swift function to reverse a string.' --tokens 128
+./bench NexVeridian-Qwen3-Coder-Next-8bit --tokens 64 --repeats 5
 ```
 
 Use an absolute path with `--output` to save raw timings and input and output token IDs in a new JSON file. Token IDs can reveal prompt contents. The streaming command loads the model once per invocation and stops at EOS or its token limit. It supports text prompts of up to 2,048 tokens and 2–512 output steps. No tools, vision or SSD paging are enabled here.

@@ -13,13 +13,13 @@ Unload other engines before starting a verifier or the server. Building the opti
 ```sh
 ./native/muse/build
 ./test
-./badger verify muse-spark
+./badger verify staccs-Muse-Spark-Open-816B-A42B-lecore-mlx
 export PYTHONPATH="$PWD"
 "$PWD/.badger/venv/bin/python" -B native/muse/verify_pair.py
-BADGER_PROFILE=1 ./badger serve muse-spark --ram-gb 100 --muse-draft 6 --vscode
+BADGER_PROFILE=1 ./badger serve staccs-Muse-Spark-Open-816B-A42B-lecore-mlx --ram-gb 100 --muse-draft 6 --vscode
 ```
 
-Choose **muse-spark (Badger)** in VS Code Ask. Keep the same chat for follow-ups. To reproduce the measurements, start with an idle fresh server for each suite. Run the [seven requests](../../docs/muse-spark.md#reproduce-on-any-configured-text-alias) in a second terminal. Then run the checked edit series below. Use the same input order, memory setting, server lifetime and background workload when comparing versions.
+Choose **staccs-Muse-Spark-Open-816B-A42B-lecore-mlx (Badger)** in VS Code Ask. Keep the same chat for follow-ups. To reproduce the measurements, start with an idle fresh server for each suite. Run the [seven requests](../../docs/muse-spark.md#reproduce-on-any-configured-text-alias) in a second terminal. Then run the checked edit series below. Use the same input order, memory setting, server lifetime and background workload when comparing versions.
 
 ```sh
 export PYTHONPATH="$PWD"

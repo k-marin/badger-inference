@@ -6,7 +6,7 @@ import os
 from pathlib import Path
 
 home = Path(os.environ.get("BADGER_HOME", "~/.config/badger-inference")).expanduser()
-model = "muse-spark"
+model = "staccs-Muse-Spark-Open-816B-A42B-lecore-mlx"
 port = json.loads((home / "models.json").read_text())[model]["port"]
 key = (home / (model + ".key")).read_text().strip()
 paths = {"/workspace/" + name + ".txt" for name in ("red", "green", "blue")}

@@ -6,7 +6,7 @@ The first investigation used Qwen4-35B-A3B-oQ8e-mtp. Its tiktoken.model stores B
 
 The Qwen4 embedding and output matrices map 248,320 rows to 2,048 features. The checkpoint also has a separate n-gram table split into 128 parts. Its SSD setting is specific to that table. Badger's current expert paging addresses a different storage problem. Qwen4 is not the Qwen3-Coder-Next model tested below.
 
-The earlier omlx-refresh utility compared the authenticated oMLX /v1/models endpoint with VS Code's saved provider list. Badger has its own registration command because its servers are separate from oMLX discovery. The existing omlx-refresh and muse-spark commands remain independent.
+The earlier omlx-refresh utility compared the authenticated oMLX /v1/models endpoint with VS Code's saved provider list. Badger has its own registration command because its servers are separate from oMLX discovery. The existing omlx-refresh and staccs-Muse-Spark-Open-816B-A42B-lecore-mlx commands remain independent.
 
 ## Muse Spark on the 128 GiB M5 Max
 
@@ -62,7 +62,7 @@ A separate VS Code settings fixture verified registration, authentication (401 w
 
 ## Reproduce
 
-From the checkout, use `./test` for offline tests, `./badger verify muse-spark` for the first bank, and `./badger verify qwen-coder` for the other layout. For the two-layer comparison, run the script with a Metal-capable interpreter. Stop large servers first to reduce contention.
+From the checkout, use `./test` for offline tests, `./badger verify staccs-Muse-Spark-Open-816B-A42B-lecore-mlx` for the first bank, and `./badger verify NexVeridian-Qwen3-Coder-Next-8bit` for the other layout. For the two-layer comparison, run the script with a Metal-capable interpreter. Stop large servers first to reduce contention.
 
 ```sh
 PYTHONPATH="$PWD" \

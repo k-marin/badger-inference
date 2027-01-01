@@ -14,7 +14,7 @@ a = argparse.ArgumentParser()
 a.add_argument("engine", choices=["omlx", "swift"])
 a.add_argument("output", type=Path)
 a.add_argument("--long", action="store_true")
-a.add_argument("--alias", default="qwen-coder")
+a.add_argument("--alias", default="NexVeridian-Qwen3-Coder-Next-8bit")
 a.add_argument("--lookup", type=int, default=0, choices=range(257), metavar="0..256")
 a.add_argument("--edits", action="store_true")
 a.add_argument(

@@ -79,7 +79,7 @@ Run the test with other models unloaded and the Muse server stopped. It resets e
 
 ```sh
 ./test
-./badger verify muse-spark
+./badger verify staccs-Muse-Spark-Open-816B-A42B-lecore-mlx
 export PYTHONPATH="$PWD"
 "$PWD/.badger/venv/bin/python" -B native/muse/verify_prefill.py
 "$PWD/.badger/venv/bin/python" -B native/muse/verify_prefill.py --staged-first
@@ -90,15 +90,15 @@ export PYTHONPATH="$PWD"
 Start a fresh server with the native reader built. Use one client at a time.
 
 ```sh
-BADGER_PROFILE=1 ./badger serve muse-spark --ram-gb 100 --muse-draft 6 --vscode
+BADGER_PROFILE=1 ./badger serve staccs-Muse-Spark-Open-816B-A42B-lecore-mlx --ram-gb 100 --muse-draft 6 --vscode
 ```
 
 In another terminal, run the [seven requests](../../docs/muse-spark.md#reproduce-on-any-configured-text-alias) first. Keep the same shell and server for the following commands. Add `--show` to each benchmark command to compare generated text.
 
 ```sh
-bench muse-spark --show --tokens 104 \
+bench staccs-Muse-Spark-Open-816B-A42B-lecore-mlx --show --tokens 104 \
   --prompt 'Implement a JavaScript todo list in a single HTML file. Return only HTML.'
-bench muse-spark --show --tokens 84 \
+bench staccs-Muse-Spark-Open-816B-A42B-lecore-mlx --show --tokens 84 \
   --prompt 'Write a Swift function to return the first non-repeated character of a string. Include an example. Code only.'
 export PYTHONPATH="$PWD"
 for pass in 1 2
@@ -107,7 +107,7 @@ do
 done
 ```
 
-Choose **muse-spark (Badger)** in VS Code Ask and start a new chat. Send the following prompt.
+Choose **staccs-Muse-Spark-Open-816B-A42B-lecore-mlx (Badger)** in VS Code Ask and start a new chat. Send the following prompt.
 
 ```text
 Return only the complete Python function below with the requested change, no Markdown.

@@ -10,7 +10,7 @@ from tokenizers import Tokenizer
 
 a = argparse.ArgumentParser()
 a.add_argument("output", type=Path)
-a.add_argument("--alias", default="qwen-coder")
+a.add_argument("--alias", default="NexVeridian-Qwen3-Coder-Next-8bit")
 a.add_argument("--repeats", type=int, default=3)
 a.add_argument("--controls", action="store_true")
 

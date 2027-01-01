@@ -86,7 +86,7 @@ def summarize(name, runs, ref):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("alias", nargs="?", default="qwen-coder")
+    parser.add_argument("alias", nargs="?", default="NexVeridian-Qwen3-Coder-Next-8bit")
     parser.add_argument("--tokens", type=int, default=64)
     parser.add_argument("--repeats", type=int, default=5)
     parser.add_argument(

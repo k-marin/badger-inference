@@ -16,9 +16,18 @@ OMLX_ROOT = (Path.home() / ".omlx/models").resolve()
 FLASH_Q4 = "Jundot-Qwen3.8-Flash-Next-oQ4e-mtp"
 
 
+LEGACY_ALIASES = {
+    "flash-next": FLASH_Q4,
+    "qwen-coder": "NexVeridian-Qwen3-Coder-Next-8bit",
+    "muse-spark": "staccs-Muse-Spark-Open-816B-A42B-lecore-mlx",
+}
+
+
 def resolve_alias(name, available):
-    if name == "flash-next" and name not in available and FLASH_Q4 in available:
-        return FLASH_Q4
+    if isinstance(name, str) and name not in available:
+        target = LEGACY_ALIASES.get(name)
+        if target and target in available:
+            return target
     return name
 
 
@@ -103,8 +112,10 @@ def discover(root=None):
 
 
 def resolve(value):
-    if value in profiles():
-        return path_of(profiles()[value])
+    data = profiles()
+    value = resolve_alias(value, data)
+    if value in data:
+        return path_of(data[value])
     p = Path(value).expanduser()
     if p.is_dir():
         return p.resolve()

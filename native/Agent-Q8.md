@@ -12,10 +12,10 @@ The task was `create todo app html js`. The final Badger configuration completed
 After building the current Swift worker, stop any previous server for this alias and unload the Qwen checkpoint from oMLX. From the Badger repository root run
 
 ```sh
-./badger serve qwen-coder --swift --compact-agent --vscode
+./badger serve NexVeridian-Qwen3-Coder-Next-8bit --swift --compact-agent --vscode
 ```
 
-Select **qwen-coder (Badger)** in Agent mode. Omit `--compact-agent` to use ordinary tool guidance. The measured configuration leaves speculative lookup disabled. The optional `--lookup 96` is useful for editing long passages already in the prompt.
+Select **NexVeridian-Qwen3-Coder-Next-8bit (Badger)** in Agent mode. Omit `--compact-agent` to use ordinary tool guidance. The measured configuration leaves speculative lookup disabled. The optional `--lookup 96` is useful for editing long passages already in the prompt.
 
 ## What changed
 

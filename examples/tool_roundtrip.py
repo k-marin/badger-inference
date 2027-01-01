@@ -7,7 +7,7 @@ import os
 from pathlib import Path
 
 parser = argparse.ArgumentParser()
-parser.add_argument("alias", nargs="?", default="muse-spark")
+parser.add_argument("alias", nargs="?", default="staccs-Muse-Spark-Open-816B-A42B-lecore-mlx")
 alias = parser.parse_args().alias
 home = Path(os.environ.get("BADGER_HOME", "~/.config/badger-inference")).expanduser()
 port = json.loads((home / "models.json").read_text())[alias]["port"]
