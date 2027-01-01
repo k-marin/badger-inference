@@ -25,7 +25,7 @@ def kernel(path, name):
 
 
 def check(before, after):
-    print("rows packed original_us staged_us (compact for 4+ rows, excludes replay)")
+    print("rows packed original_us staged_us (compact for 2+ rows, excludes replay)")
     mx.random.seed(128)
     ks, dk, dv, hk, hv = 4, 128, 128, 16, 48
     c = 2 * hk * dk + hv * dv
@@ -95,8 +95,9 @@ def check(before, after):
             for j in range(5 if s > 1 else 3):
                 if not mx.array_equal(a[j].view(mx.uint16), full[j].view(mx.uint16)).item():
                     raise AssertionError(("full", s, pack, j))
-            b = run(1, s >= 4)
-            if s >= 4:
+            compact = s >= 2
+            b = run(1, compact)
+            if compact:
                 for kept in range(1, s):
                     restored = replay(
                         inputs=[inputs[8], b[4]],
@@ -112,14 +113,14 @@ def check(before, after):
                         raise AssertionError(
                             (s, pack, kept, mx.max(mx.abs(a[4][kept - 1] - restored)).item())
                         )
-            for j in range(4 if s >= 4 else 5 if s > 1 else 3):
+            for j in range(4 if compact else 5 if s > 1 else 3):
                 if not mx.array_equal(a[j].view(mx.uint16), b[j].view(mx.uint16)).item():
                     raise AssertionError((s, pack, j, mx.max(mx.abs(a[j] - b[j])).item()))
             times = [[], []]
             for trial in range(10):
                 for i in [trial % 2, 1 - trial % 2]:
                     start = time.perf_counter()
-                    mx.eval(*[run(i, i == 1 and s >= 4)[0] for _ in range(6)])
+                    mx.eval(*[run(i, i == 1 and compact)[0] for _ in range(6)])
                     times[i].append((time.perf_counter() - start) * 1e6 / 6)
             print(s, pack, *(round(statistics.median(x), 2) for x in times), flush=True)
 

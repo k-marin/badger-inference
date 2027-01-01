@@ -43,7 +43,7 @@ def check(benchmark):
         ref = dequant.astype(np.float16).reshape(-1, d).astype(np.float32)
         args = [mx.array(weights.view(np.uint32)), mx.array(scales), mx.array(offsets)]
         del weights
-        for s in range(3, 17):
+        for s in range(2, 17):
             x = rng.uniform(-1, 1, (s, d)).astype(np.float16)
             x[0] = 0
             inputs = [mx.array(x), *args]
@@ -51,7 +51,7 @@ def check(benchmark):
 
             def run(tensor=True):
                 return (kernel if tensor else baseline)(
-                    inputs=inputs, template=[*template, ("SKIP", 0)] if tensor else [("ACT", 0), ("T", mx.float16), *template],
+                    inputs=inputs, template=[*template, ("SKIP", 0), ("TAIL", 288)] if tensor else [("ACT", 0), ("T", mx.float16), *template],
                     grid=(n if tensor else 32*n, 1, 1), threadgroup=(64, 1, 1),
                     output_shapes=[(s, n)], output_dtypes=[mx.float16])[0]
 
@@ -62,21 +62,24 @@ def check(benchmark):
             np.testing.assert_allclose(values[:, rows], x.astype(np.float32) @ ref.T,
                                        rtol=0.001, atol=0.0001)
             if n == 248320:
-                # Both the common and high-ID tails must use the same
-                # source rows as the complete projection.
-                count = 65536 + 288
-                compact = kernel(inputs=inputs,
-                                 template=[("D", d), ("S", s), ("N", count), ("SKIP", n-count)],
-                                 grid=(count, 1, 1), threadgroup=(64, 1, 1),
-                                 output_shapes=[(s, count)], output_dtypes=[mx.float16])[0]
-                np.testing.assert_array_equal(np.asarray(compact),
-                                              np.concatenate((values[:, :65536], values[:, -288:]), axis=1))
+                # Each shortlist must read exactly the complete projection's
+                # leading rows and tail, including both boundary tiles.
+                for prefix, tail in ((65_536, 288), (95_744, 288), (65_536, 320),
+                                     (95_744, 320), (148_288, 320)):
+                    count = prefix + tail
+                    compact = kernel(inputs=inputs,
+                                     template=[("D", d), ("S", s), ("N", count), ("SKIP", n-count), ("TAIL", tail)],
+                                     grid=(count, 1, 1), threadgroup=(64, 1, 1),
+                                     output_shapes=[(s, count)], output_dtypes=[mx.float16])[0]
+                    expected = np.concatenate((values[:, :prefix], values[:, -tail:]), axis=1)
+                    np.testing.assert_array_equal(np.asarray(compact).view(np.uint16),
+                                                  expected.view(np.uint16), err_msg=f"{prefix=} {s=}")
             if benchmark and n > 96:
                 repeats = 3 if n > 200000 else 24
                 before = timing(lambda: run(False), repeats)
                 after = timing(run, repeats)
                 print(f"{d=} {n=} {s=} baseline {before:.4f} ms, tensor {after:.4f} ms")
-        print(f"Passed M5 affine Q8 projection D={d} N={n} widths 3 through 16")
+        print(f"Passed M5 affine Q8 projection D={d} N={n} widths 2 through 16")
 
 
 if __name__ == "__main__":

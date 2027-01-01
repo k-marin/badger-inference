@@ -8,10 +8,71 @@ source = Path(__file__).with_name("main.swift").read_text()
 controller = source[source.index("struct FlashDepth"):source.index("private let adaptive =")]
 controller += source[source.index("struct FlashCopy"):source.index("private let copyEnabled")]
 draft = Path(__file__).with_name("DFlash2.swift").read_text()
-controller = "import Foundation\n" + controller + "struct Width {\n" + draft[
-    draft.index("  struct Schedule"):draft.index("  // One SIMD group")
+controller = "import Foundation\n" + controller + "struct DFlash2 {\n" + draft[
+    draft.index("  struct Schedule"):draft.index("  private static let stripe")
 ] + "}\n"
+controller += Path(__file__).with_name("TreeCost.swift").read_text()
 checks = """
+var latency = FlashCycleBudget(target: 21)
+precondition(latency.limit(0) == 0 && latency.limit(7) == 2)
+for _ in 0..<20 { latency.record(depth: 1, ms: 32) }
+precondition(latency.limit(7) == 1)
+latency.record(depth: 1, ms: .nan)
+// Repay the bounded debt from overload before testing steady state.
+for _ in 0..<6 {
+    precondition(latency.limit(7) == 1)
+    latency.record(depth: 1, ms: 20)
+}
+precondition(latency.limit(7) == 2)
+var total = 0.0
+for _ in 0..<100 {
+    let depth = latency.limit(7)
+    let ms = 18.0 + Double(depth) * 2
+    total += ms
+    latency.record(depth: depth, ms: ms)
+}
+precondition(total == 2100)
+for _ in 0..<20 { latency.record(depth: latency.limit(7), ms: 12) }
+precondition(latency.limit(7) == 7 && latency.limit(2) == 2)
+latency.record(depth: 7, ms: 900)
+precondition(latency.limit(7) == 6)
+print("Cycle budget convergence, confidence cap, saturation and outlier checks passed")
+
+var vocabulary = DFlash2.Vocabulary(wideBase: false)
+vocabulary.record([65_535,248_000])
+precondition(vocabulary.prefix == 65_536)
+vocabulary.record([65_536,95_743])
+precondition(vocabulary.prefix == 95_744)
+vocabulary.record([95_744])
+precondition(vocabulary.prefix == 148_288)
+vocabulary.record([148_288])
+precondition(vocabulary.prefix == 248_320)
+vocabulary.record([95_744])
+vocabulary.record(Array(repeating: 0, count: 62)[...])
+precondition(vocabulary.prefix == 248_320)
+vocabulary.record([1])
+precondition(vocabulary.prefix == 148_288)
+vocabulary.record([1])
+precondition(vocabulary.prefix == 65_536)
+precondition(DFlash2.Vocabulary(wideBase: true).prefix == 95_744)
+print("Draft vocabulary boundary and 64-token expiry checks passed")
+var tuner = FlashTuner()
+for cap in 2...16 {
+    precondition(FlashTuner.widths(upTo: cap).last == cap)
+    precondition(tuner.choose(upTo: cap) <= cap)
+}
+tuner.record(rows: 0, kept: 0, ms: 1)
+tuner.record(rows: 6, kept: 8, ms: 2)
+tuner.record(rows: 7, kept: 5, ms: .nan)
+precondition(tuner.completed == 0)
+for w in FlashTuner.widths(upTo: 8) {
+    tuner.record(rows: w, kept: 1, ms: 10000) // cold compile
+    for _ in 0..<4 { tuner.record(rows: w, kept: 4, ms: w == 6 ? 18 : 30) }
+}
+precondition(tuner.choose(upTo: 8) == 6)
+precondition(tuner.choose(upTo: 4) == 4)
+print("Row tuner caps, skipped warmup and measured rate selection passed")
+
 var packed = [Int32](repeating: 0, count: 71)
 packed[0...3] = [1, 2, 3, 4]
 packed[8] = 9000
@@ -46,15 +107,291 @@ for width in 8...16 {
     precondition(branches.allSatisfy { $0.common+$0.suffix.count <= 8 })
 }
 precondition(plan(7,budget: 16).count == 3)
-print("Tree selection, prefix rejection, stop handling and row bounds passed")
+var candidates = [Int32](repeating: 0, count: 71)
+candidates[0...3] = [1, 2, 3, 4]
+candidates[8] = 5100
+candidates[15] = 12
+candidates[22] = 4900
+for j in 1..<7 {
+    candidates[29+j] = Int32(12+j)
+    candidates[50+j] = 9800
+}
+func prune(_ limit: Int, _ budget: Int, _ stops: [Int] = []) -> [FlashFork] {
+    FlashFork.profitable(candidates, depth: 2, limit: limit, stops: stops,
+                         budget: budget, schedule: DFlash2.Schedule())
+}
+precondition(prune(7, 3).isEmpty)
+precondition(prune(7, 16, [12]).isEmpty)
+precondition(prune(7, 16, [13]).first?.suffix == [12])
+precondition(prune(2, 16).first?.suffix == [12,13])
+precondition(prune(7, 16)[0].suffix.count > 2)
+for limit in 2...7 {
+    for budget in 4...16 {
+        let paths = prune(limit,budget)
+        precondition(paths.reduce(3) { $0+$1.suffix.count } <= budget)
+        precondition(paths.allSatisfy { $0.common+$0.suffix.count <= limit+1 })
+    }
+}
+var ranked = candidates
+let schedule = DFlash2.Schedule()
+let columnSchedule = DFlash2.Schedule(columnCost: true)
+precondition(abs(columnSchedule.cost(3) - 29.18) < 1e-6)
+precondition(abs(columnSchedule.cost(8) - 38.38) < 1e-6)
+precondition(!FlashFork.rerank(&ranked, limit: 7, stops: [12], schedule: schedule))
+precondition(ranked == candidates)
+precondition(FlashFork.rerank(&ranked, limit: 7, stops: [], schedule: schedule))
+precondition(Array(ranked[1...7]) == [12,13,14,15,16,17,18])
+precondition(ranked[15] == 2 && ranked[30] == 3 && ranked[22] == 5100)
+precondition(ranked[23] == 0 && ranked[24] == 0)
+precondition(!FlashFork.rerank(&ranked, limit: 7, stops: [], schedule: schedule))
+print("Draft lookahead, alternative remapping and stop protection passed")
+do {
+    var pick = DFlash2.ConfidenceReranker()
+    var path = candidates
+    for depth in [0, 1, 8] {
+        pick.rerank(&path, depth: depth, stops: [])
+        precondition(path == candidates)
+    }
+    for stop in [2, 3, 12, 13] {
+        pick.rerank(&path, depth: 3, stops: [stop])
+        precondition(path == candidates)
+    }
+    path[30] = 248044
+    pick.rerank(&path, depth: 3, stops: [])
+    precondition(pick.changed == 0)
+    path = candidates
+    pick.rerank(&path, depth: 3, stops: [])
+    precondition(path[0...3] == [1,12,13,14] && path[8...10] == [4900,9800,9800])
+    precondition(path[4...7] == candidates[4...7] && path[11...] == candidates[11...])
+    pick.observe([0,12,13,99].dropFirst())
+    precondition(pick.changed == 1 && pick.reached == 1 && pick.wins == 1 && pick.losses == 0)
+
+    // Only the second candidate position is competitive. A miss before
+    // the divergence gives no label for the changed proposal.
+    var next = [Int32](repeating: 0, count: 71)
+    next[0...3] = [99,5,6,7]
+    next[8...10] = [9900,5200,1000]
+    next[16] = 15
+    next[23] = 4800
+    next[38] = 16
+    next[59] = 9700
+    path = next
+    pick.rerank(&path, depth: 3, stops: [])
+    precondition(path[0...3] == [99,5,15,16] && path[8...10] == [9900,4800,9700])
+    pick.observe([17])
+    precondition(pick.changed == 2 && pick.reached == 1)
+    path = next
+    path[0] = 17
+    pick.rerank(&path, depth: 3, stops: [])
+    pick.observe([5,6])
+    precondition(pick.reached == 2 && pick.losses == 1)
+
+    // A near tie alone does not justify a switch. A verified occurrence
+    // of the same pair followed by the runner-up can break that tie.
+    var repeatPick = DFlash2.ConfidenceReranker()
+    var close = candidates
+    close[0] = 6
+    repeatPick.rerank(&close, depth: 1, stops: [])
+    precondition(close[1] == 2)
+    repeatPick.observe([8,6,12,8,6])
+    var remote = close
+    remote[8] = 8300
+    remote[22] = 1700
+    repeatPick.rerank(&remote, depth: 1, stops: [])
+    precondition(remote[1] == 2)
+    repeatPick.rerank(&close, depth: 1, stops: [])
+    precondition(close[1] == 12 && close[8] == 4900)
+    repeatPick.observe([2,8,6])
+    var tied = candidates
+    tied[0] = 6
+    repeatPick.rerank(&tied, depth: 1, stops: [])
+    precondition(tied[1] == 2 && repeatPick.changed == 1)
+}
+print("Fixed-width confidence reranking, verified history and reached labels passed")
+candidates[22] = 100
+precondition(prune(7, 16).isEmpty)
+print("Tree selection, cost pruning, stop handling and row bounds passed")
+
+// Lattice rows contain a compact successor slot and its actual token ID.
+// Give the winner a weak continuation and its closest rival a strong one.
+var lattice = [Int32](repeating: 0, count: 1 + (1 + 6 * 16) * 8)
+lattice[0] = 42
+func addEdge(_ group: Int, _ index: Int, _ slot: Int32, _ token: Int32, _ score: Int32) {
+    let i = 1 + 8 * group + 2 * index
+    lattice[i] = (token << 4) | slot
+    lattice[i + 1] = score
+}
+addEdge(0, 0, 9, 101, 5100)
+addEdge(0, 1, 2, 102, 4900)
+addEdge(10, 0, 1, 111, 1000)
+addEdge(3, 0, 3, 112, 9900)
+addEdge(20, 0, 2, 113, 9800)
+func choose(_ budget: Int, _ limit: Int = 7, _ stops: [Int] = [], _ adaptive: Bool = false) -> FlashBestTree {
+    FlashBestTree.plan(lattice, limit: limit, budget: budget, adaptive: adaptive, stops: stops,
+                       schedule: DFlash2.Schedule())
+}
+var feedback = FlashTreeFeedback()
+feedback.observe(lattice, winners: [102,112,113][...])
+precondition(feedback.labels == 4)
+precondition(feedback.probability(4900, depth: 0, alt: true, prior: 0.4) > 0.4)
+precondition(feedback.probability(5100, depth: 0, alt: false, prior: 0.4) < 0.4)
+precondition(feedback.probability(9900, depth: 1, alt: false, prior: 0.4) > 0.4)
+feedback.observe(lattice, winners: [999,112,113][...])
+precondition(feedback.labels == 6)
+var learnedOdds = FlashTreeFeedback(ranked: true)
+func estimate(_ score: Int32, _ depth: Int) -> Double {
+    learnedOdds.probability(score, depth: depth, alt: false, prior: 0)
+}
+precondition(estimate(2000,0) > 0.2 && estimate(2000,0) > estimate(2000,5))
+precondition(estimate(0,0) == 0 && estimate(10000,0).isFinite)
+let initialHit = estimate(5100,0)
+for _ in 0..<32 { learnedOdds.observe(lattice, winners: [999,112,113][...]) }
+precondition(learnedOdds.labels == 64 && estimate(5100,0) < initialHit)
+precondition(FlashTreeFeedback(ranked: true).probability(5100, depth: 0, alt: false, prior: 0) == initialHit)
+var prices = FlashTreeCosts()
+func priced(_ width: Int, _ limit: Int = 7, _ stops: [Int] = []) -> FlashBestTree {
+    FlashBestTree.measured(lattice, limit: limit, budget: width, stops: stops,
+                           schedule: DFlash2.Schedule(), costs: prices)
+}
+for left in 1...8 {
+    let short = FlashBestTree.measured(lattice, limit: 7, budget: 16, stops: [],
+                                       schedule: DFlash2.Schedule(), costs: prices, remaining: left)
+    precondition(short.block.count <= max(2, left))
+    precondition(short.forks.allSatisfy { $0.common + $0.suffix.count <= left })
+}
+precondition(priced(4).forks.first?.suffix == [102,112])
+for width in 4...16 {
+    let choice = FlashBestTree.measured(lattice, limit: 7, budget: width, stops: [],
+                                        schedule: DFlash2.Schedule(), costs: prices,
+                                        feedback: FlashTreeFeedback(ranked: true))
+    precondition(choice.block.count + choice.forks.reduce(0) { $0 + $1.suffix.count } <= width)
+    precondition(choice.forks.first?.suffix.prefix(2) == [102,112])
+}
+precondition(priced(5).forks.first?.suffix == [102,112,113])
+precondition(priced(5, 1).forks.isEmpty && priced(5, 7, [102]).forks.isEmpty)
+let startPrice = prices.cost(rows: 4, fork: false)
+prices.record(rows: 0, fork: true, ms: 2)
+prices.record(rows: 4, fork: true, ms: .nan)
+prices.record(rows: 4, fork: true, ms: 10000)
+precondition(prices.observations == 0)
+for _ in 0..<40 {
+    for n in 3...5 { prices.record(rows: n, fork: true, ms: 100) }
+}
+precondition(prices.cost(rows: 4, fork: false) == startPrice && priced(5).forks.isEmpty)
+prices = FlashTreeCosts()
+let joint = choose(4)
+precondition(joint.block == [42,101] && joint.forks.count == 1)
+precondition(joint.forks[0].common == 1 && joint.forks[0].suffix == [102,112])
+precondition(choose(5).forks[0].suffix == [102,112,113])
+precondition(choose(8, 1).block == [42,101] && choose(8, 1).forks.isEmpty)
+precondition(choose(8, 7, [102]).forks.isEmpty)
+precondition(choose(8, 7, [112]).forks[0].suffix == [102])
+var learned = DFlash2.Schedule()
+let beforeSibling = learned.chance(4900, depth: 0)
+let beforeTail = learned.chance(9900, depth: 1)
+precondition(joint.learn(&learned, primary: 0, selected: nil, kept: 1) == 1)
+precondition(learned.chance(4900, depth: 0) < beforeSibling)
+precondition(learned.chance(9900, depth: 1) == beforeTail)
+precondition(joint.learn(&learned, primary: 0, selected: 0, kept: 3) == 2)
+precondition(learned.chance(9900, depth: 1) > beforeTail)
+addEdge(0, 0, 9, 101, 2700)
+addEdge(0, 1, 2, 102, 2600)
+addEdge(0, 2, 6, 103, 2400)
+addEdge(0, 3, 7, 104, 2300)
+addEdge(3, 0, 3, 112, 1000)
+let siblings = choose(5)
+precondition(siblings.forks.map { $0.suffix } == [[102],[103],[104]])
+precondition(siblings.forks.filter { $0.selected([104], block: siblings.block) }.count == 1)
+for group in 1...96 {
+    for rank in 0..<4 {
+        addEdge(group, rank, Int32(rank), Int32(1000 + group*4 + rank), Int32(4000 - rank*1000))
+    }
+}
+for width in 4...16 {
+    for depth in 1...7 {
+        for adaptive in [true,false] {
+            let measuredTree = priced(width, depth)
+            precondition(measuredTree.forks.count <= 3 && measuredTree.block.count >= 2)
+            precondition(measuredTree.block.count + measuredTree.forks.reduce(0) { $0 + $1.suffix.count } <= width)
+            for (i, b) in measuredTree.forks.enumerated() {
+                precondition(b.common < measuredTree.block.count && b.common + b.suffix.count <= depth + 1)
+                precondition(measuredTree.forkScores[i].count == b.suffix.count)
+            }
+            let tree = choose(width, depth, [], adaptive)
+            let used = tree.forks.reduce(tree.block.count) { $0 + $1.suffix.count }
+            precondition(used <= width && tree.forks.count <= 3)
+            precondition(tree.block.count <= depth+1 && tree.block.count == tree.scores.count+1)
+            for (i, branch) in tree.forks.enumerated() {
+                precondition(branch.common > 0 && branch.common < tree.block.count)
+                precondition(branch.common + branch.suffix.count <= depth+1)
+                precondition(branch.suffix.count == tree.forkScores[i].count)
+            }
+        }
+    }
+}
+print("Best-first row replacement, sibling labels, conditional continuations and width bounds passed")
 
 for limit in 1...7 {
-    precondition(Width.depth(ArraySlice(repeating: 10000, count: 7), limit: limit) == limit)
-    precondition(Width.depth(ArraySlice(repeating: 0, count: 7), limit: limit) == min(limit, 2))
+    precondition(DFlash2.depth(ArraySlice(repeating: 10000, count: 7), limit: limit) == limit)
+    precondition(DFlash2.depth(ArraySlice(repeating: 0, count: 7), limit: limit) == min(limit, 2))
 }
-precondition(Width.depth([10000,10000,10000,0,10000,10000,10000], limit: 7) == 3)
+precondition(DFlash2.depth([10000,10000,10000,0,10000,10000,10000], limit: 7) == 3)
 
-var fit = Width.Schedule()
+let initial = DFlash2.Schedule()
+let strong = [Int32](repeating: 10000, count: 8).dropFirst()
+func trimmed(_ scores: ArraySlice<Int32>, _ remaining: Int = 8,
+             _ stops: [Int] = [], _ limit: Int = 7) -> Int {
+    DFlash2.trimmedDepth(scores, path: [90,1,2,3,4,5,6,7], limit: limit,
+                         remaining: remaining, stops: stops, schedule: initial)
+}
+for limit in 0...7 {
+    for remaining in 1...9 {
+        precondition(trimmed(strong, remaining, [90], limit) == min(limit, remaining-1))
+    }
+}
+precondition(trimmed(strong, 8, [1]) == 0)
+precondition(trimmed(strong, 8, [6,4]) == 3)
+precondition(trimmed(strong, 3, [6,4]) == 2)
+precondition(trimmed(strong.prefix(3)) == 3)
+precondition(trimmed([10000,1000,1000,0,0,0,0,0].dropFirst()) == 1)
+precondition(trimmed([5000,3000,0,0,0,0,0]) == 2)
+print("Draft trimming, request bounds and stop handling passed")
+var budget = DFlash2.ExpertBudget()
+for limit in 0...7 {
+    let good = ArraySlice<Int32>(repeating: 10000, count: 7)
+    let bad = ArraySlice<Int32>(repeating: 0, count: 7)
+    precondition(budget.depth(good, limit: limit, schedule: initial) == limit)
+    precondition(budget.depth(bad, limit: limit, schedule: initial) == min(limit, 2))
+}
+let edge: ArraySlice<Int32> = [10000,10000,5500,0,10000,10000,10000]
+precondition(budget.depth(edge, limit: 7, schedule: initial) == 3)
+for _ in 0..<80 { budget.record(depth: 7, kept: 8, schedule: initial) }
+precondition(budget.depth(edge, limit: 7, schedule: initial) == 2)
+for _ in 0..<80 { budget.record(depth: 2, kept: 1, schedule: initial) }
+precondition(budget.depth(edge, limit: 7, schedule: initial) == 3)
+precondition(budget.depth(edge.prefix(1), limit: 7, schedule: initial) == 1)
+// Every prefix still passes through the ordinary depth cap. Test
+// nonzero slice offsets too, matching the selector's packed output.
+for code in 0..<2187 {
+    var n = code
+    var values: [Int32] = [123]
+    for _ in 0..<7 {
+        values.append([1000,5500,9900][n % 3])
+        n /= 3
+    }
+    let scores = values.dropFirst()
+    let original = DFlash2.depth(scores, limit: 7, schedule: initial)
+    let cut = budget.depth(scores, limit: 7, schedule: initial)
+    precondition((2...original).contains(cut))
+    for cap in 1...7 {
+        let bounded = budget.depth(scores, limit: cap, schedule: initial)
+        precondition(bounded <= cap && bounded >= min(2, cap))
+        precondition(bounded <= DFlash2.depth(scores, limit: cap, schedule: initial))
+    }
+}
+print("Expert budget bounds, marginal cost, backoff and recovery passed")
+
+var fit = DFlash2.Schedule()
 let low = fit.probability(3000)
 let high = fit.probability(9000)
 let unseen = fit.probability(7000)
@@ -65,7 +402,7 @@ for _ in 0..<64 {
 precondition(fit.probability(3000) > low && fit.probability(9000) < high)
 precondition(fit.probability(7000) == unseen)
 precondition(fit.slope > 3 && fit.overhead > 0)
-var calibrated = Width.Schedule()
+var calibrated = DFlash2.Schedule()
 let prior = calibrated.cost(8)
 calibrated.record(rows: 8, scores: [8000,8000,8000], accepted: 1, ms: 9999)
 precondition(calibrated.cost(8) == prior)

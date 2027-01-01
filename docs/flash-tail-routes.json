@@ -1,0 +1,236 @@
+{
+  "control": {
+    "totals": {
+      "layers": 12624,
+      "unique": 413702,
+      "groups": 465348,
+      "singles": 292054,
+      "pairs": 115456,
+      "triples": 57838,
+      "cap4": 430352,
+      "routed": 696480
+    },
+    "by_width": {
+      "2": {
+        "layers": 96,
+        "unique": 1588,
+        "groups": 1588,
+        "singles": 1256,
+        "pairs": 332,
+        "triples": 0,
+        "cap4": 1588
+      },
+      "3": {
+        "layers": 3552,
+        "unique": 73867,
+        "groups": 82850,
+        "singles": 59140,
+        "pairs": 23710,
+        "triples": 0,
+        "cap4": 73867
+      },
+      "4": {
+        "layers": 1200,
+        "unique": 30015,
+        "groups": 34773,
+        "singles": 21546,
+        "pairs": 13227,
+        "triples": 0,
+        "cap4": 30015
+      },
+      "5": {
+        "layers": 1344,
+        "unique": 42773,
+        "groups": 50091,
+        "singles": 32982,
+        "pairs": 17109,
+        "triples": 0,
+        "cap4": 44078
+      },
+      "6": {
+        "layers": 1296,
+        "unique": 44658,
+        "groups": 48928,
+        "singles": 29202,
+        "pairs": 10620,
+        "triples": 9106,
+        "cap4": 47022
+      },
+      "7": {
+        "layers": 1584,
+        "unique": 62726,
+        "groups": 69921,
+        "singles": 42578,
+        "pairs": 13727,
+        "triples": 13616,
+        "cap4": 66416
+      },
+      "8": {
+        "layers": 3552,
+        "unique": 158075,
+        "groups": 177197,
+        "singles": 105350,
+        "pairs": 36731,
+        "triples": 35116,
+        "cap4": 167366
+      }
+    },
+    "terminal_single_row_layers": 0
+  },
+  "trim": {
+    "totals": {
+      "layers": 12624,
+      "unique": 409701,
+      "groups": 459652,
+      "singles": 287822,
+      "pairs": 113552,
+      "triples": 58278,
+      "cap4": 426314,
+      "routed": 689760
+    },
+    "by_width": {
+      "2": {
+        "layers": 768,
+        "unique": 11476,
+        "groups": 11476,
+        "singles": 7592,
+        "pairs": 3884,
+        "triples": 0,
+        "cap4": 11476
+      },
+      "3": {
+        "layers": 3120,
+        "unique": 65166,
+        "groups": 72927,
+        "singles": 52254,
+        "pairs": 20673,
+        "triples": 0,
+        "cap4": 65166
+      },
+      "4": {
+        "layers": 1152,
+        "unique": 29613,
+        "groups": 33927,
+        "singles": 21774,
+        "pairs": 12153,
+        "triples": 0,
+        "cap4": 29613
+      },
+      "5": {
+        "layers": 1248,
+        "unique": 40355,
+        "groups": 46773,
+        "singles": 31146,
+        "pairs": 15627,
+        "triples": 0,
+        "cap4": 41369
+      },
+      "6": {
+        "layers": 1152,
+        "unique": 40413,
+        "groups": 43998,
+        "singles": 26691,
+        "pairs": 9492,
+        "triples": 7815,
+        "cap4": 42358
+      },
+      "7": {
+        "layers": 1152,
+        "unique": 42868,
+        "groups": 49093,
+        "singles": 28433,
+        "pairs": 9773,
+        "triples": 10887,
+        "cap4": 46029
+      },
+      "8": {
+        "layers": 4032,
+        "unique": 179810,
+        "groups": 201458,
+        "singles": 119932,
+        "pairs": 41950,
+        "triples": 39576,
+        "cap4": 190303
+      }
+    },
+    "terminal_single_row_layers": 0
+  },
+  "tail5": {
+    "totals": {
+      "layers": 12768,
+      "unique": 272859,
+      "groups": 298857,
+      "singles": 203123,
+      "pairs": 63845,
+      "triples": 31889,
+      "cap4": 281780,
+      "routed": 426480
+    },
+    "by_width": {
+      "2": {
+        "layers": 528,
+        "unique": 6748,
+        "groups": 6748,
+        "singles": 5576,
+        "pairs": 1172,
+        "triples": 0,
+        "cap4": 6748
+      },
+      "3": {
+        "layers": 2640,
+        "unique": 40081,
+        "groups": 43087,
+        "singles": 33374,
+        "pairs": 9713,
+        "triples": 0,
+        "cap4": 40081
+      },
+      "4": {
+        "layers": 1536,
+        "unique": 27173,
+        "groups": 29993,
+        "singles": 21586,
+        "pairs": 8407,
+        "triples": 0,
+        "cap4": 27173
+      },
+      "5": {
+        "layers": 1104,
+        "unique": 21207,
+        "groups": 24934,
+        "singles": 16748,
+        "pairs": 8186,
+        "triples": 0,
+        "cap4": 21968
+      },
+      "6": {
+        "layers": 1200,
+        "unique": 26664,
+        "groups": 28492,
+        "singles": 19157,
+        "pairs": 5162,
+        "triples": 4173,
+        "cap4": 27658
+      },
+      "7": {
+        "layers": 1392,
+        "unique": 33908,
+        "groups": 36969,
+        "singles": 24256,
+        "pairs": 6715,
+        "triples": 5998,
+        "cap4": 35467
+      },
+      "8": {
+        "layers": 4368,
+        "unique": 117078,
+        "groups": 128634,
+        "singles": 82426,
+        "pairs": 24490,
+        "triples": 21718,
+        "cap4": 122685
+      }
+    },
+    "terminal_single_row_layers": 48
+  }
+}

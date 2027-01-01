@@ -1,0 +1,135 @@
+diff --git a/mlx/backend/metal/custom_kernel.cpp b/mlx/backend/metal/custom_kernel.cpp
+index 06162a99c..d2f0b5eb9 100644
+--- a/mlx/backend/metal/custom_kernel.cpp
++++ b/mlx/backend/metal/custom_kernel.cpp
+@@ -1,5 +1,7 @@
+ // Copyright © 2024 Apple Inc.
+
++#include <cstdlib>
++#include <string_view>
+ #include "mlx/backend/common/custom_kernel.h"
+ #include "mlx/backend/gpu/copy.h"
+ #include "mlx/backend/metal/jit/includes.h"
+@@ -53,6 +55,13 @@ void CustomKernel::eval_gpu(
+       lib_name, compile_options_, [this] { return metal::utils() + source_; });
+   auto kernel = d.get_kernel(name_, lib);
+   auto& compute_encoder = metal::get_command_encoder(s);
++  static const bool trace_stage = [] {
++    auto mode = std::getenv("BADGER_GPU_TRACE");
++    return mode && std::string_view(mode) == "stages";
++  }();
++  if (trace_stage) {
++    compute_encoder.get_command_buffer()->setLabel(NS::String::string(name_.c_str(), NS::UTF8StringEncoding));
++  }
+   compute_encoder.set_compute_pipeline_state(kernel);
+   int index = 0;
+   for (int i = 0; i < checked_inputs.size(); i++) {
+diff --git a/mlx/backend/metal/device.cpp b/mlx/backend/metal/device.cpp
+index 100b74ae4..76d7a88ef 100644
+--- a/mlx/backend/metal/device.cpp
++++ b/mlx/backend/metal/device.cpp
+@@ -1,6 +1,8 @@
+ // Copyright © 2023-2024 Apple Inc.
+
+ #include <cstdlib>
++#include <cstdio>
++#include <time.h>
+ #include <sstream>
+
+ #include <fmt/format.h>
+@@ -378,6 +380,12 @@ void CommandEncoder::set_input_array(
+     const array& a,
+     int idx,
+     int64_t offset /* = 0 */) {
++  badger_track_input(a);
++  auto a_buf = static_cast<const MTL::Buffer*>(a.buffer().ptr());
++  get_command_encoder()->setBuffer(a_buf, a.offset() + offset, idx);
++}
++
++void CommandEncoder::badger_track_input(const array& a) {
+   if (all_inputs_.insert(a.buffer().ptr()).second) {
+     buffer_sizes_ += a.data_size();
+   }
+@@ -391,8 +399,21 @@ void CommandEncoder::set_input_array(
+   next_inputs_.insert(r_buf);
+   needs_barrier_ =
+       needs_barrier_ | (prev_outputs_.find(r_buf) != prev_outputs_.end());
+-  auto a_buf = static_cast<const MTL::Buffer*>(a.buffer().ptr());
+-  get_command_encoder()->setBuffer(a_buf, a.offset() + offset, idx);
++}
++
++void CommandEncoder::badger_bind(
++    const array* const* arrays, const size_t* offsets, size_t inputs, size_t count) {
++  const MTL::Buffer* buffers[31];
++  NS::UInteger starts[31];
++  if (count > 31) throw std::invalid_argument("Badger Metal binding count");
++  for (size_t i = 0; i < count; ++i) {
++    const auto& a = *arrays[i];
++    badger_track_input(a);
++    if (i >= inputs) register_output_array(a);
++    buffers[i] = static_cast<const MTL::Buffer*>(a.buffer().ptr());
++    starts[i] = a.offset() + offsets[i];
++  }
++  get_command_encoder()->setBuffers(buffers, starts, NS::Range::Make(0, count));
+ }
+
+ void CommandEncoder::set_output_array(
+@@ -564,7 +585,15 @@ void CommandEncoder::wait_event(Event event, uint64_t value) {
+   wait_events_.push_back(std::move(event));
+ }
+
++// Stage mode deliberately splits command buffers at MLX primitive
++// boundaries. Timeline mode preserves production batching.
++static const std::string badger_trace = [] {
++  auto value = std::getenv("BADGER_GPU_TRACE");
++  return std::string(value ? value : "");
++}();
++
+ bool CommandEncoder::needs_commit() const {
++  if (badger_trace == "stages" && buffer_ops_) return true;
+   auto [max_ops, max_mb] = device_.get_default_max_ops_mb_per_buffer();
+   max_ops = env::max_ops_per_buffer(max_ops);
+   max_mb = env::max_mb_per_buffer(max_mb);
+@@ -613,6 +642,17 @@ void CommandEncoder::commit(std::function<void()> completion) {
+           }
+         }
+       });
++  if (badger_trace == "stages" || badger_trace == "timeline") {
++    auto submit = clock_gettime_nsec_np(CLOCK_UPTIME_RAW) * 1e-9;
++    buffer_->addCompletedHandler(
++        [submit, ops = buffer_ops_, queue = (uintptr_t)queue_.get()](MTL::CommandBuffer* cb) {
++          auto label = cb->label();
++          std::fprintf(stderr, "BadgerGPU %zu %zu %.9f %.9f %.9f %s\n",
++                       std::hash<uintptr_t>{}(queue) % 1000003, size_t(ops), submit,
++                       cb->GPUStartTime(), cb->GPUEndTime(),
++                       label ? label->utf8String() : "batch");
++        });
++  }
+   buffer_->commit();
+   buffer_ = NS::RetainPtr(queue_->commandBufferWithUnretainedReferences());
+   buffer_ops_ = 0;
+diff --git a/mlx/backend/metal/eval.cpp b/mlx/backend/metal/eval.cpp
+index b53feaea4..a8000b1f0 100644
+--- a/mlx/backend/metal/eval.cpp
++++ b/mlx/backend/metal/eval.cpp
+@@ -1,4 +1,6 @@
+ // Copyright © 2023-2024 Apple Inc.
++#include <cstdlib>
++#include <string_view>
+ #include <memory>
+
+ #include "mlx/backend/gpu/eval.h"
+@@ -42,6 +44,13 @@ void eval(array& arr) {
+     }
+
+     debug_set_primitive_buffer_label(command_buffer, arr.primitive());
++    static const bool trace_stage = [] {
++      auto mode = std::getenv("BADGER_GPU_TRACE");
++      return mode && std::string_view(mode) == "stages";
++    }();
++    if (trace_stage) {
++      command_buffer->setLabel(NS::String::string(arr.primitive().name(), NS::UTF8StringEncoding));
++    }
+     arr.primitive().eval_gpu(arr.inputs(), outputs);
+   }
+   std::unordered_set<std::shared_ptr<array::Data>> buffers;

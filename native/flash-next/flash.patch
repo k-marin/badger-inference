@@ -1,5 +1,5 @@
 diff --git a/Libraries/MLXLLM/Models/Qwen4Exp.swift b/Libraries/MLXLLM/Models/Qwen4Exp.swift
-index c752d20a..6084f5df 100644
+index c752d20a..429d6e40 100644
 --- a/Libraries/MLXLLM/Models/Qwen4Exp.swift
 +++ b/Libraries/MLXLLM/Models/Qwen4Exp.swift
 @@ -94,7 +94,7 @@ public final class Qwen4ExpModel: Module, LLMModel, KVCacheDimensionProvider,
@@ -7,16 +7,19 @@ index c752d20a..6084f5df 100644
      private func logits(_ hidden: MLXArray) -> MLXArray {
          if let lmHead {
 -            return lmHead(hidden)
-+            return badgerDense8(hidden, lmHead)
++            return badgerDense8(hidden, lmHead, tiled: tiledHead)
          }
          return model.embedTokens.asLinear(hidden)
      }
-@@ -109,12 +109,22 @@ public final class Qwen4ExpModel: Module, LLMModel, KVCacheDimensionProvider,
+@@ -109,12 +109,28 @@ public final class Qwen4ExpModel: Module, LLMModel, KVCacheDimensionProvider,
          try model.newCache(parameters: parameters)
      }
 
 +    private var splitHead: BadgerSplitHead?
++    private var tiledHead: BadgerTiledQ8?
 +    public var badgerSplitActive: Bool { splitHead != nil }
++    public var badgerTiledActive: Bool { tiledHead != nil }
++    public func badgerPrepareInputs() -> Int { model.prepareTiledInputs() }
 +
      public func prepare() throws {
          try model.prepareFusedProjections()
@@ -24,6 +27,9 @@ index c752d20a..6084f5df 100644
 +        if env["BADGER_SPLIT_HEAD"] == "1" && env["BADGER_FLASH_FAST"] != "1"
 +            && (env["BADGER_FLASH_M5_HEADS"] == "1" || env["BADGER_FLASH_M5"] == "1") {
 +            splitHead = BadgerSplitHead(lmHead)
++        }
++        if env["BADGER_TILED_HEAD"] == "1", splitHead == nil {
++            tiledHead = BadgerTiledQ8(lmHead)
 +        }
      }
 
@@ -35,7 +41,7 @@ index c752d20a..6084f5df 100644
      }
 
      public func sanitize(weights: [String: MLXArray]) throws -> [String: MLXArray] {
-@@ -163,3 +173,195 @@ extension Qwen4ExpModel {
+@@ -163,3 +179,195 @@ extension Qwen4ExpModel {
      public var toolCallFormat: ToolCallFormat? { .xmlFunction }
      public var reasoningConfig: ReasoningConfig? { QwenReasoningProtocol.tagged }
  }
@@ -46,8 +52,8 @@ index c752d20a..6084f5df 100644
 +    }
 +    public func enableDFlash2() { model.badgerDFlash2 = true }
 +    public func draftEmbedding(_ ids: MLXArray) -> MLXArray { model.embedTokens(ids) }
-+    public func draftLogits(_ x: MLXArray) -> MLXArray {
-+        if let lmHead { return badgerDense8(x, lmHead, draft: true) }
++    public func draftLogits(_ x: MLXArray, prefix: Int? = nil) -> MLXArray {
++        if let lmHead { return badgerDense8(x, lmHead, draft: true, draftPrefix: prefix, tiled: tiledHead) }
 +        return logits(x)
 +    }
 +
@@ -314,10 +320,36 @@ index 042642ed..aa7e2fa2 100644
          leftPadding = checkpoint.leftPadding
          lengths = checkpoint.lengths
 diff --git a/Libraries/MLXLMCommon/Models/Qwen4Exp.swift b/Libraries/MLXLMCommon/Models/Qwen4Exp.swift
-index d89a6070..46773f85 100644
+index d89a6070..bea11b7f 100644
 --- a/Libraries/MLXLMCommon/Models/Qwen4Exp.swift
 +++ b/Libraries/MLXLMCommon/Models/Qwen4Exp.swift
-@@ -476,7 +476,18 @@ private final class Qwen4ExpFusedProjection {
+@@ -443,6 +443,17 @@ private final class Qwen4ExpFusedProjection {
+     private var fused: QuantizedLinear?
+     private var views: [QuantizedLinear] = []
+     private var sizes: [Int] = []
++    private var tiled: BadgerTiledQ8?
++
++    func prepareTiledInput() -> Bool {
++        if tiled == nil { tiled = BadgerTiledQ8(fused, input: true) }
++        return tiled != nil
++    }
++
++    func verifyInput(_ x: MLXArray, _ linears: [Linear]) -> MLXArray? {
++        guard let tiled, let fused, isReady(linears) else { return nil }
++        return tiled.input(x, source: fused)
++    }
+
+     /// Fuse `linears` and install the views with `install`.
+     func prepare(_ linears: [Linear], install: ([Linear]) throws -> Void) throws {
+@@ -456,6 +467,7 @@ private final class Qwen4ExpFusedProjection {
+     }
+
+     func invalidate() {
++        tiled = nil
+         fused = nil
+         views = []
+     }
+@@ -476,7 +488,19 @@ private final class Qwen4ExpFusedProjection {
      /// bit. Its matrix kernels pick their tiling by output size, which changes the rounding.
      func callAsFunction(_ x: MLXArray, _ linears: [Linear]) -> [MLXArray]? {
          guard let fused, x.size / x.dim(-1) < 6, isReady(linears) else { return nil }
@@ -327,6 +359,7 @@ index d89a6070..46773f85 100644
 +
 +    /// The Flash Next checkpoint stores the input projections in QKV, Z, B, A order.
 +    func packedVerify(_ x: MLXArray, _ linears: [Linear], tree: Bool = false) -> MLXArray? {
++        if !tree, let packed = verifyInput(x, linears) { return packed }
 +        guard let fused, isReady(linears), sizes == [10240, 6144, 48, 48],
 +            x.dim(0) == 1, (2...((tree && badgerM5) ? badgerTreeRows : ((badgerWide || badgerM5) ? 8 : 5))).contains(x.dim(1)), x.dtype == .float16
 +        else { return nil }
@@ -337,7 +370,60 @@ index d89a6070..46773f85 100644
          var start = 0
          return sizes.map { size in
              defer { start += size }
-@@ -878,6 +889,83 @@ private struct Qwen4ExpSelection {
+@@ -648,6 +672,24 @@ private final class Qwen4ExpIndexerKeyCache: BaseKVCache, GrowingAuxiliaryKVCach
+         return pooled[0..., ..<blockCount, 0...]
+     }
+
++    // A tree shares the complete, committed blocks. Only the trailing
++    // partial block can mix old keys and a path's new keys. Never append a
++    // speculative key to this cache while scoring a sibling.
++    func previewBlocks(
++        _ suffix: MLXArray, ratio: Int, pool: (MLXArray, Int, MLXArray?) -> MLXArray
++    ) -> MLXArray {
++        precondition(!hasPositions)
++        let first = offset / ratio
++        let end = (offset + suffix.dim(1)) / ratio
++        let prefix = first == 0 ? nil : pooledBlocks(ratio: ratio, pool: pool)
++        guard end > first else { return prefix! }
++        let new = suffix[0..., ..<(end * ratio - offset)]
++        let tail = offset % ratio == 0 ? new :
++            concatenated([keys![0..., (first * ratio)..<offset], new], axis: 1)
++        let blocks = pool(tail, first, nil)
++        return prefix.map { concatenated([$0, blocks], axis: 1) } ?? blocks
++    }
++
+     override func innerState() -> [MLXArray] {
+         [keys, positions, pooled].compactMap { $0 }
+     }
+@@ -795,6 +837,27 @@ private final class Qwen4ExpQSAIndexer: Module {
+             let (queries, pooled, offset, _) = prepare(
+                 x, projected: projected, cache: cache, rotary: position)
+         else { return nil }
++        return selectBlocks(queries, pooled: pooled, offset: offset)
++    }
++
++    // Only suffix queries are needed. Rotate them at the end of the
++    // path's own common prefix, independent of the packed row numbers.
++    func previewBlocks(
++        _ projected: MLXArray, path: BadgerTree.Path, cache: Qwen4ExpIndexerKeyCache
++    ) -> MLXArray? {
++        let offset = cache.offset + path.common
++        guard offset + path.range.count > tokenBudget else { return nil }
++        let split = heads * headDim
++        let q = projected[0..., path.range, ..<split].reshaped(1, -1, heads, headDim)
++        let queries = rotary(qLayerNorm(q).transposed(0, 2, 1, 3), .cacheOffset, offset: .scalar(offset))
++        let raw = path.rows(projected[.ellipsis, split...])
++        let pooled = cache.previewBlocks(raw, ratio: compressRatio) { pool($0, first: $1, starts: $2) }
++        return selectBlocks(queries, pooled: pooled, offset: offset).top.asType(.int32)
++    }
++
++    private func selectBlocks(
++        _ queries: MLXArray, pooled: MLXArray, offset: Int
++    ) -> Qwen4ExpBlockSelection {
+         let blockCount = pooled.dim(1)
+         let scores = qwen4ExpQSABlockScores(
+             queries: queries[0], keys: pooled[0], first: offset, ratio: compressRatio)
+@@ -878,6 +941,87 @@ private struct Qwen4ExpSelection {
      }
  }
 
@@ -356,9 +442,12 @@ index d89a6070..46773f85 100644
 +
 +private struct BadgerTree {
 +    let commit = BadgerPathCommit()
++    // The worker passes one cache for a shared tree, one per path otherwise.
++    // One cache requires deferred writes even without BADGER_DEFER_PATH.
++    let shared: Bool
 +
 +    func save(_ action: @escaping (Int, Path) -> Void) {
-+        if deferPaths {
++        if shared || deferPaths {
 +            let branches = paths
 +            commit.pending.append { i in action(i, branches[i]) }
 +        } else {
@@ -382,7 +471,8 @@ index d89a6070..46773f85 100644
 +    let maxDepth: Int
 +    let table: MLXArray
 +
-+    init(common: [Int], ends: [Int], count: Int) {
++    init(common: [Int], ends: [Int], count: Int, shared: Bool) {
++        self.shared = shared
 +        precondition(common.count == ends.count && ends.last == count && count <= badgerTreeRows)
 +        precondition(common.first == 0 && ends.count >= 2)
 +        var paths = [Path]()
@@ -421,7 +511,15 @@ index d89a6070..46773f85 100644
  private final class Qwen4ExpAttention: Module {
      let heads: Int
      let kvHeads: Int
-@@ -941,9 +1029,61 @@ private final class Qwen4ExpAttention: Module {
+@@ -927,6 +1071,7 @@ private final class Qwen4ExpAttention: Module {
+
+     var isFused: Bool { inputProjection.isReady(projections) }
+     var fusedModules: [Module] { inputProjection.modules }
++    func prepareTiledInput() -> Bool { inputProjection.prepareTiledInput() }
+
+     func prepareFusedProjection() throws {
+         try inputProjection.prepare(projections) { views in
+@@ -941,9 +1086,77 @@ private final class Qwen4ExpAttention: Module {
          }
      }
 
@@ -435,10 +533,19 @@ index d89a6070..46773f85 100644
 +            offset > 0, qwen4ExpSupportsQSADecode(heads: heads, kvHeads: kvHeads,
 +                dims: headDim, indexerDims: indexer.headDim, dtype: x.dtype)
 +        else {
++            // The serial fallback mutates its attention cache. Give it
++            // private copies only here and adopt the winner on commit.
++            let local = tree.shared ? tree.paths.map { _ in caches[0].copy() as! CacheList } : caches
 +            let outputs = tree.paths.enumerated().map { i, path in
 +                let h = path.rows(x)
-+                return self(h, mask: createAttentionMask(h: h, cache: caches[i][0]),
-+                    cache: caches[i], rotary: .cacheOffset, branchInputs: all.map { path.rows($0) })
++                return self(h, mask: createAttentionMask(h: h, cache: local[i][0]),
++                    cache: local[i], rotary: .cacheOffset, branchInputs: all.map { path.rows($0) })
++            }
++            if tree.shared {
++                tree.save { i, _ in
++                    (caches[0][0] as! BaseKVCache).state = local[i][0].state
++                    (caches[0][1] as! Qwen4ExpIndexerKeyCache).state = local[i][1].state
++                }
 +            }
 +            return oProj(tree.join(outputs))
 +        }
@@ -455,24 +562,31 @@ index d89a6070..46773f85 100644
 +        let raw = all[3][.ellipsis, (indexer.heads * indexer.headDim)...]
 +        let sparse = offset + tree.maxDepth > indexer.tokenBudget
 +        var blocks = [MLXArray]()
-+        for (i, path) in tree.paths.enumerated() {
-+            let keys = caches[i][1] as! Qwen4ExpIndexerKeyCache
-+            if !sparse {
-+                _ = keys.append(path.rows(raw), positions: nil)
-+            } else if let selected = indexer.decodeBlocks(path.rows(x), projected: path.rows(all[3]),
-+                                                         cache: keys, rotary: .cacheOffset) {
-+                blocks.append(selected.top[path.common...].asType(.int32))
-+            } else {
++        if sparse {
++            for (i, path) in tree.paths.enumerated() {
++                let keys = caches[tree.shared ? 0 : i][1] as! Qwen4ExpIndexerKeyCache
++                let selected: MLXArray?
++                if tree.shared {
++                    selected = indexer.previewBlocks(all[3], path: path, cache: keys)
++                } else {
++                    selected = indexer.decodeBlocks(path.rows(x), projected: path.rows(all[3]),
++                        cache: keys, rotary: .cacheOffset)?.top[path.common...].asType(.int32)
++                }
 +                // A shorter sibling can still fit the dense budget when
 +                // the primary path crosses it. Select every complete block.
-+                blocks.append(broadcast(MLXArray.arange(0, indexer.blockTopK, dtype: .int32),
-+                                       to: [path.range.count, indexer.blockTopK]))
++                blocks.append(selected ?? broadcast(MLXArray.arange(0, indexer.blockTopK, dtype: .int32),
++                                                     to: [path.range.count, indexer.blockTopK]))
 +            }
 +        }
 +        let y = badgerTreeAttention(q, k, v, cache: past, tree: tree.table, scale: scale,
 +            blocks: sparse ? concatenated(blocks, axis: 0) : nil, ratio: indexer.compressRatio)
++        let shared = tree.shared
 +        tree.save { i, path in
-+            _ = caches[i][0].update(keys: path.kv(k), values: path.kv(v))
++            let cache = caches[shared ? 0 : i]
++            if shared || !sparse {
++                _ = (cache[1] as! Qwen4ExpIndexerKeyCache).append(path.rows(raw), positions: nil)
++            }
++            _ = cache[0].update(keys: path.kv(k), values: path.kv(v))
 +        }
 +        return oProj(y * sigmoid(split[1].reshaped(1, n, -1)))
 +    }
@@ -480,20 +594,21 @@ index d89a6070..46773f85 100644
      func callAsFunction(
          _ x: MLXArray, mask: MLXFast.ScaledDotProductAttentionMaskMode, cache: CacheList?,
 -        rotary position: Qwen4ExpRotary
-+        rotary position: Qwen4ExpRotary, branchInputs: [MLXArray]? = nil
++        rotary position: Qwen4ExpRotary, branchInputs: [MLXArray]? = nil, verifying: Bool = false
      ) -> MLXArray {
          let B = x.dim(0)
          let S = x.dim(1)
-@@ -957,7 +1097,7 @@ private final class Qwen4ExpAttention: Module {
+@@ -957,7 +1170,8 @@ private final class Qwen4ExpAttention: Module {
              return keys
          }
 
 -        let projected = inputProjection(x, projections)
-+        let projected = branchInputs ?? inputProjection(x, projections)
++        let packed = verifying ? inputProjection.verifyInput(x, projections) : nil
++        let projected = branchInputs ?? packed.map(inputProjection.split) ?? inputProjection(x, projections)
          let qSplit = (projected?[0] ?? qProj(x)).reshaped(B, S, heads, -1)
              .split(parts: 2, axis: -1)
          let gate = qSplit[1].reshaped(B, S, -1)
-@@ -967,6 +1107,10 @@ private final class Qwen4ExpAttention: Module {
+@@ -967,6 +1181,10 @@ private final class Qwen4ExpAttention: Module {
          let values = (projected?[2] ?? vProj(x)).reshaped(B, S, kvHeads, -1)
              .transposed(0, 2, 1, 3)
 
@@ -504,7 +619,7 @@ index d89a6070..46773f85 100644
          let offset = kvCache?.ropeOffset
          queries = rotary(queries, position, offset: offset)
          keys = rotary(keys, position, offset: offset)
-@@ -993,7 +1137,7 @@ private final class Qwen4ExpAttention: Module {
+@@ -993,7 +1211,7 @@ private final class Qwen4ExpAttention: Module {
                      queries: queries, keys: keys, values: values, cache: cache, scale: scale,
                      mask: mask)
              }
@@ -513,7 +628,7 @@ index d89a6070..46773f85 100644
          }
          let selection = indexer(
              x, projected: projected?[3], cache: indexerCache, rotary: position)
-@@ -1026,7 +1170,7 @@ private final class Qwen4ExpAttention: Module {
+@@ -1026,7 +1244,7 @@ private final class Qwen4ExpAttention: Module {
                  queries: queries, keys: keys, values: values, cache: kvCache, scale: scale,
                  mask: selection.map { .array($0.mask(keys: keyCount)) } ?? mask)
          }
@@ -522,7 +637,7 @@ index d89a6070..46773f85 100644
      }
  }
 
-@@ -1044,14 +1188,19 @@ private final class Qwen4ExpRecurrentCheckpoint {
+@@ -1044,14 +1262,19 @@ private final class Qwen4ExpRecurrentCheckpoint {
 
      /// The last `n` steps of `x`, the cached steps then the new ones, after `split` new ones.
      func window(_ x: MLXArray, n: Int) -> MLXArray {
@@ -544,7 +659,20 @@ index d89a6070..46773f85 100644
      }
  }
 
-@@ -1149,9 +1298,9 @@ private final class Qwen4ExpGatedDeltaNet: Module {
+@@ -1130,6 +1353,7 @@ private final class Qwen4ExpGatedDeltaNet: Module {
+
+     var isFused: Bool { inputProjection.isReady([inProjQKV, inProjZ, inProjB, inProjA]) }
+     var fusedModules: [Module] { inputProjection.modules }
++    func prepareTiledInput() -> Bool { inputProjection.prepareTiledInput() }
+
+     func prepareFusedProjection() throws {
+         try inputProjection.prepare([inProjQKV, inProjZ, inProjB, inProjA]) { views in
+@@ -1145,13 +1369,13 @@ private final class Qwen4ExpGatedDeltaNet: Module {
+         _ x: MLXArray, mask: MLXArray?, cache: ArraysCache?,
+         checkpoint: Qwen4ExpRecurrentCheckpoint? = nil
+     ) -> MLXArray {
+-        let (out, convState, recurrentState) = forward(
++        let (out, convState, recurrentState, _) = forward(
              x, mask: mask, convState: cache?[0], recurrentState: cache?[1],
              lengths: cache?.currentLengths, checkpoint: checkpoint)
          if let cache {
@@ -555,11 +683,11 @@ index d89a6070..46773f85 100644
              cache.advance(x.dim(1))
          }
          return out
-@@ -1165,6 +1314,21 @@ private final class Qwen4ExpGatedDeltaNet: Module {
+@@ -1165,16 +1389,36 @@ private final class Qwen4ExpGatedDeltaNet: Module {
          )
      }
 
-+    func fork(_ x: MLXArray, tree: MLXArray, conv: MLXArray, state: MLXArray) -> [MLXArray] {
++    func fork(_ x: MLXArray, tree: MLXArray, conv: MLXArray, state: MLXArray) -> ([MLXArray], MLXArray?) {
 +        let projections = [inProjQKV, inProjZ, inProjB, inProjA]
 +        let packed = inputProjection.packedVerify(x, projections, tree: true)
 +        let all = packed.map(inputProjection.split)
@@ -569,15 +697,20 @@ index d89a6070..46773f85 100644
 +            convWeight: conv1d.weight, aLog: aLog, dtBias: dtBias, state: state,
 +            normWeight: norm.weight, keyHeads: numKeyHeads, valueHeads: numValueHeads,
 +            keyHeadDim: keyHeadDim, valueHeadDim: valueHeadDim, normEps: norm.eps,
-+            checkpointAfter: 1, packed: packed, tree: tree, snapshots: tree.dim(0) - x.dim(1))
-+        return [badgerDense8(step.y, outProj, verify: true), step.state,
-+                step.checkpoint!.0, step.checkpoint!.1]
++            checkpointAfter: 1, packed: packed, tree: tree, snapshots: tree.dim(0) - x.dim(1),
++            projectionSums: badgerFusedResidual)
++        return ([badgerFuseRecurrent ? step.y : badgerDense8(step.y, outProj, verify: true), step.state,
++                 step.checkpoint!.0, step.checkpoint!.1], step.sums)
 +    }
 +
      /// The output and the new conv and recurrent states, without a cache. With `checkpoint`,
      /// also the states after its first tokens.
      func forward(
-@@ -1174,7 +1338,11 @@ private final class Qwen4ExpGatedDeltaNet: Module {
+         _ x: MLXArray, mask: MLXArray?, convState: MLXArray?, recurrentState: MLXArray?,
+-        lengths: MLXArray?, checkpoint: Qwen4ExpRecurrentCheckpoint? = nil
+-    ) -> (MLXArray, MLXArray, MLXArray) {
++        lengths: MLXArray?, checkpoint: Qwen4ExpRecurrentCheckpoint? = nil, deferOutput: Bool = false
++    ) -> (MLXArray, MLXArray, MLXArray, MLXArray?) {
          let B = x.dim(0)
          let S = x.dim(1)
          let projections = [inProjQKV, inProjZ, inProjB, inProjA]
@@ -590,33 +723,34 @@ index d89a6070..46773f85 100644
          // A few tokens run the rest of the step in one kernel.
          if mask == nil, lengths == nil, !training, let convState, let recurrentState,
              qwen4ExpSupportsGatedDeltaNet(
-@@ -1189,12 +1357,13 @@ private final class Qwen4ExpGatedDeltaNet: Module {
+@@ -1189,12 +1433,14 @@ private final class Qwen4ExpGatedDeltaNet: Module {
                  convState: convState, convWeight: conv1d.weight, aLog: aLog, dtBias: dtBias,
                  state: recurrentState, normWeight: norm.weight, keyHeads: numKeyHeads,
                  valueHeads: numValueHeads, keyHeadDim: keyHeadDim, valueHeadDim: valueHeadDim,
 -                normEps: norm.eps, checkpointAfter: checkpoint?.split)
-+                normEps: norm.eps, checkpointAfter: checkpoint?.split, packed: packed)
++                normEps: norm.eps, checkpointAfter: checkpoint?.split, packed: packed,
++                projectionSums: deferOutput && badgerFusedResidual)
              if let checkpoint, let (conv, recurrent) = step.checkpoint {
                  checkpoint.slots[0] = conv
                  checkpoint.slots[1] = recurrent
              }
 -            return (outProj(step.y), step.convState, step.state)
-+            let y = badgerDense8(step.y, outProj, verify: checkpoint != nil)
-+            return (y, step.convState, step.state)
++            let y = deferOutput ? step.y : badgerDense8(step.y, outProj, verify: checkpoint != nil)
++            return (y, step.convState, step.state, step.sums)
          }
 
          var mixedQKV = projected[0]
-@@ -1246,7 +1415,8 @@ private final class Qwen4ExpGatedDeltaNet: Module {
+@@ -1246,7 +1492,8 @@ private final class Qwen4ExpGatedDeltaNet: Module {
                  q: q, k: k, v: v, a: a, b: b, aLog: aLog, dtBias: dtBias,
                  state: recurrentState, mask: mask, useKernel: !training)
          }
 -        return (outProj(norm(out, gate: z).reshaped(B, S, -1)), newConvState, state)
 +        let y = norm(out, gate: z).reshaped(B, S, -1)
-+        return (outProj(y), newConvState, state)
++        return (deferOutput ? y : outProj(y), newConvState, state, nil)
      }
  }
 
-@@ -1273,20 +1443,23 @@ private final class Qwen4ExpSparseMoeBlock: Module, UnaryLayer {
+@@ -1273,20 +1520,23 @@ private final class Qwen4ExpSparseMoeBlock: Module, UnaryLayer {
      let topK: Int
 
      @ModuleInfo(key: "gate") var gate: Linear
@@ -649,7 +783,7 @@ index d89a6070..46773f85 100644
          _sharedExpert.wrappedValue = Qwen4ExpMLP(
              dimensions: args.hiddenSize, hiddenDimensions: args.sharedExpertIntermediateSize)
          _sharedExpertGate.wrappedValue = Linear(args.hiddenSize, 1, bias: false)
-@@ -1294,7 +1467,7 @@ private final class Qwen4ExpSparseMoeBlock: Module, UnaryLayer {
+@@ -1294,7 +1544,7 @@ private final class Qwen4ExpSparseMoeBlock: Module, UnaryLayer {
      }
 
      func callAsFunction(_ x: MLXArray) -> MLXArray {
@@ -658,17 +792,17 @@ index d89a6070..46773f85 100644
          // Decoding runs as one compiled trace, which merges the elementwise steps.
          tracedFusion.validate([compiledForward], for: fusionState)
          return compiledForward(self, x)
-@@ -1315,7 +1488,8 @@ private final class Qwen4ExpSparseMoeBlock: Module, UnaryLayer {
+@@ -1315,7 +1565,8 @@ private final class Qwen4ExpSparseMoeBlock: Module, UnaryLayer {
      /// `connection.injectResidual(hyper, forward(x), inject)` gives them.
      func forward(
          _ x: MLXArray,
 -        residual: (hyper: MLXArray, inject: MLXArray, connection: Qwen4ExpGatedResidual)?
 +        residual: (hyper: MLXArray, inject: MLXArray, connection: Qwen4ExpGatedResidual)?,
-+        verifying: Bool = false
++        verifying: Bool = false, forked: Bool = false
      ) -> MLXArray {
          let logits =
              type(of: gate) == Linear.self && gate.bias == nil
-@@ -1326,7 +1500,16 @@ private final class Qwen4ExpSparseMoeBlock: Module, UnaryLayer {
+@@ -1326,7 +1577,16 @@ private final class Qwen4ExpSparseMoeBlock: Module, UnaryLayer {
          let topLogits: MLXArray
          // A few tokens take the fused top-k row by row, as one token does.
          let experts = logits.dim(-1)
@@ -676,35 +810,36 @@ index d89a6070..46773f85 100644
 +        var routeOrder: MLXArray? = nil
 +        if badgerGroupedExperts, Device.defaultDevice().deviceType == .gpu,
 +            topK == 10, experts == 512, logits.dtype == .float32,
-+            (2...(verifying ? badgerTreeRows : 8)).contains(logits.size / experts)
++            ((badgerPackedQ4 ? 1 : 2)...(verifying ? badgerTreeRows : 8)).contains(logits.size / experts)
 +        {
 +            (indices, topLogits, routeOrder) = badgerSelect(
 +                logits, k: verifying ? badgerVerifyExperts : topK, dtype: x.dtype,
-+                chain: verifying && badgerChain && !badgerFlashFast && x.dtype == .float16
++                chain: (verifying || badgerPackedQ4) && (badgerChain || badgerDensity || badgerColumnMoE) && !badgerFlashFast && x.dtype == .float16
 +                    && x.dim(-1) == 2560)
 +        } else if Device.defaultDevice().deviceType == .gpu, logits.size / experts <= qwen4ExpKernelRows,
              experts <= maxFusedRouterExperts, topK <= experts
          {
              (indices, topLogits) = fusedRouterTopK(
-@@ -1337,7 +1520,8 @@ private final class Qwen4ExpSparseMoeBlock: Module, UnaryLayer {
+@@ -1337,7 +1597,9 @@ private final class Qwen4ExpSparseMoeBlock: Module, UnaryLayer {
                  argPartition(-logits, kth: topK - 1, axis: -1)[.ellipsis, ..<topK])
              topLogits = takeAlong(logits, indices, axis: -1)
          }
 -        if let residual,
 +        if let switchMLP, let residual, topK == 10,
++            !badgerPackedQ4 || (badgerColumnMoE && routeOrder?.size == 3 * (indices.size + 1)),
 +            verifying || logits.size / experts <= qwen4ExpKernelRows,
              qwen4ExpSupportsMoEDecode(
                  x, indices: indices, logits: topLogits, hyper: residual.hyper,
                  inject: residual.inject, streams: residual.connection.hc),
-@@ -1349,6 +1533,7 @@ private final class Qwen4ExpSparseMoeBlock: Module, UnaryLayer {
+@@ -1349,6 +1611,7 @@ private final class Qwen4ExpSparseMoeBlock: Module, UnaryLayer {
              type(of: switchMLP) == SwitchGLU.self, switchMLP.activationProduct != nil
          {
              return qwen4ExpMoEDecode(
-+                order: routeOrder, router: verifying && badgerDirectMetal ? logits : nil,
++                order: routeOrder, forked: forked, router: (verifying || badgerPackedQ4) && badgerDirectMetal ? logits : nil,
                  x, indices: indices, logits: topLogits, weights: weights, hyper: residual.hyper,
                  inject: residual.inject, streams: residual.connection.hc)
          }
-@@ -1364,8 +1549,8 @@ private final class Qwen4ExpSparseMoeBlock: Module, UnaryLayer {
+@@ -1364,8 +1627,10 @@ private final class Qwen4ExpSparseMoeBlock: Module, UnaryLayer {
 
          // Prefill sorts the routes; unsorted routes, as in decoding, are their own order.
          let sorted =
@@ -712,10 +847,43 @@ index d89a6070..46773f85 100644
 -        let routed = sorted?.output ?? switchMLP(x, indices)
 +            switchMLP.flatMap { $0.sortsRoutes(indices.size) ? $0.sortedExpertOutputs(x, indices) : nil }
 +        let routed = sorted?.output ?? (paged?(x, indices) ?? switchMLP!(x, indices))
++        // Bound transient row-major copies to one layer on long prefills.
++        if badgerPackedQ4 && indices.size >= 2048 { eval(routed) }
          let order = sorted?.inverseOrder ?? qwen4ExpRouteIndices(indices.size)
 
          let y: MLXArray
-@@ -1544,8 +1729,18 @@ private final class Qwen4ExpGatedResidual: Module {
+@@ -1425,6 +1690,21 @@ private final class Qwen4ExpSparseMoeBlock: Module, UnaryLayer {
+     var fusedModules: [Module] { sharedProjection.modules + router.modules }
+
+     func prepareFusedProjection() throws {
++        if badgerPackedQ4 {
++            guard badgerColumnMoE, badgerGroupedExperts, !badgerFlashFast, topK == 10,
++                  let switchMLP, let gate = switchMLP.gateProj as? QuantizedSwitchLinear,
++                  let up = switchMLP.upProj as? QuantizedSwitchLinear,
++                  let down = switchMLP.downProj as? QuantizedSwitchLinear,
++                  gate.inputDims == 2560, up.inputDims == 2560, down.inputDims == 640,
++                  gate.outputDims == 640, up.outputDims == 640, down.outputDims == 2560 else {
++                throw ModelFactoryError.invalidConfiguration("Packed columns require strict Flash Next Q4")
++            }
++            if badgerFullK || badgerStreamQ4 {
++                try QuantizedSwitchLinear.packBadgerExpertTables(gate: gate, up: up, down: down)
++            } else {
++                for projection in [gate, up, down] { try projection.packBadgerColumns() }
++            }
++        }
+         router.prepare(gate)
+         try sharedProjection.prepare(sharedProjections) { views in
+             try sharedExpert.update(
+@@ -1528,7 +1808,7 @@ private final class Qwen4ExpGatedResidual: Module {
+
+     /// The mixed streams `[..., d]` and, with `useCombine`, the checkpoint's block inject
+     /// `[..., hc]` for ``injectResidual(_:_:_:)``.
+-    func callAsFunction(_ hyper: MLXArray) -> (mixed: MLXArray, inject: MLXArray?) {
++    func callAsFunction(_ hyper: MLXArray, packedInject: Bool = false) -> (mixed: MLXArray, inject: MLXArray?) {
+         let prefix = Array(hyper.shape.dropLast())
+         if blockInjectWeight == nil,
+             qwen4ExpSupportsHyperConnection(
+@@ -1544,8 +1824,18 @@ private final class Qwen4ExpGatedResidual: Module {
              )
          }
          let normed = hcNorm(hyper)
@@ -723,29 +891,30 @@ index d89a6070..46773f85 100644
 -        let up = inputMixWeightUp(fusions.lowrankGate(down[.ellipsis, ..<lowrank]))
 +        if badgerFuseMix, hc == 4, d == 2560, lowrank == 320, blockInjectWeight == nil,
 +            let fused = badgerFusedMix(normed, down: inputMixWeightDown,
-+                up: inputMixWeightUp, combine: useCombine) {
++                up: inputMixWeightUp, combine: useCombine, packedInject: packedInject) {
 +            return fused
 +        }
 +        let down = badgerDense8(normed, inputMixWeightDown)
 +        let gate = fusions.lowrankGate(down[.ellipsis, ..<lowrank])
 +        if hc == 4, d == 2560, lowrank == 320, blockInjectWeight == nil,
 +           let mixed = badgerMix8(gate, normed, inputMixWeightUp) {
-+            return (mixed.reshaped(prefix + [d]), useCombine ? down[.ellipsis, lowrank...] : nil)
++            return (mixed.reshaped(prefix + [d]), useCombine ? (packedInject && lowrank == 320 && hc == 4 ? down : down[.ellipsis, lowrank...]) : nil)
 +        }
 +        let up = inputMixWeightUp(gate)
          let mixed = fusions.mix(up.reshaped(prefix + [hc, d]), normed.reshaped(prefix + [hc, d]))
          guard useCombine else { return (mixed, nil) }
          return (mixed, blockInjectWeight.map { $0(normed) } ?? down[.ellipsis, lowrank...])
-@@ -1681,6 +1876,8 @@ private enum Qwen4ExpNGramHash {
+@@ -1681,6 +1971,9 @@ private enum Qwen4ExpNGramHash {
  private final class Qwen4ExpNGramEmbedding: Module {
      let ngramSize: Int
      let headsPerNgram: Int
 +    private let overlapRows = ProcessInfo.processInfo.environment["BADGER_OVERLAP_ROWS"] != "0"
++        && ProcessInfo.processInfo.environment["BADGER_GPU_PLAN"] != "1"
 +    var badgerRows: ((MLXArray, [Int64], [Int], Int) -> MLXArray)?
      let ngramHeads: Int
      let eosTokenId: Int
      let headVocabSizes: [Int]
-@@ -1699,16 +1896,14 @@ private final class Qwen4ExpNGramEmbedding: Module {
+@@ -1699,16 +1992,14 @@ private final class Qwen4ExpNGramEmbedding: Module {
          headsPerNgram = args.headsPerNgram
          ngramHeads = (ngramSize - 1) * headsPerNgram
          eosTokenId = args.eosTokenId
@@ -764,7 +933,7 @@ index d89a6070..46773f85 100644
 
          let multipliers = Qwen4ExpNGramHash.multipliers(
              vocabularySize: args.vocabularySize, ngramSize: ngramSize,
-@@ -1736,7 +1931,8 @@ private final class Qwen4ExpNGramEmbedding: Module {
+@@ -1736,7 +2027,8 @@ private final class Qwen4ExpNGramEmbedding: Module {
      }
 
      func callAsFunction(
@@ -774,10 +943,42 @@ index d89a6070..46773f85 100644
      ) -> MLXArray {
          let n = ngramSize
          // Slot 3 holds `token ^ eos`: XOR with eos again gives the token, and the
-@@ -1755,6 +1951,15 @@ private final class Qwen4ExpNGramEmbedding: Module {
+@@ -1755,6 +2047,47 @@ private final class Qwen4ExpNGramEmbedding: Module {
              checkpoint.slots[3] = checkpoint.window(history, n: n - 1) ^ eosTokenId
          }
 
++        return embed(history, pending: pending)
++    }
++
++    // Construct exactly n-1 predecessors per suffix. Include the shared
++    // ancestors as hash context but gather their embedding rows only once.
++    func fork(_ ids: MLXArray, tree: BadgerTree, cache: MambaCache, pending: MLXArray)
++        -> (rows: MLXArray, history: MLXArray)
++    {
++        let n = ngramSize - 1
++        let previous = cache[3].map { $0 ^ eosTokenId }
++            ?? MLXArray.full([1, n], values: MLXArray(eosTokenId), dtype: .int32)
++        let history = concatenated([previous, ids.asType(.int32)], axis: 1)
++        let inputs = tree.paths.map { path in
++            let prefix = history[0..., path.common..<(path.common+n)]
++            let suffix = ids[0..., path.range].asType(.int32)
++            return concatenated([prefix, suffix], axis: 1)
++        }
++        if let badgerRows {
++            // Synchronize the small histories together, before the earlier
++            // layers are enqueued, instead of stalling once for each path.
++            if overlapRows {
++                eval(inputs)
++                asyncEval(pending)
++            }
++            let rows = inputs.map { badgerRows($0, multipliers, headVocabSizes, eosTokenId) }
++            return (concatenated(rows, axis: 1), history)
++        }
++        return (concatenated(inputs.map { embed($0, pending: pending) }, axis: 1), history)
++    }
++
++    private func embed(_ history: MLXArray, pending: MLXArray) -> MLXArray {
++        let n = ngramSize
 +        if let badgerRows {
 +            if overlapRows {
 +                // Read the IDs before submitting earlier layers. Otherwise the
@@ -790,17 +991,60 @@ index d89a6070..46773f85 100644
          if ngramSize >= 2,
              qwen4ExpSupportsNGramEmbedding(ngramEmbedding, headsPerNgram: headsPerNgram)
          {
-@@ -1850,7 +2055,8 @@ private final class Qwen4ExpPLELayer: Module {
+@@ -1850,8 +2183,13 @@ private final class Qwen4ExpPLELayer: Module {
              // Padding reads as EOS, like the start of a prompt.
              ids = MLX.where(mask, ids, MLXArray(pleEmbedding.eosTokenId, dtype: ids.dtype))
          }
 -        let embedding = pleEmbedding(ids, cache: cache, checkpoint: checkpoint)
 +        let embedding = pleEmbedding(
 +            ids, cache: cache, pending: hidden, checkpoint: checkpoint)
++        let gated = gatedEmbedding(hidden, embedding, mask: mask)
++        return gated + shortConv(normConv(gated), cache: cache, checkpoint: checkpoint)
++    }
 
++    private func gatedEmbedding(_ hidden: MLXArray, _ embedding: MLXArray, mask: MLXArray?) -> MLXArray {
          let prefix = Array(hidden.shape.dropLast())
          let key = normKey(keyProj(embedding)).reshaped(prefix + [hc, d])
-@@ -1887,7 +2093,7 @@ private final class Qwen4ExpDecoderLayer: Module {
+         let value = valueProj(embedding)
+@@ -1864,7 +2202,36 @@ private final class Qwen4ExpPLELayer: Module {
+             gated = MLX.where(mask[.ellipsis, .newAxis], gated, MLXArray(0, dtype: gated.dtype))
+         }
+
+-        return gated + shortConv(normConv(gated), cache: cache, checkpoint: checkpoint)
++        return gated
++    }
++
++    func fork(
++        _ hidden: MLXArray, ids: MLXArray, tree: BadgerTree,
++        cache: MambaCache, checkpoint: Qwen4ExpRecurrentCheckpoint
++    ) -> MLXArray {
++        let (embedding, history) = pleEmbedding.fork(ids, tree: tree, cache: cache, pending: hidden)
++        let n = shortConvStateLength
++        let state = cache[2] ?? MLXArray.zeros([1, n, hidden.dim(-1)], dtype: hidden.dtype)
++        // Keep the original projection shapes and the per-path convolution
++        // inputs. A larger packed projection can change FP16 rounding.
++        var inputs = [MLXArray]()
++        let outputs = tree.paths.map { path in
++            let gated = gatedEmbedding(path.rows(hidden), path.rows(embedding), mask: nil)
++            let full = concatenated([state, normConv(gated)], axis: 1)
++            inputs.append(full)
++            return gated + silu(conv1d(full))
++        }
++        let context = pleEmbedding.ngramSize - 1, eos = pleEmbedding.eosTokenId
++        tree.save { i, path in
++            let full = inputs[i]
++            let tokens = concatenated([history[0..., ..<(context+path.common)],
++                                       ids[0..., path.range].asType(.int32)], axis: 1)
++            checkpoint.slots[2] = checkpoint.window(full, n: n)
++            checkpoint.slots[3] = checkpoint.window(tokens, n: context) ^ eos
++            cache[2] = keepLast(full, n: n, lengths: cache.currentLengths)
++            cache[3] = keepLast(tokens, n: context, lengths: cache.currentLengths) ^ eos
++        }
++        return tree.join(outputs)
+     }
+ }
+
+@@ -1887,7 +2254,7 @@ private final class Qwen4ExpDecoderLayer: Module {
          } else {
              _selfAttn.wrappedValue = Qwen4ExpAttention(args)
          }
@@ -809,7 +1053,7 @@ index d89a6070..46773f85 100644
          // `ple_layer_ids` counts layers from 1.
          if let pleIndex = args.pleLayerIds.firstIndex(of: layerIndex + 1) {
              _ple.wrappedValue = Qwen4ExpPLELayer(args, pleLayerIndex: pleIndex)
-@@ -1910,7 +2116,7 @@ private final class Qwen4ExpDecoderLayer: Module {
+@@ -1910,7 +2277,7 @@ private final class Qwen4ExpDecoderLayer: Module {
      ) -> MLXArray {
          // Decoding one token runs the layer as compiled traces, which merge the elementwise
          // steps. The attention and its caches stay outside: the caches grow every token.
@@ -818,7 +1062,7 @@ index d89a6070..46773f85 100644
              // The PLE keeps its own verify checkpoint, which the layer trace does not.
              if isLinear, let cache = cache as? ArraysCache, cache.currentLengths == nil,
                  ple == nil || (checkpointAfter ?? h.dim(1)) >= h.dim(1) || !(cache is MambaCache)
-@@ -1922,7 +2128,8 @@ private final class Qwen4ExpDecoderLayer: Module {
+@@ -1922,7 +2289,8 @@ private final class Qwen4ExpDecoderLayer: Module {
                  precondition(ple == nil, "a PLE layer decodes without a checkpoint")
              }
              if !isLinear, ple == nil, let cache = cache as? CacheList {
@@ -828,7 +1072,7 @@ index d89a6070..46773f85 100644
              }
          }
          var h = h
-@@ -1967,7 +2174,8 @@ private final class Qwen4ExpDecoderLayer: Module {
+@@ -1967,7 +2335,8 @@ private final class Qwen4ExpDecoderLayer: Module {
          if x.size == x.dim(-1) {
              return mlpHyperConnection.injectResidual(h, mlp(x), inject!)
          }
@@ -838,21 +1082,38 @@ index d89a6070..46773f85 100644
      }
 
      // MARK: Compiled decoding
-@@ -1985,7 +2193,7 @@ private final class Qwen4ExpDecoderLayer: Module {
+@@ -1985,7 +2354,7 @@ private final class Qwen4ExpDecoderLayer: Module {
          tracedFusion.validate(
              [
                  compiledLinearLayer, compiledLinearCheckpointLayer, compiledAttentionInput,
 -                compiledAttentionOutput,
-+                compiledAttentionOutput, compiledAttentionVerify, compiledFork,
++                compiledAttentionOutput, compiledAttentionVerify, compiledAttentionFork, compiledFork,
              ], for: fusionState)
      }
 
-@@ -2008,12 +2216,64 @@ private final class Qwen4ExpDecoderLayer: Module {
+@@ -1993,7 +2362,7 @@ private final class Qwen4ExpDecoderLayer: Module {
+         state: { [$0] + $0.fusedModules }
+     ) { layer, arguments in
+         let (x, inject) = layer.attnHyperConnection(arguments[0])
+-        let (out, convState, recurrentState) = layer.linearAttn!.forward(
++        let (out, convState, recurrentState, _) = layer.linearAttn!.forward(
+             x, mask: nil, convState: arguments[1], recurrentState: arguments[2], lengths: nil)
+         return [layer.mlpBlock(arguments[0], injecting: out, inject!), convState, recurrentState]
+     }
+@@ -2003,17 +2372,76 @@ private final class Qwen4ExpDecoderLayer: Module {
+         state: { [$0] + $0.fusedModules }
+     ) { layer, arguments in
+         let checkpoint = Qwen4ExpRecurrentCheckpoint(split: 1)
+-        let (x, inject) = layer.attnHyperConnection(arguments[0])
+-        let (out, convState, recurrentState) = layer.linearAttn!.forward(
++        let (x, inject) = layer.attnHyperConnection(arguments[0], packedInject: badgerFuseRecurrent)
++        let (out, convState, recurrentState, sums) = layer.linearAttn!.forward(
              x, mask: nil, convState: arguments[1], recurrentState: arguments[2], lengths: nil,
-             checkpoint: checkpoint)
+-            checkpoint: checkpoint)
++            checkpoint: checkpoint, deferOutput: badgerFuseRecurrent)
          return [
 -            layer.mlpBlock(arguments[0], injecting: out, inject!), convState, recurrentState,
-+            layer.mlpBlock(arguments[0], injecting: out, inject!, verifying: true),
++            layer.linearMLP(arguments[0], out, inject!, sums: sums, forked: false),
 +            convState, recurrentState,
              checkpoint.slots[0]!,
              checkpoint.slots[1]!,
@@ -862,35 +1123,42 @@ index d89a6070..46773f85 100644
 +    private let compiledFork = CompiledTrace<Qwen4ExpDecoderLayer>(
 +        state: { [$0] + $0.fusedModules }
 +    ) { layer, args in
-+        let (x, inject) = layer.attnHyperConnection(args[0])
-+        let result = layer.linearAttn!.fork(x, tree: args[1], conv: args[2], state: args[3])
-+        return [layer.mlpBlock(args[0], injecting: result[0], inject!, verifying: true)] + result.dropFirst()
++        let (x, inject) = layer.attnHyperConnection(args[0], packedInject: badgerFuseRecurrent)
++        let (result, sums) = layer.linearAttn!.fork(x, tree: args[1], conv: args[2], state: args[3])
++        return [layer.linearMLP(args[0], result[0], inject!, sums: sums, forked: true)] + result.dropFirst()
 +    }
 +
 +    func verifyFork(_ hidden: MLXArray, ids: MLXArray, tree: BadgerTree, caches: [KVCache]) -> MLXArray {
 +        validateTraces()
 +        if isLinear {
 +            let states = caches.map { $0 as! MambaCache }
++            let shared = tree.shared
 +            let checkpoints = states.map { _ in Qwen4ExpRecurrentCheckpoint(split: 1) }
 +            var h = hidden
 +            if let ple {
-+                let embeddings = tree.paths.enumerated().map { i, path in
-+                    ple(path.rows(hidden), ids: path.rows(ids), cache: states[i],
-+                        mask: nil, checkpoint: checkpoints[i])
++                if shared {
++                    h = h + ple.fork(hidden, ids: ids, tree: tree, cache: states[0],
++                                     checkpoint: checkpoints[0])
++                } else {
++                    let embeddings = tree.paths.enumerated().map { i, path in
++                        ple(path.rows(hidden), ids: path.rows(ids), cache: states[i],
++                            mask: nil, checkpoint: checkpoints[i])
++                    }
++                    h = h + tree.join(embeddings)
 +                }
-+                h = h + tree.join(embeddings)
 +            }
 +            let result = compiledFork(self, [h, tree.table, states[0][0]!, states[0][1]!])
 +            tree.save { i, path in
-+                let cache = states[i], last = path.range.upperBound - 1
++                let index = shared ? 0 : i
++                let cache = states[index], last = path.range.upperBound - 1
 +                for slot in 0...1 {
 +                    let rows = result[2+slot]
 +                    let suffix = rows[path.range.lowerBound..<last]
-+                    checkpoints[i].slots[slot] = path.common == 0 ? suffix :
++                    checkpoints[index].slots[slot] = path.common == 0 ? suffix :
 +                        (path.range.count == 1 ? rows[..<path.common] :
 +                            concatenated([rows[..<path.common], suffix], axis: 0))
 +                }
-+                checkpoints[i].save(to: cache)
++                checkpoints[index].save(to: cache)
 +                cache[0] = result[2][last..<(last+1)]
 +                cache[1] = result[1][i..<(i+1)]
 +                cache.advance(path.common + path.range.count)
@@ -902,18 +1170,18 @@ index d89a6070..46773f85 100644
 +        // The ordinary output trace caps grouped MoE at eight tokens.
 +        // A wider fork must use the verification trace just like recurrent
 +        // layers, or each attention layer falls back to separate projections.
-+        let wide = badgerGroupFork && badgerGroupedExperts && !badgerFlashFast
++        let wide = (badgerGroupFork || badgerDensity || badgerColumnMoE) && badgerGroupedExperts && !badgerFlashFast
 +            && hidden.dim(1) > qwen4ExpKernelRows
 +        // Keep the wide fallback unless grouping was separately enabled.
 +        let direct = badgerDirectMetal && !badgerFlashFast && hidden.dim(1) <= qwen4ExpKernelRows
-+        let trace = wide || direct ? compiledAttentionVerify : compiledAttentionOutput
++        let trace = (badgerDensity || badgerColumnMoE) ? compiledAttentionFork : (wide || direct ? compiledAttentionVerify : compiledAttentionOutput)
 +        return trace(self, [hidden, y, input[1]])[0]
 +    }
 +
      private let compiledAttentionInput = CompiledTrace<Qwen4ExpDecoderLayer>(
          state: { [$0] + $0.fusedModules }
      ) { layer, arguments in
-@@ -2027,13 +2287,21 @@ private final class Qwen4ExpDecoderLayer: Module {
+@@ -2027,13 +2455,47 @@ private final class Qwen4ExpDecoderLayer: Module {
          return [layer.mlpBlock(arguments[0], injecting: arguments[1], arguments[2])]
      }
 
@@ -923,21 +1191,62 @@ index d89a6070..46773f85 100644
 +        [layer.mlpBlock(arguments[0], injecting: arguments[1], arguments[2], verifying: true)]
 +    }
 +
++    // A sibling may change the route count for an expert. Keep one
++    // arithmetic path on every branch, including narrow packed trees.
++    private let compiledAttentionFork = CompiledTrace<Qwen4ExpDecoderLayer>(
++        state: { [$0] + $0.fusedModules }
++    ) { layer, arguments in
++        [layer.mlpBlock(arguments[0], injecting: arguments[1], arguments[2],
++                        verifying: true, forked: true)]
++    }
++
++    // Only checkpoint and fork traces may defer the recurrent output projection.
++    private func linearMLP(_ hyper: MLXArray, _ out: MLXArray, _ inject: MLXArray,
++                           sums: MLXArray?, forked: Bool) -> MLXArray {
++        guard badgerFuseRecurrent else {
++            return mlpBlock(hyper, injecting: out, inject, verifying: true, forked: forked)
++        }
++        let projection = linearAttn!.outProj
++        if let h = badgerRecurrentInject(out, projection, hyper, inject, sums: sums) {
++            let (x, gate) = mlpHyperConnection(h)
++            return mlp.forward(x, residual: (h, gate!, mlpHyperConnection),
++                               verifying: true, forked: forked)
++        }
++        let tail = inject.dim(-1) == 324 ? inject[.ellipsis, 320...] : inject
++        return mlpBlock(hyper, injecting: badgerDense8(out, projection, verify: true),
++                        tail, verifying: true, forked: forked)
++    }
++
      /// The MoE block with its hyper-connection, inside a layer trace, after the attention
      /// output `out` is injected into the streams `hyper`.
 -    private func mlpBlock(_ hyper: MLXArray, injecting out: MLXArray, _ inject: MLXArray)
 +    private func mlpBlock(
-+        _ hyper: MLXArray, injecting out: MLXArray, _ inject: MLXArray, verifying: Bool = false)
++        _ hyper: MLXArray, injecting out: MLXArray, _ inject: MLXArray, verifying: Bool = false, forked: Bool = false)
          -> MLXArray
      {
          let (h, x, mlpInject) = mlpHyperConnection.injectAndMix(hyper, out, inject)
 -        return mlp.forward(x, residual: (h, mlpInject!, mlpHyperConnection))
 +        return mlp.forward(
-+            x, residual: (h, mlpInject!, mlpHyperConnection), verifying: verifying)
++            x, residual: (h, mlpInject!, mlpHyperConnection), verifying: verifying, forked: forked)
      }
 
      /// A few tokens through the compiled linear layer, or `nil` for a checkpoint it does not
-@@ -2052,7 +2320,7 @@ private final class Qwen4ExpDecoderLayer: Module {
+@@ -2044,15 +2506,20 @@ private final class Qwen4ExpDecoderLayer: Module {
+         let checkpointed = (checkpointAfter ?? h.dim(1)) < h.dim(1) && cache is MambaCache
+         guard !checkpointed || checkpointAfter == 1 else { return nil }
+         validateTraces()
+-        let initial = linearAttn!.initialStates(batch: h.dim(0), dtype: h.dtype)
+-        let arguments = [h, cache[0] ?? initial.conv, cache[1] ?? initial.recurrent]
++        let arguments: [MLXArray]
++        if let conv = cache[0], let state = cache[1] {
++            arguments = [h, conv, state]
++        } else {
++            let initial = linearAttn!.initialStates(batch: h.dim(0), dtype: h.dtype)
++            arguments = [h, cache[0] ?? initial.conv, cache[1] ?? initial.recurrent]
++        }
+         let out =
+             checkpointed
+             ? compiledLinearCheckpointLayer(self, arguments) : compiledLinearLayer(self, arguments)
          cache[0] = out[1]
          cache[1] = out[2]
          if checkpointed, let cache = cache as? MambaCache {
@@ -946,7 +1255,7 @@ index d89a6070..46773f85 100644
          }
          cache.advance(h.dim(1))
          return out[0]
-@@ -2060,16 +2328,34 @@ private final class Qwen4ExpDecoderLayer: Module {
+@@ -2060,16 +2527,34 @@ private final class Qwen4ExpDecoderLayer: Module {
 
      private func decodeAttentionLayer(
          _ h: MLXArray, mask: MLXFast.ScaledDotProductAttentionMaskMode, cache: CacheList,
@@ -955,8 +1264,9 @@ index d89a6070..46773f85 100644
      ) -> MLXArray {
          validateTraces()
          let input = compiledAttentionInput(self, [h])
-         let out = selfAttn!(input[0], mask: mask, cache: cache, rotary: rotary)
+-        let out = selfAttn!(input[0], mask: mask, cache: cache, rotary: rotary)
 -        return compiledAttentionOutput(self, [h, out, input[1]])[0]
++        let out = selfAttn!(input[0], mask: mask, cache: cache, rotary: rotary, verifying: verifying)
 +        let trace = verifying && (badgerFlashFast || badgerDirectMetal) ? compiledAttentionVerify : compiledAttentionOutput
 +        return trace(self, [h, out, input[1]])[0]
      }
@@ -983,7 +1293,7 @@ index d89a6070..46773f85 100644
      let configuration: Qwen4ExpTextConfiguration
      let hc: Int
      let firstAttention: Int
-@@ -2099,6 +2385,22 @@ package final class Qwen4ExpModelInner: Module {
+@@ -2099,6 +2584,22 @@ package final class Qwen4ExpModelInner: Module {
      package var decoderLayers: [Module] { layers }
 
      /// The n-gram tables of the PLE layers. Only lookups read them.
@@ -1006,7 +1316,24 @@ index d89a6070..46773f85 100644
      package var ngramTables: [Embedding] {
          layers.flatMap { $0.ple?.pleEmbedding.ngramEmbedding ?? [] }
      }
-@@ -2142,7 +2444,8 @@ package final class Qwen4ExpModelInner: Module {
+@@ -2112,6 +2613,16 @@ package final class Qwen4ExpModelInner: Module {
+         }
+     }
+
++    package func prepareTiledInputs() -> Int {
++        var ready = 0
++        for layer in layers {
++            if layer.linearAttn?.prepareTiledInput() == true || layer.selfAttn?.prepareTiledInput() == true {
++                ready += 1
++            }
++        }
++        return ready
++    }
++
+     /// Fuse the quantized projections that read the same input; see `Qwen4ExpFusedProjection`.
+     package func prepareFusedProjections() throws {
+         for layer in layers {
+@@ -2142,7 +2653,8 @@ package final class Qwen4ExpModelInner: Module {
      ///   recurrent caches keep their state after them.
      package func forward(
          _ ids: MLXArray, embeddings: MLXArray? = nil, cache: [KVCache]?,
@@ -1016,7 +1343,7 @@ index d89a6070..46773f85 100644
      ) -> (mixed: MLXArray, streams: MLXArray) {
          var h = embeddings ?? embedTokens(ids)
 
-@@ -2153,25 +2456,74 @@ package final class Qwen4ExpModelInner: Module {
+@@ -2153,25 +2665,74 @@ package final class Qwen4ExpModelInner: Module {
          let convMask = (cache?[firstLinear] as? ArraysCache)?.makeMask(N: h.dim(1))
          let rotary = rotary(positions: positions, batch: h.dim(0), length: h.dim(1), cache: cache)
 
@@ -1037,14 +1364,15 @@ index d89a6070..46773f85 100644
 +                }
 +            }
 +            if checkpointAfter != nil { submitVerification(h, after: i + 1) }
-+        }
+         }
+-        return (hyperConnectionMixer(h).mixed, h)
 +        return (hyperConnectionMixer(h).mixed, badgerDFlash2 ? (prepared ?? concatenated(taps, axis: 2)) : h)
 +    }
 +
 +    package func verifyFork(_ ids: MLXArray, caches: [[KVCache]], common: [Int], ends: [Int],
 +                            onDraft: ((MLXArray) -> Void)?) -> (MLXArray, MLXArray, (Int) -> Void) {
-+        precondition(badgerDFlash2 && caches.count == ends.count && ids.dim(0) == 1)
-+        let tree = BadgerTree(common: common, ends: ends, count: ids.dim(1))
++        precondition(badgerDFlash2 && (caches.count == 1 || caches.count == ends.count) && ids.dim(0) == 1)
++        let tree = BadgerTree(common: common, ends: ends, count: ids.dim(1), shared: caches.count == 1)
 +        var h = tiled(embedTokens(ids), repetitions: [1, 1, hc])
 +        var taps = [MLXArray]()
 +        var prepared: MLXArray?
@@ -1059,8 +1387,7 @@ index d89a6070..46773f85 100644
 +                }
 +            }
 +            submitVerification(h, after: i + 1)
-         }
--        return (hyperConnectionMixer(h).mixed, h)
++        }
 +        return (hyperConnectionMixer(h).mixed, prepared ?? concatenated(taps, axis: 2), tree.commit.finish)
      }
 
@@ -1094,7 +1421,7 @@ index d89a6070..46773f85 100644
          }
          if processed > 0 { eval(cache) }
          let last = forward(ids[0..., processed...], cache: cache)
-@@ -2257,7 +2609,9 @@ extension Qwen4ExpModelInner {
+@@ -2257,7 +2818,9 @@ extension Qwen4ExpModelInner {
      {
          // HF and mlx-vlm (flat layout, `shards.{i}` n-gram names) store these norms as
          // `w` for a `1 + w` scale; other checkpoints already hold `1 + w`.
@@ -1105,7 +1432,7 @@ index d89a6070..46773f85 100644
              key.hasPrefix("model.language_model.")
                  || (key.hasPrefix("language_model.") && key.contains(".ngram_embedding.shards."))
          }
-@@ -2310,6 +2664,10 @@ extension Qwen4ExpModelInner {
+@@ -2310,6 +2873,10 @@ extension Qwen4ExpModelInner {
                  $0.hasPrefix("\(prefix)shards.") && $0.hasSuffix(".weight")
              }
              let sizes = try ngramEmbedding(forKey: key).headVocabSizes
@@ -1116,7 +1443,7 @@ index d89a6070..46773f85 100644
              try Self.moveQuantization(
                  &checkpoint, from: (0 ..< count).map { "\(prefix)shards.\($0)" },
                  to: sizes.indices.map { "\(prefix)\($0)" })
-@@ -2649,7 +3007,7 @@ package final class Qwen4ExpMTPPredictor: Module {
+@@ -2649,7 +3216,7 @@ package final class Qwen4ExpMTPPredictor: Module {
 
      /// The head's streams after its layers, for `tokens` `[B, L]` and the streams `[B, L, hc *
      /// hidden]` that predicted them.
@@ -1125,7 +1452,7 @@ index d89a6070..46773f85 100644
          _ tokens: MLXArray, streams: MLXArray, target: any Qwen4ExpMTPTarget, cache: [KVCache]
      ) -> MLXArray {
          let embedding = fcEmbedding(preFCNormEmbedding(target.qwen4ExpModel.embedTokens(tokens)))
-@@ -2667,7 +3025,7 @@ package final class Qwen4ExpMTPPredictor: Module {
+@@ -2667,7 +3234,7 @@ package final class Qwen4ExpMTPPredictor: Module {
      }
 
      /// The token the head predicts after the last row of `streams`.
@@ -1134,7 +1461,7 @@ index d89a6070..46773f85 100644
          _ streams: MLXArray, target: any Qwen4ExpMTPTarget, sampler: any LogitSampler
      ) -> MLXArray {
          let hidden = hyperConnectionMixer(streams[0..., (-1)..., 0...]).mixed
-@@ -2676,6 +3034,23 @@ package final class Qwen4ExpMTPPredictor: Module {
+@@ -2676,6 +3243,23 @@ package final class Qwen4ExpMTPPredictor: Module {
                  hidden: hidden, targetEmbedTokens: target.qwen4ExpModel.embedTokens,
                  lmHead: target.qwen4ExpLMHead, sampler: sampler)
          }
@@ -1158,7 +1485,7 @@ index d89a6070..46773f85 100644
          let common = head.common(hidden)
          let special = head.special(hidden)
          let skipped = MLXArray.full(
-@@ -2688,7 +3063,10 @@ package final class Qwen4ExpMTPPredictor: Module {
+@@ -2688,7 +3272,10 @@ package final class Qwen4ExpMTPPredictor: Module {
      /// The rows of the target's output projection the head drafts over: the 65,536 lowest token
      /// ids, which text mostly uses, and the special tokens from the first end token on. The
      /// target verifies every draft over the whole vocabulary.
@@ -1169,7 +1496,7 @@ index d89a6070..46773f85 100644
          let source: MLXArray
          let common: QuantizedLinear
          let special: QuantizedLinear
-@@ -2714,8 +3092,19 @@ package final class Qwen4ExpMTPPredictor: Module {
+@@ -2714,8 +3301,19 @@ package final class Qwen4ExpMTPPredictor: Module {
                      biases: lmHead.biases?[range], groupSize: lmHead.groupSize,
                      bits: lmHead.bits, mode: lmHead.mode)
              }
@@ -1190,26 +1517,54 @@ index d89a6070..46773f85 100644
                  special: rows(special ..< configuration.vocabularySize),
                  skipped: special - first)
              draftHeadCache = head
-@@ -2822,3 +3211,5 @@ package final class Qwen4ExpMTPPredictor: Module {
+@@ -2822,3 +3420,5 @@ package final class Qwen4ExpMTPPredictor: Module {
          "q_norm.weight", "k_norm.weight", "q_layernorm.weight", "k_layernorm.weight",
      ]
  }
 +
 +package let badgerPagedQ8 = ProcessInfo.processInfo.environment["BADGER_FLASH_Q8_SLOTS"] != nil
 diff --git a/Libraries/MLXLMCommon/Models/Qwen4ExpKernels.swift b/Libraries/MLXLMCommon/Models/Qwen4ExpKernels.swift
-index 79bd65e9..a77ddfb4 100644
+index 79bd65e9..140c0eee 100644
 --- a/Libraries/MLXLMCommon/Models/Qwen4ExpKernels.swift
 +++ b/Libraries/MLXLMCommon/Models/Qwen4ExpKernels.swift
-@@ -46,7 +46,7 @@ private final class Qwen4ExpKernels: Sendable {
-             name: "qwen4_exp_gated_delta_net",
-             inputNames: [
-                 "qkv", "z", "b", "a", "conv_state", "conv_w", "a_log", "dt_bias", "state_in",
+@@ -16,6 +16,7 @@ private final class Qwen4ExpKernels: Sendable {
+     let hyperConnectionInjectDown: MLXFast.MLXFastKernel
+     let router: MLXFast.MLXFastKernel
+     let gatedDeltaNet: MLXFast.MLXFastKernel
++    let deltaWithSums: MLXFast.MLXFastKernel
+     let moeCombine: MLXFast.MLXFastKernel
+     let moeCombineInject: MLXFast.MLXFastKernel
+     let ngramEmbeddingFirst: MLXFast.MLXFastKernel
+@@ -42,16 +43,19 @@ private final class Qwen4ExpKernels: Sendable {
+         router = MLXFast.metalKernel(
+             name: "qwen4_exp_router", inputNames: ["x", "w"], outputNames: ["logits"],
+             source: routerSource)
++        let deltaInputs = [
++            "qkv", "z", "b", "a", "conv_state", "conv_w", "a_log", "dt_bias", "state_in",
++            "norm_w", "scales", "params", "tree",
++        ]
++        let deltaOutputs = [
++            "y", "new_conv_state", "state_out", "checkpoint_conv_state", "checkpoint_state",
++        ]
+         gatedDeltaNet = MLXFast.metalKernel(
+-            name: "qwen4_exp_gated_delta_net",
+-            inputNames: [
+-                "qkv", "z", "b", "a", "conv_state", "conv_w", "a_log", "dt_bias", "state_in",
 -                "norm_w", "scales", "params",
-+                "norm_w", "scales", "params", "tree",
-             ],
-             outputNames: [
-                 "y", "new_conv_state", "state_out", "checkpoint_conv_state", "checkpoint_state",
-@@ -65,7 +65,7 @@ private final class Qwen4ExpKernels: Sendable {
+-            ],
+-            outputNames: [
+-                "y", "new_conv_state", "state_out", "checkpoint_conv_state", "checkpoint_state",
+-            ],
+-            source: gatedDeltaNetSource,
++            name: "qwen4_exp_gated_delta_net", inputNames: deltaInputs, outputNames: deltaOutputs,
++            source: gatedDeltaNetSource, header: mlxOperationsHeader)
++        deltaWithSums = MLXFast.metalKernel(
++            name: "qwen4_exp_gated_delta_net_sums", inputNames: deltaInputs,
++            outputNames: deltaOutputs + ["sums"], source: "#define RECURRENT_SUMS 1\n" + gatedDeltaNetSource,
+             header: mlxOperationsHeader)
+         let combine = ["sorted", "inverse", "logits", "shared_gate", "shared"]
+         moeCombine = MLXFast.metalKernel(
+@@ -65,7 +69,7 @@ private final class Qwen4ExpKernels: Sendable {
              name: "qwen4_exp_moe_experts_up",
              inputNames: [
                  "x", "idx", "gw", "gs", "gb", "uw", "us", "ub", "shw", "shs", "shb", "suw", "sus",
@@ -1218,7 +1573,7 @@ index 79bd65e9..a77ddfb4 100644
              ],
              outputNames: ["act", "shared_gate"], source: moeExpertsUpSource,
              header: mlxOperationsHeader)
-@@ -365,6 +365,10 @@ private let hyperConnectionUpSplitSource = """
+@@ -365,6 +369,10 @@ private let hyperConnectionUpSplitSource = """
  /// The most token rows the decode kernels take: up to it, mlx runs each row through the same
  /// matrix-vector arithmetic, and its gated delta step runs token by token.
  let qwen4ExpKernelRows = 8
@@ -1229,7 +1584,7 @@ index 79bd65e9..a77ddfb4 100644
 
  /// Whether ``qwen4ExpHyperConnection(_:normWeight:eps:down:up:streams:lowrank:)`` runs for
  /// the rows of `hyper` with these projections.
-@@ -486,6 +490,7 @@ func qwen4ExpHyperConnectionStep(
+@@ -486,6 +494,7 @@ func qwen4ExpHyperConnectionStep(
  /// and the gated RMSNorm. With SPLIT > 0, also the states after the first SPLIT tokens.
  private let gatedDeltaNetSource = """
          constexpr int C = 2 * HK * DK + HV * DV;
@@ -1237,7 +1592,7 @@ index 79bd65e9..a77ddfb4 100644
          constexpr int R = HV / HK;
          constexpr int NPT = DK / 32;
          constexpr int ROWS = DV / 32;
-@@ -495,11 +500,11 @@ private let gatedDeltaNetSource = """
+@@ -495,11 +504,11 @@ private let gatedDeltaNetSource = """
          uint lane = thread_index_in_simdgroup;
          uint sg = simdgroup_index_in_threadgroup;
 
@@ -1254,7 +1609,7 @@ index 79bd65e9..a77ddfb4 100644
 
          // The q, k and v channels of this head; the q and k channels of a key head are shared,
          // and its first value head stores their conv states.
-@@ -516,24 +521,39 @@ private let gatedDeltaNetSource = """
+@@ -516,24 +525,39 @@ private let gatedDeltaNetSource = """
              for (int n = 0; n < NPT; ++n) state[i][n] = is[NPT * lane + n];
          }
 
@@ -1307,7 +1662,7 @@ index 79bd65e9..a77ddfb4 100644
                  float acc = 0;
                  float xs[DK / 32];
                  for (int i = 0; i < DK / 32; i++) {
-@@ -543,82 +563,115 @@ private let gatedDeltaNetSource = """
+@@ -543,82 +567,133 @@ private let gatedDeltaNetSource = """
                  acc = simd_sum(acc);
                  float inv = metal::precise::rsqrt(
                      simd_sum(lane == 0 ? acc : 0.0f) / DK + params[0]);
@@ -1419,17 +1774,35 @@ index 79bd65e9..a77ddfb4 100644
 +            for (int i = 0; i < DV / 32; i++) {
 +                float x = yt[t][lane * (DV / 32) + i];
 +                acc += x * x;
-+            }
+             }
+-            threadgroup_barrier(mem_flags::mem_threadgroup);
 +            acc = simd_sum(acc);
 +            float inv = metal::precise::rsqrt(
 +                simd_sum(lane == 0 ? acc : 0.0f) / DV + params[1]);
++            #ifdef RECURRENT_SUMS
++            float4 values;
++            #endif
 +            for (int i = 0; i < DV / 32; i++) {
 +                int r = lane * (DV / 32) + i;
 +                T o = norm_w[r] * static_cast<T>(static_cast<float>(yt[t][r]) * inv);
 +                float zg = mlx_sigmoid(static_cast<float>(PACK ? qkv[t * STRIDE + C + h * DV + r] : z[(t * HV + h) * DV + r]));
-+                y[(t * HV + h) * DV + r] = static_cast<T>(static_cast<float>(o) * zg);
-             }
--            threadgroup_barrier(mem_flags::mem_threadgroup);
++                T value = static_cast<T>(static_cast<float>(o) * zg);
++                y[(t * HV + h) * DV + r] = value;
++                #ifdef RECURRENT_SUMS
++                values[i] = float(value);
++                #endif
++            }
++            #ifdef RECURRENT_SUMS
++            // Pairs of lanes hold eight adjacent channels. Reuse these rounded
++            // activations for every affine output row, in the original order.
++            float4 next = simd_shuffle_xor(values, 1);
++            if ((lane & 1) == 0) {
++                float sum = 0;
++                for (int i=0; i<4; ++i) sum += values[i];
++                for (int i=0; i<4; ++i) sum += next[i];
++                sums[(t * HV + h) * (DV / 8) + lane/2] = sum;
++            }
++            #endif
          }
 
          for (int i = 0; i < ROWS; i++) {
@@ -1465,24 +1838,31 @@ index 79bd65e9..a77ddfb4 100644
                  }
              }
          }
-@@ -656,31 +709,42 @@ func qwen4ExpGatedDeltaNet(
+@@ -656,34 +731,50 @@ func qwen4ExpGatedDeltaNet(
      qkv: MLXArray, z: MLXArray, b: MLXArray, a: MLXArray, convState: MLXArray,
      convWeight: MLXArray, aLog: MLXArray, dtBias: MLXArray, state: MLXArray,
      normWeight: MLXArray, keyHeads: Int, valueHeads: Int, keyHeadDim: Int,
 -    valueHeadDim: Int, normEps: Float, checkpointAfter: Int? = nil
+-) -> (y: MLXArray, convState: MLXArray, state: MLXArray, checkpoint: (MLXArray, MLXArray)?) {
 +    valueHeadDim: Int, normEps: Float, checkpointAfter: Int? = nil, packed: MLXArray? = nil,
-+    tree: MLXArray? = nil, snapshots: Int = 1
- ) -> (y: MLXArray, convState: MLXArray, state: MLXArray, checkpoint: (MLXArray, MLXArray)?) {
++    tree: MLXArray? = nil, snapshots: Int = 1, projectionSums: Bool = false
++) -> (y: MLXArray, convState: MLXArray, state: MLXArray, checkpoint: (MLXArray, MLXArray)?, sums: MLXArray?) {
      let dtype = qkv.dtype
      let tokens = qkv.dim(1)
      let kernelSize = convWeight.dim(1)
      let convShape = [1, kernelSize - 1, convState.dim(-1)]
      let split = checkpointAfter ?? 0
-+    let compact = tree != nil || (badgerCompactDelta && split == 1 && tokens >= 4 && keyHeadDim == 128 && valueHeadDim == 128)
++    let compact = tree != nil || (badgerCompactDelta && split == 1
++        && tokens >= badgerCompactMinRows && keyHeadDim == 128 && valueHeadDim == 128)
 +    let saved = tree == nil ? tokens - 1 : tokens
      // As the unfused step scales q and k and sets the epsilon of their norms.
      let invScale = pow(Float(keyHeadDim), -0.5)
-     let out = Qwen4ExpKernels.shared.gatedDeltaNet(
+-    let out = Qwen4ExpKernels.shared.gatedDeltaNet(
++    let withSums = projectionSums && valueHeads == 48 && valueHeadDim == 128 && dtype == .float16
++        && (badgerDenseMinRows...8).contains(tokens) && !(badgerM5 && tokens >= 6) && !badgerInt8
++    let kernels = Qwen4ExpKernels.shared
++    let kernel = withSums ? kernels.deltaWithSums : kernels.gatedDeltaNet
++    let out = kernel(
          [
 -            qkv.reshaped(-1), z.reshaped(-1), b.reshaped(-1), a.reshaped(-1),
 +            // In packed mode only the first buffer is read. Bind the same array to
@@ -1505,21 +1885,27 @@ index 79bd65e9..a77ddfb4 100644
          outputShapes: [
 -            [1, tokens, valueHeads * valueHeadDim], convShape, state.shape,
 -            split > 0 ? convShape : [1], split > 0 ? state.shape : [1],
+-        ],
+-        outputDTypes: [dtype, dtype, .float32, dtype, .float32])
+-    return (out[0], out[1], out[2], split > 0 ? (out[3], out[4]) : nil)
 +            [1, tokens, valueHeads * valueHeadDim], tree == nil ? convShape : [1],
 +            [snapshots] + Array(state.shape.dropFirst()),
 +            split > 0 ? [saved] + Array(convShape.dropFirst()) : [1],
 +            compact ? [saved, valueHeads, keyHeadDim + valueHeadDim + 1] :
 +                (split > 0 ? [tokens - 1] + Array(state.shape.dropFirst()) : [1]),
-         ],
-         outputDTypes: [dtype, dtype, .float32, dtype, .float32])
-     return (out[0], out[1], out[2], split > 0 ? (out[3], out[4]) : nil)
-@@ -937,28 +1001,125 @@ private let moeExpertsUpSource = """
++        ] + (withSums ? [[tokens, valueHeads * valueHeadDim / 8]] : []),
++        outputDTypes: [dtype, dtype, .float32, dtype, .float32] + (withSums ? [.float32] : []))
++    return (out[0], out[1], out[2], split > 0 ? (out[3], out[4]) : nil, withSums ? out[5] : nil)
+ }
+
+ // MARK: - MoE combine
+@@ -937,31 +1028,136 @@ private let moeExpertsUpSource = """
          constexpr int UNITS = (K + 1) * I / 2;
          uint lane = thread_index_in_simdgroup;
          int unit = threadgroup_position_in_grid.x * 2 + simdgroup_index_in_threadgroup;
 -        if (unit > UNITS) return;
          uint token = threadgroup_position_in_grid.y;
-+        int partner = -1;
++        int partner = -1, pairedRow = 0;
 +        if (SORT) {
 +            constexpr int TILE = 16;
 +            // Two SIMD groups per threadgroup. Each position adds
@@ -1539,7 +1925,14 @@ index 79bd65e9..a77ddfb4 100644
 +                    rowid = (group % (I / (2*TILE))) * TILE + flat % TILE;
 +                }
 +                uint entry = order[pos];
-+                if (PAIR && entry == 0xffffffffu) return;
++                if (PAIR && entry == 0xffffffffu) {
++                    if (PAIR != 4) return;
++                    // The immediately preceding leader carries both destinations.
++                    // Give its follower the second half of the projection.
++                    entry = order[pos-1];
++                    pairedRow = I/2;
++                }
++                pairedRow += rowid;
 +                int route = int(entry & 0xffff);
 +                if (PAIR) partner = int(entry >> 16) - 1;
 +                token = route / (K+1);
@@ -1566,6 +1959,9 @@ index 79bd65e9..a77ddfb4 100644
 -                result += qdot4<V>(
 -                    (const device uint8_t*)sgw + (k + lane * V) / 2, x_thread, float(sgs[g]),
 -                    float(sgb[g]), sum);
+-            }
+-            result = simd_sum(result);
+-            if (lane == 0) shared_gate[0] = static_cast<T>(result);
 +        // Flash Next uses affine Q8 for the shared expert and Q4 for routed rows.
 +        if (PAIR == 3 && SORT && unit >= K * I / 2 && unit < UNITS) {
 +            // All tokens use the same shared Q8 expert. Each SIMD group
@@ -1643,28 +2039,31 @@ index 79bd65e9..a77ddfb4 100644
 +                    if (single) shared_gate[0] = g8;
 +                    else act[unit * 2 + r] = (g8 * mlx_sigmoid(g8)) * u8;
 +                }
-             }
--            result = simd_sum(result);
--            if (lane == 0) shared_gate[0] = static_cast<T>(result);
++            }
              return;
          }
 -
          // Rows 2u and 2u + 1 of one expert's gate and up projections.
          int slot = unit / (I / 2);
          int i = (unit % (I / 2)) * 2;
-@@ -972,6 +1133,35 @@ private let moeExpertsUpSource = """
++        if (PAIR == 4 && partner >= 0) i = pairedRow;
+         bool routed = slot < K;
+         long row = routed ? long(idx[slot]) * I + i : long(i);
+         const device uint8_t* gw0 = (const device uint8_t*)(routed ? gw : shw) + row * (D / 2);
+@@ -972,6 +1168,36 @@ private let moeExpertsUpSource = """
          const device T* ub0 = (routed ? ub : sub) + row * (D / GS);
          constexpr int RW = D / 2;
          constexpr int RG = D / GS;
 +        // One SIMD group owns both tokens of a paired route. Each packed
 +        // weight is used in two independent affine reductions.
 +        if (PAIR && partner >= 0) {
-+            float gate[2][2] = {}, up[2][2] = {};
++            constexpr int R = PAIR == 4 ? 1 : 2;
++            float gate[2][R] = {}, up[2][R] = {};
 +            for (int k = lane * V; k < D; k += BLOCK) {
 +                float v[2][V], sums[2];
 +                sums[0] = load_vector4_from<T,V>(x + k, v[0]);
 +                sums[1] = load_vector4_from<T,V>(all_x + (partner / (K+1))*D + k, v[1]);
-+                for (int r = 0; r < 2; ++r) {
++                for (int r = 0; r < R; ++r) {
 +                    int o = r*RW + k/2, g = r*RG + k/GS;
 +                    for (int t = 0; t < 2; ++t) {
 +                        gate[t][r] += qdot4<V>(gw0+o, v[t], float(gs0[g]), float(gb0[g]), sums[t]);
@@ -1673,7 +2072,7 @@ index 79bd65e9..a77ddfb4 100644
 +                }
 +            }
 +            for (int t = 0; t < 2; ++t) {
-+                for (int r = 0; r < 2; ++r) {
++                for (int r = 0; r < R; ++r) {
 +                    T a = static_cast<T>(simd_sum(gate[t][r]));
 +                    T b = static_cast<T>(simd_sum(up[t][r]));
 +                    if (lane == 0) {
@@ -1688,22 +2087,21 @@ index 79bd65e9..a77ddfb4 100644
          float g0 = 0, g1 = 0, u0 = 0, u1 = 0;
          for (int k = 0; k < D; k += BLOCK) {
              float sum = load_vector4_from<T, V>(x + k + lane * V, x_thread);
-@@ -998,12 +1188,12 @@ private let moeExpertsUpSource = """
+@@ -998,12 +1224,11 @@ private let moeExpertsUpSource = """
      """
 
  /// One token's expert down rows (mlx's gather_qmv_fast and qmv_fast), then the combine of
 -/// ``moeCombineSource`` and the inject of ``moeCombineInjectStore``. A threadgroup per 4
-+/// ``moeCombineSource`` and the inject of ``moeCombineInjectStore``. A threadgroup per 8
++/// ``moeCombineSource`` and the inject of ``moeCombineInjectStore``. A threadgroup per F
  /// features, a simdgroup per expert.
  private let moeExpertsDownSource = """
          constexpr int V = 16;
          constexpr int BLOCK = V * 32;
 -        constexpr int F = 4;
-+        constexpr int F = 8;
          constexpr int RW = I / 2;
          constexpr int RG = I / GS;
          threadgroup T rows_tg[K + 1][F];
-@@ -1021,13 +1211,27 @@ private let moeExpertsDownSource = """
+@@ -1021,13 +1246,27 @@ private let moeExpertsDownSource = """
 
          // Simdgroup j: rows f0 to f0 + F - 1 of routed expert j's down projection, or of the
          // shared one for j = K.
@@ -1734,7 +2132,7 @@ index 79bd65e9..a77ddfb4 100644
              float sum = load_vector4_from<T, V>(act + j * I + k + lane * V, x_thread);
              int g = (k + lane * V) / GS;
              int o = (k + lane * V) / 2;
-@@ -1041,27 +1245,29 @@ private let moeExpertsDownSource = """
+@@ -1041,27 +1280,29 @@ private let moeExpertsDownSource = """
              if (lane == 0) rows_tg[j][r] = static_cast<T>(total);
          }
          threadgroup_barrier(mem_flags::mem_threadgroup);
@@ -1770,7 +2168,12 @@ index 79bd65e9..a77ddfb4 100644
              int f = f0 + r;
              float acc = 0.0f;
              for (int j = 0; j < K; j++) {
-@@ -1111,15 +1317,15 @@ struct Qwen4ExpMoEDecodeWeights {
+@@ -1107,19 +1348,20 @@ struct Qwen4ExpMoEDecodeWeights {
+         guard
+             switches.allSatisfy({
+                 type(of: $0) == QuantizedSwitchLinear.self && $0.bias == nil && $0.bits == 4
++                    && $0.columnPacked == badgerPackedQ4
+                     && $0.mode == .affine && $0.groupSize == groupSize
                      && $0.scales.dtype == dtype && $0.biases?.dtype == dtype
              }),
              linears.allSatisfy({
@@ -1789,7 +2192,7 @@ index 79bd65e9..a77ddfb4 100644
              up.outputDims == intermediate, down.inputDims == intermediate,
              down.outputDims == hidden, sharedGate.shape == (intermediate, hidden),
              sharedUp.shape == (intermediate, hidden), sharedDown.shape == (hidden, intermediate),
-@@ -1143,8 +1349,9 @@ func qwen4ExpSupportsMoEDecode(
+@@ -1143,8 +1385,9 @@ func qwen4ExpSupportsMoEDecode(
  ) -> Bool {
      let hidden = x.dim(-1)
      let tokens = x.size / Swift.max(hidden, 1)
@@ -1801,18 +2204,26 @@ index 79bd65e9..a77ddfb4 100644
          && logits.size == indices.size && logits.dtype == .float32
          && indices.dtype == .uint32 && hyper.dtype == x.dtype && inject.dtype == x.dtype
          && hyper.size == x.size * streams && inject.size == tokens * streams && hidden % 8 == 0
-@@ -1156,6 +1363,7 @@ func qwen4ExpSupportsMoEDecode(
+@@ -1156,6 +1399,7 @@ func qwen4ExpSupportsMoEDecode(
  /// - Returns: the streams `hyper` with the MoE output injected, as
  ///   ``qwen4ExpMoECombine(sorted:inverseOrder:logits:sharedGate:shared:residual:)`` gives them.
  func qwen4ExpMoEDecode(
-+    order: MLXArray?, router: MLXArray?,
++    order: MLXArray?, forked: Bool, router: MLXArray?,
      _ x: MLXArray, indices: MLXArray, logits: MLXArray, weights: Qwen4ExpMoEDecodeWeights,
      hyper: MLXArray, inject: MLXArray, streams: Int
  ) -> MLXArray {
-@@ -1166,25 +1374,39 @@ func qwen4ExpMoEDecode(
+@@ -1166,37 +1410,65 @@ func qwen4ExpMoEDecode(
      let intermediate = weights.gate.outputDims
      let groupSize = weights.gate.groupSize
      let kernels = Qwen4ExpKernels.shared
++    if let order, let router, badgerColumnMoE, order.size == 3 * (tokens*k+1) {
++        return badgerColumnExperts(x, router: router, ids: indices, order: order, logits: logits,
++            w: weights, hyper: hyper, inject: inject, streams: streams)
++    }
++    if let order, let router, badgerDensity, order.size == 3 * (tokens*k+1) {
++        return badgerTensorExperts(x, order: order, logits: logits, w: weights,
++            hyper: hyper, inject: inject, streams: streams, routing: (router, indices), forked: forked)
++    }
 +    if let order, let router, badgerChain, order.size == 3 * (tokens*k+1) {
 +        return badgerChainedExperts(x, router: router, ids: indices, order: order, logits: logits,
 +            w: weights, hyper: hyper, inject: inject, streams: streams)
@@ -1827,6 +2238,8 @@ index 79bd65e9..a77ddfb4 100644
 +    let direct = router != nil && sorted && tokens >= 2 && tokens <= badgerTreeRows
 +        && dtype == .float16 && k == 10
 +    let ids = direct ? indices : indices.reshaped(-1)
++    let balance = sorted && badgerBalance && badgerPairMode == 1 && !reuse
++    let features = badgerNarrowDown && (2...8).contains(tokens) ? 4 : 8
      let up = kernels.moeExpertsUp(
          [
 -            x.reshaped(-1), indices.reshaped(-1),
@@ -1841,7 +2254,7 @@ index 79bd65e9..a77ddfb4 100644
          ],
 -        template: [("T", dtype), ("K", k), ("D", hidden), ("I", intermediate), ("GS", groupSize)],
 +        template: [("T", dtype), ("K", k), ("D", hidden), ("I", intermediate), ("GS", groupSize),
-+            ("S", tokens), ("PAIR", reuse ? 3 : badgerPairMode), ("SORT", sorted ? 1 : 0)],
++            ("S", tokens), ("PAIR", balance ? 4 : (reuse ? 3 : badgerPairMode)), ("SORT", sorted ? 1 : 0)],
          grid: (64 * ((units + 1) / 2), tokens, 1),
          threadGroup: (64, 1, 1),
          outputShapes: [[tokens * (k + 1) * intermediate], [tokens]],
@@ -1854,12 +2267,14 @@ index 79bd65e9..a77ddfb4 100644
              weights.down.weight, weights.down.scales, weights.down.biases!,
              weights.sharedDown.weight, weights.sharedDown.scales, weights.sharedDown.biases!,
              hyper.reshaped(-1), inject.reshaped(-1),
-@@ -1193,10 +1415,14 @@ func qwen4ExpMoEDecode(
+         ],
+         template: [
              ("T", dtype), ("K", k), ("D", hidden), ("I", intermediate), ("GS", groupSize),
-             ("G", streams),
+-            ("G", streams),
++            ("G", streams), ("F", features),
          ],
 -        grid: (32 * (k + 1) * (hidden / 4), tokens, 1),
-+        grid: (32 * (k + 1) * (hidden / 8), tokens, 1),
++        grid: (32 * (k + 1) * (hidden / features), tokens, 1),
          threadGroup: (32 * (k + 1), 1, 1),
          outputShapes: [[hyper.size]],
 -        outputDTypes: [dtype])[0].reshaped(hyper.shape)
@@ -1871,7 +2286,7 @@ index 79bd65e9..a77ddfb4 100644
  }
 
  // MARK: - QSA decode
-@@ -1278,21 +1504,29 @@ private let qsaPartialsSource = """
+@@ -1278,21 +1550,29 @@ private let qsaPartialsSource = """
          float acc[P];
          for (int i = 0; i < P; i++) acc[i] = 0;
          int end = min(L, (chunk + 1) * CH);
@@ -1916,8 +2331,43 @@ index 79bd65e9..a77ddfb4 100644
          }
          if (lane == 0) {
              pm[out] = m;
-@@ -1425,7 +1659,7 @@ private let routerSource = """
+@@ -1423,9 +1703,42 @@ private let routerSource = """
+         if (lane == 0) logits[row] = result;
+     """
 
++// Share a router row across a small tile of tokens. Keep the original four
++// products per lane, their accumulation order, and the shuffle-down ladder.
++private let badgerRouterReuse = ProcessInfo.processInfo.environment["BADGER_ROUTER_REUSE"] == "1"
++private let badgerRouterReuseKernel = MLXFast.metalKernel(
++    name: "badger_router_reuse", inputNames: ["x", "w"], outputNames: ["logits"],
++    source: """
++        uint lane = thread_index_in_simdgroup;
++        uint row = thread_position_in_grid.x / 32;
++        uint first = threadgroup_position_in_grid.y * B;
++        const device T* wr = w + row * K;
++        float result[B] = {};
++        for (int k = lane * 4; k < K; k += 128) {
++            float weights[4];
++            for (int i = 0; i < 4; i++) weights[i] = float(wr[k + i]);
++            #pragma unroll
++            for (int t = 0; t < B; t++) {
++                if (first + t < S) {
++                    for (int i = 0; i < 4; i++) {
++                        result[t] += weights[i] * float(x[(first + t) * K + k + i]);
++                    }
++                }
++            }
++        }
++        #pragma unroll
++        for (int t = 0; t < B; t++) {
++            if (first + t < S) {
++                for (ushort sn = 16; sn >= 1; sn >>= 1)
++                    result[t] += simd_shuffle_down(result[t], sn);
++                if (lane == 0) logits[(first + t) * E + row] = result[t];
++            }
++        }
++        """)
++
  /// Whether ``qwen4ExpRouterLogits(_:weight:)`` runs: a few tokens, a weight of their dtype.
  func qwen4ExpSupportsRouterLogits(_ x: MLXArray, weight: MLXArray) -> Bool {
 -    runsDecodeKernels(x.dtype) && x.size / Swift.max(x.dim(-1), 1) <= qwen4ExpKernelRows
@@ -1925,7 +2375,29 @@ index 79bd65e9..a77ddfb4 100644
          && weight.dtype == x.dtype
          && weight.ndim == 2 && weight.dim(1) == x.dim(-1) && x.dim(-1) % 128 == 0
  }
-@@ -1442,3 +1676,819 @@ func qwen4ExpRouterLogits(_ x: MLXArray, weight: MLXArray) -> MLXArray {
+@@ -1434,11 +1747,1949 @@ func qwen4ExpSupportsRouterLogits(_ x: MLXArray, weight: MLXArray) -> Bool {
+ /// mlx computes one, without a float32 copy of the weight. Shaped as `x` with `experts` last.
+ func qwen4ExpRouterLogits(_ x: MLXArray, weight: MLXArray) -> MLXArray {
+     let experts = weight.dim(0)
++    let tokens = x.size / x.dim(-1)
++    if badgerRouterReuse, x.dtype == .float16, experts == 512, weight.dim(1) == 2560,
++        (2...badgerProjectionRows).contains(tokens)
++    {
++        let tile = Swift.min(4, tokens)
++        return badgerRouterReuseKernel(
++            [x, weight],
++            template: [("T", x.dtype), ("E", experts), ("K", weight.dim(1)), ("S", tokens), ("B", tile)],
++            grid: (32 * experts, (tokens + tile - 1) / tile, 1),
++            threadGroup: (64, 1, 1),
++            outputShapes: [Array(x.shape.dropLast()) + [experts]],
++            outputDTypes: [.float32])[0]
++    }
+     return Qwen4ExpKernels.shared.router(
+         [x, weight],
+         template: [("T", x.dtype), ("E", experts), ("K", weight.dim(1))],
+-        grid: (256 * ((experts + 7) / 8), x.size / x.dim(-1), 1),
++        grid: (256 * ((experts + 7) / 8), tokens, 1),
+         threadGroup: (256, 1, 1),
          outputShapes: [Array(x.shape.dropLast()) + [experts]],
          outputDTypes: [.float32])[0]
  }
@@ -1936,7 +2408,7 @@ index 79bd65e9..a77ddfb4 100644
 +
 +// Activate the first 320 columns in the down projection's store. Read
 +// the next projection with its physical stride to skip the raw inject tail.
-+func badgerFusedMix(_ normed: MLXArray, down: Linear, up: Linear, combine: Bool)
++func badgerFusedMix(_ normed: MLXArray, down: Linear, up: Linear, combine: Bool, packedInject: Bool = false)
 +    -> (mixed: MLXArray, inject: MLXArray?)? {
 +    let n = normed.size / 10240
 +    let rows = combine ? 324 : 320
@@ -1951,7 +2423,7 @@ index 79bd65e9..a77ddfb4 100644
 +        grid: (32*rows,1,1), threadGroup: (64,1,1),
 +        outputShapes: [[1,n,rows]], outputDTypes: [normed.dtype])[0]
 +    guard let mixed = badgerMix8(gate, normed, up, stride: rows) else { return nil }
-+    return (mixed.reshaped(1,n,2560), combine ? gate[.ellipsis, 320...] : nil)
++    return (mixed.reshaped(1,n,2560), combine ? (packedInject ? gate : gate[.ellipsis, 320...]) : nil)
 +}
 +
 +private let badgerUp8 = MLXFast.metalKernel(
@@ -1975,10 +2447,15 @@ index 79bd65e9..a77ddfb4 100644
 +            for (int t = 0; t < S; ++t)
 +                acc[t] += float(gate[t*STRIDE+k]) * a + float(gate[t*STRIDE+k+1]) * b;
 +        }
++        // Assign one token to each active lane so all sigmoid and
++        // residual reads for this stream can issue together.
++        T up = T(0);
++        #pragma unroll
 +        for (int t = 0; t < S; ++t) {
-+            T up = static_cast<T>(simd_sum(acc[t]));
-+            if (!lane) products[t*4+s] = mlx_sigmoid(up) * normed[t*10240+row];
++            T value = static_cast<T>(simd_sum(acc[t]));
++            if (lane == t) up = value;
 +        }
++        if (lane < S) products[lane*4+s] = mlx_sigmoid(up) * normed[lane*10240+row];
 +        threadgroup_barrier(mem_flags::mem_threadgroup);
 +        if (s == 0 && lane < S) {
 +            uint i = lane * 4;
@@ -2038,6 +2515,113 @@ index 79bd65e9..a77ddfb4 100644
 +        """)
 +
 +let badgerWide = ProcessInfo.processInfo.environment["BADGER_FLASH_WIDE"] == "1"
++// The output projection is consumed only by the four-stream residual.
++// Keep the projected half in registers and write directly into those streams.
++let badgerFusedResidual = ProcessInfo.processInfo.environment["BADGER_FUSED_RESIDUAL"] == "1"
++let badgerFuseRecurrent = badgerFusedResidual || ProcessInfo.processInfo.environment["BADGER_FUSE_RECURRENT"] == "1"
++private let badgerRecurrentInjectKernel = MLXFast.metalKernel(
++    name: "badger_recurrent_inject", inputNames: ["x", "w", "sc", "bias", "hyper", "inject"],
++    outputNames: ["updated"], source: """
++        uint lane = thread_index_in_simdgroup;
++        uint row = thread_position_in_grid.x / 32;
++        const device uchar* bytes = (const device uchar*)w + row * D;
++        float acc[S] = {};
++        for (int k = lane * 8; k < D; k += 256) {
++            int group = (row * D + k) / 64;
++            float scale = float(sc[group]);
++            float offset = float(bias[group]);
++            float weights[8];
++            for (int l = 0; l < 8; l++) weights[l] = float(bytes[k+l]);
++            #pragma unroll
++            for (int t = 0; t < S; ++t) {
++                float a = 0, sum = 0;
++                for (int l = 0; l < 8; l++) {
++                    float v = float(x[t*D+k+l]);
++                    sum += v;
++                    a += v * weights[l];
++                }
++                acc[t] += scale * a + sum * offset;
++            }
++        }
++        for (int t = 0; t < S; ++t) {
++            T projected = T(simd_sum(acc[t]));
++            if (lane < 4) {
++                #pragma clang fp contract(off)
++                // The strided tail is part of the original mixer allocation.
++                T z = inject[t*STRIDE + STRIDE-4 + lane] / T(4);
++                T factor = T(2) * mlx_sigmoid(z);
++                uint pos = (t*4+lane)*2560 + row;
++                updated[pos] = hyper[pos] + projected * factor;
++            }
++        }
++        """, header: mlxOperationsHeader)
++
++// One SIMD group per output column. Up to eight tokens and their four
++// residual streams fit in its 32 lanes, avoiding serialized gate stores.
++private let badgerResidualKernel = MLXFast.metalKernel(
++    name: "badger_recurrent_inject_sums", inputNames: ["x", "w", "sc", "bias", "hyper", "inject", "sums"],
++    outputNames: ["updated"], source: """
++        uint lane = thread_index_in_simdgroup;
++        uint row = thread_position_in_grid.x / 32;
++        float acc[S] = {};
++        for (uint k = lane*8; k<D; k+=256) {
++            uint base = row*D+k;
++            uint2 words = ((const device uint2*)w)[base/8];
++            float4 low = float4(as_type<uchar4>(words.x));
++            float4 high = float4(as_type<uchar4>(words.y));
++            float scale = float(sc[base/64]);
++            float offset = float(bias[base/64]);
++            #pragma unroll
++            for (uint t=0; t<S; ++t) {
++                const device half4 *x8 = (const device half4*)(x+t*D+k);
++                float4 a = float4(x8[0]), b = float4(x8[1]);
++                float sum = sums[(t*D+k)/8];
++                float dotp = 0;
++                for (uint l=0; l<4; ++l) dotp += a[l]*low[l];
++                for (uint l=0; l<4; ++l) dotp += b[l]*high[l];
++                acc[t] += scale*dotp + sum*offset;
++            }
++        }
++        T projected = 0;
++        #pragma unroll
++        for (uint t=0; t<S; ++t) {
++            T value = T(simd_sum(acc[t]));
++            if (lane/4 == t) projected = value;
++        }
++        if (lane < 4*S) {
++            #pragma clang fp contract(off)
++            T z = inject[(lane/4)*STRIDE + STRIDE-4 + lane%4] / T(4);
++            T factor = T(2) * mlx_sigmoid(z);
++            uint pos = lane*2560 + row;
++            updated[pos] = hyper[pos] + projected * factor;
++        }
++        """, header: mlxOperationsHeader)
++
++func badgerRecurrentInject(_ x: MLXArray, _ projection: Linear, _ hyper: MLXArray,
++                           _ inject: MLXArray, sums: MLXArray?) -> MLXArray? {
++    let n = x.size / 6144
++    let stride = inject.dim(-1)
++    guard (badgerDenseMinRows...badgerProjectionRows).contains(n), runsDecodeKernels(x.dtype),
++        x.shape == [1,n,6144], x.dtype == .float16, hyper.dtype == x.dtype,
++        hyper.shape == [1,n,10240], inject.dtype == x.dtype,
++        (stride == 324 || stride == 4), inject.shape == [1,n,stride],
++        !(badgerM5 && n >= 6), !badgerInt8,
++        let q = projection as? QuantizedLinear, q.shape == (2560,6144),
++        q.bits == 8, q.groupSize == 64, q.mode == .affine, q.bias == nil,
++        q.weight.dtype == .uint32, q.scales.dtype == x.dtype,
++        let b = q.biases, b.dtype == x.dtype else { return nil }
++    if let sums, n <= 8, sums.shape == [n, 768], sums.dtype == .float32 {
++        return badgerResidualKernel([x, q.weight, q.scales, b, hyper, inject, sums],
++            template: [("T", x.dtype), ("D", 6144), ("S", n), ("STRIDE", stride)],
++            grid: (32*2560,1,1), threadGroup: (64,1,1),
++            outputShapes: [hyper.shape], outputDTypes: [x.dtype])[0]
++    }
++    return badgerRecurrentInjectKernel([x, q.weight, q.scales, b, hyper, inject],
++        template: [("T", x.dtype), ("D", 6144), ("S", n), ("STRIDE", stride)],
++        grid: (32*2560,1,1), threadGroup: (64,1,1),
++        outputShapes: [hyper.shape], outputDTypes: [x.dtype])[0]
++}
++
 +private let badgerInt8 = ProcessInfo.processInfo.environment["BADGER_FLASH_INT8"] == "1"
 +
 +// One SIMD group quantizes a group of 64 activation values. Keep the
@@ -2124,9 +2708,8 @@ index 79bd65e9..a77ddfb4 100644
 +                a[i+4] = row+8 < S ? x[(row+8)*D+k+col+i] : half(0);
 +            }
 +            for (int j=0; j<4; ++j) {
-+                // The optional draft shortlist retains the last 288
-+                // rows (including every control token) at tile alignment.
-+                uint r = tile + j*8 + row + (tile >= 65536 ? SKIP : 0);
++                // All vocabulary ranges align to the 32-row tile.
++                uint r = tile + j*8 + row + (tile + TAIL >= N ? SKIP : 0);
 +                uint off = r*D+k;
 +                half4 q = half4(as_type<uchar4>(w[(off+col)/4]));
 +                half4 v = fma(q, half4(sc[off/64]), half4(bias[off/64]));
@@ -2146,15 +2729,136 @@ index 79bd65e9..a77ddfb4 100644
 +        }
 +        """, header: "#include <MetalPerformancePrimitives/MetalPerformancePrimitives.h>\n")
 +
++// One record per 32 output rows and 64 input channels. Its eight uint4
++// headers hold the 32 affine pairs, followed by four 32-lane fragments.
++// Every SIMD lane reads the four words its M5 tensor fragment consumes in
++// one aligned load. Packing only permutes existing Q8 codes and FP16 bits.
++private let badgerTileHeadKernel = MLXFast.metalKernel(
++    name: "badger_tile_head", inputNames: ["w", "sc", "bias"], outputNames: ["packed"],
++    source: """
++        uint lane = thread_index_in_simdgroup;
++        uint block = thread_position_in_grid.x / 128;
++        uint step = (thread_position_in_grid.x / 32) & 3;
++        uint row = ((lane >> 2) & 4) | ((lane >> 1) & 3);
++        uint col = (lane & 1) | ((lane >> 2) & 2);
++        uint first = ((block / (D/64)) * 32 + row) * (D/64) + block % (D/64);
++        device uint4* record = ((device uint4*)packed) + block * 136;
++        uint4 bytes;
++        for (int j = 0; j < 4; ++j) {
++            uint index = first + j * 8 * (D/64);
++            bytes[j] = w[index * 16 + step * 4 + col];
++        }
++        record[8 + step * 32 + lane] = bytes;
++        if (step == 0 && col == 0) {
++            uint4 metadata;
++            for (int j = 0; j < 4; ++j) {
++                uint index = first + j * 8 * (D/64);
++                metadata[j] = as_type<uint>(half2(sc[index], bias[index]));
++            }
++            record[row] = metadata;
++        }
++        """)
++
++private let badgerRankedDraft = ProcessInfo.processInfo.environment["BADGER_DRAFT_TOPK"] == "1"
++private let badgerTiledHeadKernel = MLXFast.metalKernel(
++    name: "badger_m5_tiled_head", inputNames: ["x", "packed"], outputNames: ["y"],
++    source: """
++        constexpr auto desc = mpp::tensor_ops::matmul2d_descriptor(
++            16, 32, 16, false, true, true,
++            mpp::tensor_ops::matmul2d_descriptor::mode::multiply_accumulate);
++        mpp::tensor_ops::matmul2d<desc, metal::execution_simdgroup> op;
++        auto a = op.get_left_input_cooperative_tensor<half,half,float>();
++        auto b = op.get_right_input_cooperative_tensor<half,half,float>();
++        auto c = op.get_destination_cooperative_tensor<
++            metal::remove_addrspace_t<decltype(a)>, metal::remove_addrspace_t<decltype(b)>, float>();
++        uint lane = thread_index_in_simdgroup;
++        uint tile = thread_position_in_grid.x / 32 * 32;
++        uint row = ((lane >> 2) & 4) | ((lane >> 1) & 3);
++        uint col = ((lane & 1) | ((lane >> 2) & 2)) * 4;
++        uint start = (tile + (tile + TAIL >= N ? SKIP : 0)) / 32 * (D/64);
++        for (int i = 0; i < 16; ++i) c[i] = 0.0f;
++        for (int g = 0; g < D/64; ++g) {
++            const device uint4* record = ((const device uint4*)packed) + (start + g) * 136;
++            uint4 metadata = record[row];
++            #pragma unroll
++            for (int step = 0; step < 4; ++step) {
++                uint4 bytes = record[8 + step * 32 + lane];
++                uint k = g * 64 + step * 16 + col;
++                for (int i = 0; i < 4; ++i) {
++                    a[i] = row < S ? x[row*D+k+i] : half(0);
++                    a[i+4] = row+8 < S ? x[(row+8)*D+k+i] : half(0);
++                }
++                for (int j = 0; j < 4; ++j) {
++                    half2 m = as_type<half2>(metadata[j]);
++                    half4 q = half4(as_type<uchar4>(bytes[j]));
++                    half4 v = fma(q, half4(m.x), half4(m.y));
++                    for (int i = 0; i < 4; ++i) b[j*4+i] = v[i];
++                }
++                op.run(a,b,c);
++            }
++        }
++        if (row < S) {
++            for (int j=0; j<2; ++j)
++                for (int i=0; i<4; ++i)
++                    y[row*N+tile+j*16+col+i] = c[j*8+i];
++        }
++        if (row+8 < S) {
++            for (int j=0; j<2; ++j)
++                for (int i=0; i<4; ++i)
++                    y[(row+8)*N+tile+j*16+col+i] = c[j*8+4+i];
++        }
++        """, header: "#include <MetalPerformancePrimitives/MetalPerformancePrimitives.h>\n")
++
++package final class BadgerTiledQ8 {
++    fileprivate let source: MLXArray
++    fileprivate let scales: MLXArray
++    fileprivate let biases: MLXArray
++    fileprivate let packed: MLXArray
++
++    // Each record encodes 32 output columns and 64 inputs. Pack once
++    // after loading the checkpoint, before tracing any verification step.
++    package init?(_ layer: Linear?, input: Bool = false) {
++        guard let q = layer as? QuantizedLinear, q.bits == 8, q.groupSize == 64,
++            q.shape.1 == 2560, input ? (q.shape.0 == 16480 || q.shape.0 == 13952) : q.shape.0 == 248320,
++            q.mode == .affine, q.bias == nil,
++            q.scales.dtype == .float16, q.weight.dtype == .uint32,
++            let b = q.biases, b.dtype == .float16 else { return nil }
++        source = q.weight
++        scales = q.scales
++        biases = b
++        let blocks = q.shape.0 / 32 * (q.shape.1 / 64)
++        packed = badgerTileHeadKernel([q.weight, q.scales, b],
++            template: [("D", q.shape.1)], grid: (128 * blocks, 1, 1), threadGroup: (128, 1, 1),
++            outputShapes: [[blocks * 136 * 4]], outputDTypes: [.uint32])[0]
++        eval(packed)
++    }
++
++    // Verification only. Do not redirect the recurrent output projection,
++    // change the head shortlist, or use this reduction during prefill.
++    func input(_ x: MLXArray, source q: QuantizedLinear) -> MLXArray? {
++        guard x.ndim == 3, x.dim(0) == 1, (6...8).contains(x.dim(1)),
++              x.dim(2) == 2560, x.dtype == .float16, q.weight === source,
++              q.scales === scales, q.biases === biases else { return nil }
++        let s = x.dim(1), n = q.shape.0
++        return badgerTiledHeadKernel([x, packed],
++            template: [("D", 2560), ("S", s), ("N", n), ("SKIP", 0), ("TAIL", 0)],
++            grid: (n,1,1), threadGroup: (n % 64 == 0 ? 64 : 32,1,1),
++            outputShapes: [[1, s, n]], outputDTypes: [.float16])[0]
++    }
++}
++
 +let badgerM5 = ProcessInfo.processInfo.environment["BADGER_FLASH_M5"] == "1"
 +private let badgerShortDraft = ProcessInfo.processInfo.environment["BADGER_FLASH_SHORT"] == "1"
++private let badgerShortlistPrefix = ProcessInfo.processInfo.environment["BADGER_WIDE_SHORTLIST"] == "1"
++    ? 95_744 : 65_536
 +private let badgerM5Heads = ProcessInfo.processInfo.environment["BADGER_FLASH_M5_HEADS"] == "1"
 +private let badgerM5Draft = ProcessInfo.processInfo.environment["BADGER_FLASH_M5_DRAFT"] == "1"
 +
-+package func badgerDense8(_ x: MLXArray, _ layer: Linear, verify: Bool = false, draft: Bool = false) -> MLXArray {
++package func badgerDense8(_ x: MLXArray, _ layer: Linear, verify: Bool = false, draft: Bool = false,
++                          draftPrefix: Int? = nil, tiled: BadgerTiledQ8? = nil) -> MLXArray {
 +    let d = x.dim(-1)
 +    let s = x.size / d
-+    guard (3...badgerProjectionRows).contains(s), d % 256 == 0, x.dtype == .float16,
++    guard (badgerDenseMinRows...badgerProjectionRows).contains(s), d % 256 == 0, x.dtype == .float16,
 +        let q = layer as? QuantizedLinear, q.bits == 8, q.groupSize == 64,
 +        q.bias == nil, q.mode == .affine, let b = q.biases, q.shape.0 % 2 == 0,
 +        q.shape.1 == d, q.scales.dtype == x.dtype else { return layer(x) }
@@ -2164,10 +2868,21 @@ index 79bd65e9..a77ddfb4 100644
 +    let tensorHead = n == 248320 && (badgerM5 || badgerM5Heads || (draft && badgerM5Draft))
 +    if tensorHead || (verify && badgerM5 && s >= 6),
 +        n % 32 == 0, b.dtype == x.dtype, q.weight.dtype == .uint32 {
-+        let skip = draft && badgerShortDraft && n == 248320 ? n - 65536 - 288 : 0
++        let tail = draftPrefix == nil ? 288 : 320
++        let prefix = draftPrefix ?? badgerShortlistPrefix
++        let shortlist = draft && badgerShortDraft && n == 248320 && prefix > 0
++            && prefix % 32 == 0 && prefix < n - tail
++        let skip = shortlist ? n - prefix - tail : 0
 +        let count = n - skip
++        if let tiled, tensorHead, q.weight === tiled.source, q.scales === tiled.scales,
++            b === tiled.biases {
++            return badgerTiledHeadKernel([x, tiled.packed],
++                template: [("D", d), ("S", s), ("N", count), ("SKIP", skip), ("TAIL", tail)],
++                grid: (count,1,1), threadGroup: (64,1,1),
++                outputShapes: [Array(x.shape.dropLast()) + [count]], outputDTypes: [draft && badgerRankedDraft ? .float32 : x.dtype])[0]
++        }
 +        return badgerM5Kernel([x, q.weight, q.scales, b],
-+            template: [("D", d), ("S", s), ("N", count), ("SKIP", skip)],
++            template: [("D", d), ("S", s), ("N", count), ("SKIP", skip), ("TAIL", tail)],
 +            grid: (count,1,1), threadGroup: (64,1,1),
 +            outputShapes: [Array(x.shape.dropLast()) + [count]], outputDTypes: [x.dtype])[0]
 +    }
@@ -2203,12 +2918,38 @@ index 79bd65e9..a77ddfb4 100644
 +// contiguous gate/up rows for verification blocks of at least five.
 +let badgerChain = ProcessInfo.processInfo.environment["BADGER_CHAIN_EXPERTS"] == "1"
 +    && (badgerM5Heads || badgerM5 || badgerMoE)
-+let badgerDirectMetal = badgerChain || ProcessInfo.processInfo.environment["BADGER_DIRECT_METAL"] == "1"
++let badgerDensity = ProcessInfo.processInfo.environment["BADGER_DENSITY"] == "1"
++    && (badgerM5Heads || badgerM5 || badgerMoE) && !badgerChain
++let badgerStreamQ4 = ProcessInfo.processInfo.environment["BADGER_STREAM_Q4"] == "1"
++let badgerPackedQ4 = badgerStreamQ4 || ProcessInfo.processInfo.environment["BADGER_PACKED_Q4"] == "1"
++let badgerFullK = badgerPackedQ4 && ProcessInfo.processInfo.environment["BADGER_FULLK_MOE"] == "1"
++private let badgerPackedFast = badgerPackedQ4 && !badgerStreamQ4 && ProcessInfo.processInfo.environment["BADGER_PACKED_EXACT"] != "1"
++let badgerColumnMoE = (badgerPackedQ4 || ProcessInfo.processInfo.environment["BADGER_COLUMN_MOE"] == "1")
++    && (badgerM5Heads || badgerM5 || badgerMoE) && !badgerChain && !badgerDensity
++// Mixed fanout calibration on M5 Max favors pairs at small widths, then triples.
++// Values 2/3 fix the cap for hardware calibration. Zero keeps the mask table.
++private let badgerHybridMoE = badgerColumnMoE && (badgerStreamQ4 || !badgerPackedQ4)
++    ? Int(ProcessInfo.processInfo.environment["BADGER_HYBRID_MOE"] ?? "") ?? 0 : 0
++let badgerDirectMetal = badgerChain || badgerDensity || badgerColumnMoE
++    || ProcessInfo.processInfo.environment["BADGER_GPU_PLAN"] == "1"
++    || ProcessInfo.processInfo.environment["BADGER_PERSISTENT"] == "1" || ProcessInfo.processInfo.environment["BADGER_DIRECT_METAL"] == "1"
 +private let badgerReuse = ProcessInfo.processInfo.environment["BADGER_MOE_REUSE"] == "1"
++private let badgerBalance = ProcessInfo.processInfo.environment["BADGER_BALANCE_PAIRS"] == "1"
++private let badgerNarrowDown = ProcessInfo.processInfo.environment["BADGER_NARROW_DOWN"] == "1"
 +private let badgerPairMode: Int = {
 +    let env = ProcessInfo.processInfo.environment
 +    guard env["BADGER_FLASH_PAIR"] == "1" else { return 0 }
 +    return env["BADGER_Q4_CONTIGUOUS"] == "1" ? 2 : 1
++}()
++
++// Explicitly approximate, hybrid Q4 verification only. The worker
++// checks eligibility before the first graph is built. The anchor retains
++// all ten experts. Unused slots in later rows are never materialized.
++private let badgerTailHeader: String = {
++    guard badgerHybridMoE > 0, !badgerPackedQ4,
++          let value = ProcessInfo.processInfo.environment["BADGER_TAIL_EXPERTS"],
++          let count = Int(value), (1...9).contains(count) else { return "" }
++    return "#define BADGER_TAIL_K \(count)\n"
 +}()
 +
 +private let badgerRoutes = MLXFast.metalKernel(
@@ -2243,9 +2984,55 @@ index 79bd65e9..a77ddfb4 100644
 +            }
 +        }
 +        threadgroup_barrier(mem_flags::mem_threadgroup);
-+        if (MOE == 2) {
-+            // One group handles every route. Reserve group zero for the
-+            // shared expert. Each distinct expert gets one compact record.
++        if (MOE == 5 || MOE == 6) {
++            // One leader per group of consecutive hits for an expert.
++            // At most 16 tokens and 15 slots plus shared fit in one byte
++            // per destination. Keep the same three-word indirect records.
++            constexpr uint cap = MOE == 6 ? 3 : 2;
++            threadgroup atomic_uint next;
++            if (t == 0) atomic_store_explicit(&next, 1u, memory_order_relaxed);
++            threadgroup_barrier(mem_flags::mem_threadgroup);
++            // Retain the ordinary slot stride for the shared expert and
++            // gather only the selected high-score routes into the grid.
++            #ifdef BADGER_TAIL_K
++            constexpr uint routes = K+(S-1)*BADGER_TAIL_K;
++            auto position = [](uint i) {
++                return i<K ? i : K+(i-K)/BADGER_TAIL_K*K+(i-K)%BADGER_TAIL_K;
++            };
++            #else
++            constexpr uint routes = S*K;
++            auto position = [](uint i) { return i; };
++            #endif
++            if (t < routes) {
++                uint key = keys[position(t)], before = 0, n = 0, slots = 0;
++                for (uint j = 0; j < routes; ++j) {
++                    uint other = keys[position(j)];
++                    if ((other>>16) == (key>>16)) {
++                        if (j < t) ++before;
++                        else if (n < cap) {
++                            slots |= (other & 255u) << (8*n);
++                            ++n;
++                        }
++                    }
++                }
++                if (before % cap == 0) {
++                    uint i = 3*atomic_fetch_add_explicit(&next, 1u, memory_order_relaxed);
++                    order[i] = key>>16;
++                    order[i+1] = slots;
++                    order[i+2] = n;
++                }
++            }
++            threadgroup_barrier(mem_flags::mem_threadgroup);
++            if (!t) {
++                order[0] = 80;
++                order[1] = atomic_load_explicit(&next, memory_order_relaxed) + (S-1)/2;
++                order[2] = 1;
++            }
++            return;
++        }
++        if (MOE == 2 || MOE == 3 || MOE == 4 || MOE == 7) {
++            // Each distinct expert gets one compact record. Record zero
++            // supplies the indirect grid and denotes the shared expert.
 +            threadgroup atomic_uint count;
 +            if (t == 0) atomic_store_explicit(&count, 1u, memory_order_relaxed);
 +            threadgroup_barrier(mem_flags::mem_threadgroup);
@@ -2268,8 +3055,11 @@ index 79bd65e9..a77ddfb4 100644
 +            }
 +            threadgroup_barrier(mem_flags::mem_threadgroup);
 +            if (t == 0) {
-+                order[0] = atomic_load_explicit(&count, memory_order_relaxed);
-+                order[1] = 1;
++                uint live = atomic_load_explicit(&count, memory_order_relaxed);
++                // Mode 4 uses 32 up or 128 down columns per tile, plus
++                // four groups for the 80 conventional shared Q8 tiles.
++                order[0] = MOE == 7 ? 40 : (MOE == 4 ? 20 : (MOE == 3 ? 80 : live));
++                order[1] = MOE == 4 ? live+3 : ((MOE == 3 || MOE == 7) ? live : 1);
 +                order[2] = 1;
 +            }
 +            return;
@@ -2326,7 +3116,7 @@ index 79bd65e9..a77ddfb4 100644
 +            order[2*t+1] = 0;
 +        }
 +        if (!MOE && t < S) order[S*K+t] = t*(K+1)+K;
-+        """)
++        """, header: badgerTailHeader)
 +
 +func badgerSelect(_ logits: MLXArray, k: Int, dtype: DType, chain: Bool) -> (MLXArray, MLXArray, MLXArray) {
 +    let n = logits.size / 512
@@ -2335,7 +3125,10 @@ index 79bd65e9..a77ddfb4 100644
 +    // Mode 2 computes rank and partner in one scan. Its entries are
 +    // identical to mode 1, independent of the consumer's tile layout.
 +    let pair = badgerReuse && n >= 8 && badgerPairMode == 1 ? 2 : badgerPairMode
-+    let result = badgerRoutes([logits], template: [("S", n), ("K", k), ("PAIR", pair), ("MOE", chain ? 2 : (tensor ? 1 : 0))],
++    let triples = badgerHybridMoE == 3 || (badgerHybridMoE == 1 && n >= 6)
++    let columns = badgerHybridMoE > 0 ? (triples ? 6 : 5) : (badgerPackedFast ? 4 : 3)
++    let chainMode = badgerColumnMoE ? (badgerFullK ? 7 : columns) : 2
++    let result = badgerRoutes([logits], template: [("S", n), ("K", k), ("PAIR", pair), ("MOE", chain ? chainMode : (tensor ? 1 : 0))],
 +        grid: (32*n,1,1), threadGroup: (32*n,1,1),
 +        outputShapes: [shape,shape,[chain ? 3*(n*k+1) : (tensor ? 2*(n*k+1) : n*(k+1))]], outputDTypes: [.uint32,.float32,.uint32])
 +    return (result[0], result[1], result[2])
@@ -2378,16 +3171,72 @@ index 79bd65e9..a77ddfb4 100644
 +            if (!lane) gates[t] = half(total);
 +            return;
 +        }
-+        bool shared = group == S*K;
-+        uint mask = order[2*group+1];
-+        if (!shared && !mask) return;
-+        uint expert = shared ? 0 : order[2*group];
++        bool shared = HYBRID ? group == 0 : group == S*K;
++        if (HYBRID && group >= order[0]) return;
++        uint2 masks = HYBRID ? uint2(order[3*group+1], order[3*group+2])
++                             : uint2(order[2*group+1], 0);
++        if (!shared && !any(masks != 0u)) return;
++        uint expert = shared ? 0 : order[(HYBRID ? 3 : 2)*group];
++        // Each route stores slot+1 in its token's nibble. Compact live
++        // tokens so four routes spread over sixteen rows use one fragment.
++        uint slot = (masks[(lane/8)%2] >> ((lane%8)*4)) & 15u;
++        uint active = shared ? (1u<<S)-1 : simd_sum(lane<16 && slot ? 1u<<lane : 0u);
++        uint count = popcount(active);
++        if (HYBRID == 1 && !shared && count <= 3) {
++            // One SIMD group computes consecutive output columns. Read
++            // each Q4 vector and affine pair once for all matched tokens.
++            uint input[3], output[3], left = active;
++            for (uint r=0;r<count;r++) {
++                uint t = ctz(left);
++                left &= left-1;
++                uint rank = (masks[t/8] >> ((t%8)*4)) & 15u;
++                output[r] = t*(K+1)+rank-1;
++                input[r] = UP ? t : output[r];
++            }
++            for (uint j=part; j<F; j+=P) {
++                float gate[3] = {}, up[3] = {};
++                for (uint k=lane*8; k<C; k+=256) {
++                    uint off = (expert*N+tile+j)*C+k;
++                    uint g = off/GS;
++                    uint packed = gw[off/8], other = UP ? uw[off/8] : 0;
++                    float scale = gs[g], bias = gb[g];
++                    float scale2 = UP ? float(us[g]) : 0, bias2 = UP ? float(ub[g]) : 0;
++                    float dotp[3] = {}, dotu[3] = {}, sum[3] = {};
++                    for (uint l=0; l<8; l++) {
++                        float a = float((packed>>(4*l))&15u);
++                        float b = float((other>>(4*l))&15u);
++                        for (uint r=0;r<count;r++) {
++                            float v = x[input[r]*C+k+l];
++                            dotp[r] += v*a;
++                            if (UP) dotu[r] += v*b;
++                            sum[r] += v;
++                        }
++                    }
++                    for (uint r=0;r<count;r++) {
++                        gate[r] += dotp[r]*scale + sum[r]*bias;
++                        if (UP) up[r] += dotu[r]*scale2 + sum[r]*bias2;
++                    }
++                }
++                for (uint r=0;r<count;r++) {
++                    half a = half(simd_sum(gate[r])), b = half(simd_sum(up[r]));
++                    if (!lane) result[output[r]*N+tile+j] = UP ? (a*mlx_sigmoid(a))*b : a;
++                }
++            }
++            return;
++        }
 +        uint row = ((lane >> 2) & 4) | ((lane >> 1) & 3);
 +        uint col = ((lane & 1) | ((lane >> 2) & 2)) * 4;
-+        uint slot = shared ? K+1 : ((mask >> (row*4)) & 15);
-+        uint route = row*(K+1) + slot - 1;
-+        bool live = row < S && slot != 0;
-+        uint inputRow = live ? (UP ? row : route) : 0;
++        uint fragments = count > 8 ? 2 : 1;
++        uint2 routes = 0, inputs = 0;
++        for (uint h=0;h<fragments;h++) {
++            uint bits = active;
++            for (uint r=0;r<row+8*h;r++) bits &= bits-1;
++            if (!bits) continue;
++            uint t = ctz(bits);
++            uint rank = shared ? K+1 : (masks[t/8] >> ((t%8)*4)) & 15u;
++            routes[h] = t*(K+1)+rank-1;
++            inputs[h] = UP ? t : routes[h];
++        }
 +        constexpr auto desc = mpp::tensor_ops::matmul2d_descriptor(
 +            16,32,16,false,true,true,mpp::tensor_ops::matmul2d_descriptor::mode::multiply_accumulate);
 +        mpp::tensor_ops::matmul2d<desc, metal::execution_simdgroup> op;
@@ -2397,10 +3246,9 @@ index 79bd65e9..a77ddfb4 100644
 +            metal::remove_addrspace_t<decltype(a)>, metal::remove_addrspace_t<decltype(b)>, float>();
 +        for (int i=0;i<16;++i) c[i] = 0;
 +        for (uint k=part*64;k<C;k+=64*P) for (uint z=0;z<64;z+=16) {
-+            half4 xx = ((const device half4*)x)[(inputRow*C+k+z+col)/4];
-+            for (int i=0;i<4;++i) {
-+                a[i] = xx[i];
-+                a[4+i] = half(0);
++            for (uint h=0;h<2;h++) {
++                half4 xx = h < fragments ? ((const device half4*)x)[(inputs[h]*C+k+z+col)/4] : half4(0);
++                for (int i=0;i<4;++i) a[4*h+i] = xx[i];
 +            }
 +            for (int j=0;j<4;++j) {
 +                bool second = UP && j>=2;
@@ -2423,22 +3271,23 @@ index 79bd65e9..a77ddfb4 100644
 +            }
 +            op.run(a,b,c);
 +        }
-+        threadgroup float4 partial[P][2][32];
-+        for (int j=0;j<2;++j) {
-+            int o = j*8;
-+            partial[part][j][lane] = float4(c[o],c[o+1],c[o+2],c[o+3]);
++        threadgroup float4 partial[P][4][32];
++        for (uint h=0;h<fragments;h++) for (uint j=0;j<2;j++) {
++            int o = j*8+h*4;
++            partial[part][2*h+j][lane] = float4(c[o],c[o+1],c[o+2],c[o+3]);
 +        }
 +        threadgroup_barrier(mem_flags::mem_threadgroup);
 +        if (part) return;
-+        for (int j=0;j<2;++j) {
-+            float4 v=0;
-+            for(int t=0;t<P;++t) v+=partial[t][j][lane];
-+            for(int i=0;i<4;++i) c[j*8+i]=v[i];
-+        }
-+        if (live) {
-+            uint pos = route*N + tile + col;
++        for (uint h=0;h<fragments;h++) {
++            if (row+8*h >= count) continue;
++            float4 ga=0, uv=0;
++            for (uint t=0;t<P;t++) {
++                ga += partial[t][2*h][lane];
++                uv += partial[t][2*h+1][lane];
++            }
++            uint pos = routes[h]*N + tile + col;
 +            for (int i=0;i<4;++i) {
-+                half g = half(c[i]), u = half(c[8+i]);
++                half g = half(ga[i]), u = half(uv[i]);
 +                if (UP) result[pos+i] = (g * mlx_sigmoid(g)) * u;
 +                else {
 +                    result[pos+i] = g;
@@ -2559,11 +3408,712 @@ index 79bd65e9..a77ddfb4 100644
 +        grid: ((s*k+1)*512,1,1), threadGroup: (512,1,1),
 +        outputShapes: [[s*(k+1)*d], [s]], outputDTypes: [.float16,.float16])
 +    let result = badgerExpertCombine([rows[0], rows[1], logits, hyper, inject],
-+        template: [("D",d), ("K",k), ("G",streams), ("T",x.dtype)],
-+        grid: (d,s,1), threadGroup: (128,1,1), outputShapes: [hyper.shape], outputDTypes: [x.dtype])[0]
++        template: [("D",d), ("K",k), ("G",streams), ("T",x.dtype), ("COLUMN", 0)],
++        grid: (d / badgerCombineWidth,s,1), threadGroup: (128,1,1), outputShapes: [hyper.shape], outputDTypes: [x.dtype])[0]
 +    return MLXFast.badgerVerification([router, ids, rows[0], result]) ?? result
 +}
 +
++// Both projections share one compact GPU grid. The standard and exact
++// variants keep the direct Q4 reduction order. The fast variant reads
++// adjacent columns together and combines two FP32 partial sums per output.
++private let badgerColumnSource = """
++        uint lane = thread_index_in_simdgroup;
++        uint part = simdgroup_index_in_threadgroup;
++        uint group = threadgroup_position_in_grid.y;
++        uint tile = threadgroup_position_in_grid.x;
++        if (group >= order[1]) return;  // also supports an ordinary (non-indirect) launch
++        constexpr uint C = UP ? D : I, N = UP ? I : D;
++        #ifdef PACKED_FAST
++        // Routed planes are [expert, N/64, C/8, 64] and their two
++        // affine planes are [expert, N/64, C/64, 64]. Adjacent lanes
++        // own adjacent output columns at a fixed input block.
++        constexpr uint MULT = UP ? 2 : 4;
++        constexpr uint SPLITS = 2;
++        threadgroup float partial[2][SPLITS][MULT][32];
++        if (group >= 4) {
++            group -= 3;
++            uint section = part % MULT, split = part / MULT;
++            uint out = tile*(N/20) + (UP ? 0 : section*32) + lane;
++            uint expert = order[3*group];
++            uint2 mask = uint2(order[3*group+1], order[3*group+2]);
++            uint tag = (mask[(lane/8)%2] >> (4*(lane%8))) & 15u;
++            uint left = simd_sum(lane<16 && tag ? 1u<<lane : 0u);
++            uint base = (expert*N+out)/64;
++            bool other = UP && section;
++            const device uint *weights = (other ? uw : gw) + base*64*(C/8) + out%64;
++            const device half *scales = (other ? us : gs) + base*64*(C/GS) + out%64;
++            const device half *biases = (other ? ub : gb) + base*64*(C/GS) + out%64;
++            auto project = [&](auto n) {
++                constexpr uint count = decltype(n)::value;
++                uint token[2], dest[2];
++                for (uint a=0; a<count; ++a) {
++                    token[a] = ctz(left);
++                    left &= left-1;
++                    uint tag = (mask[token[a]/8] >> (4*(token[a]%8))) & 15u;
++                    dest[a] = token[a]*(K+1)+tag-1;
++                }
++                float sums[2] = {};
++                for (uint g=split; g<C/GS; g+=SPLITS) {
++                    float acc[2] = {};
++                    float sc = float(scales[g*64]), bias = float(biases[g*64]);
++                    #pragma unroll
++                    for (uint j=0; j<GS/8; ++j) {
++                        uint w = weights[(g*(GS/8)+j)*64];
++                        float4 lo = float4(as_type<uchar4>(w & 0x0f0f0f0fu));
++                        float4 hi = float4(as_type<uchar4>((w >> 4) & 0x0f0f0f0fu));
++                        for (uint a=0; a<count; ++a) {
++                            const device half4 *v = (const device half4*)(x + (UP ? token[a] : dest[a])*C + g*GS + j*8);
++                            float4 even = float4(half4(v[0].xz, v[1].xz)), odd = float4(half4(v[0].yw, v[1].yw));
++                            acc[a] += dot(even,lo) + dot(odd,hi);
++                        }
++                    }
++                    for (uint a=0; a<count; ++a) {
++                        const device half* v = x + (UP ? token[a] : dest[a])*C + g*GS + lane;
++                        float offset = 0;
++                        for (uint r=0; r<GS; r+=32) offset += float(v[r]);
++                        offset = simd_sum(offset);
++                        sums[a] += acc[a]*sc + offset*bias;
++                    }
++                }
++                for (uint a=0; a<count; ++a) partial[a][split][section][lane] = sums[a];
++                threadgroup_barrier(mem_flags::mem_threadgroup);
++                if (!split && !other) {
++                    #pragma clang fp contract(off)
++                    for (uint a=0; a<count; ++a) {
++                        float g=0, u=0;
++                        for (uint p=0; p<SPLITS; ++p) {
++                            g += partial[a][p][section][lane];
++                            if (UP) u += partial[a][p][1][lane];
++                        }
++                        half value = half(g);
++                        result[dest[a]*N+out] = UP ? value*mlx_sigmoid(value)*half(u) : value;
++                    }
++                }
++                threadgroup_barrier(mem_flags::mem_threadgroup);
++            };
++            while (left & (left-1)) project(integral_constant<uint,2>());
++            if (left) project(integral_constant<uint,1>());
++            return;
++        }
++        // Four shared groups retain the 80 logical Q8 tiles.
++        tile += group*20;
++        group = 0;
++        #endif
++        constexpr uint F = UP ? 2 : 4;
++        uint column = tile * (N / 80) + part * F;
++        if (group == 0 && UP) {
++            uint token = tile*4 + part;
++            if (token < S) {
++                float acc = 0;
++                for (uint k = lane*8; k < D; k += 256) {
++                    float dotp = 0, sum = 0;
++                    for (int l=0; l<8; ++l) {
++                        float v = float(x[token*D+k+l]);
++                        dotp += v * float(((const device uchar*)sgw)[k+l]);
++                        sum += v;
++                    }
++                    acc += dotp * float(sgs[k/64]) + sum * float(sgb[k/64]);
++                }
++                half total = half(simd_sum(acc));
++                if (!lane) gates[token] = total;
++            }
++        }
++        #ifdef HYBRID
++        // Extra shared workgroups are virtual. Only routed tiles need records.
++        constexpr uint sharedTiles = (S+1)/2;
++        uint index = group < sharedTiles ? 0 : 3*(group - sharedTiles + 1);
++        uint expert = index ? order[index] : 0;
++        uint slots = index ? order[index+1] : 0;
++        uint length = index ? order[index+2] : min(2u,S-2*group);
++        auto pair_project = [&](auto size) {
++            constexpr uint count = decltype(size)::value;
++            uint token[count], destination[count];
++            for (uint j=0; j<count; ++j) {
++                destination[j] = index ? (slots >> (8*j)) & 255u : (2*group+j)*(K+1) + K;
++                token[j] = destination[j]/(K+1);
++            }
++        #else
++        // One nibble per token encodes its original slot+1. Consume set
++        // bits in pairs without consulting or modifying another path's state.
++        uint index = group;
++        uint expert = group ? order[3*group] : 0;
++        uint2 mask = uint2(order[3*group+1], order[3*group+2]);
++        uint slot = (mask[(lane/8)%2] >> (4*(lane%8))) & 15u;
++        uint left = group ? simd_sum(lane<16 && slot ? 1u<<lane : 0u) : (1u<<S)-1;
++        // Specialize singletons separately so the hot loop never needs
++        // variable-length arrays or per-input tests for a second route.
++        auto pair_project = [&](auto size) {
++            uint token[2], destination[2];
++            constexpr uint count = decltype(size)::value;
++            for (uint t=0; t<count; ++t) {
++                token[t] = ctz(left);
++                left &= left-1;
++                uint rank = group ? (mask[token[t]/8] >> (4*(token[t]%8))) & 15u : K+1;
++                destination[t] = token[t]*(K+1) + rank-1;
++            }
++        #endif
++            float sums[count][4] = {};
++            if (index) {
++                for (uint k = lane*16; k<C; k+=512) {
++                    float v[count][16], biasSum[count];
++                    #ifdef VECTOR_Q4
++                    // Three routes share the decoded weights, so align each
++                    // nibble once. For smaller groups leave them in place
++                    // and multiply each activation by a power of two instead.
++                    constexpr bool alignCodes = count >= 3;
++                    for (uint t=0; t<count; ++t) {
++                        const device half4* src = (const device half4*)(x + (UP ? token[t] : destination[t])*C + k);
++                        float sum = 0;
++                        for (uint r=0; r<4; ++r) {
++                            float4 value = float4(src[r]);
++                            sum += value.x + value.y + value.z + value.w;
++                            if constexpr (!alignCodes) value *= float4(1,1.f/16,1.f/256,1.f/4096);
++                            v[t][4*r] = value.x;
++                            v[t][4*r+1] = value.y;
++                            v[t][4*r+2] = value.z;
++                            v[t][4*r+3] = value.w;
++                        }
++                        biasSum[t] = sum;
++                    }
++                    #else
++                    for (uint t=0; t<count; ++t)
++                        biasSum[t] = load_vector4_from<half,16>(x + (UP ? token[t] : destination[t])*C + k, v[t]);
++                    #endif
++                    #ifdef STREAM_Q4
++                    // One record holds both gate/up columns or four down
++                    // columns. Each lane still accumulates the same 16 inputs.
++                    uint base = ((expert*N+column)/F*(C/16) + k/512*32)*9;
++                    uint width = min(32u, C/16-k/512*32);
++                    uint4 meta = ((const device uint4*)(gw+base))[lane/4];
++                    uint4 w0 = ((const device uint4*)(gw+base+width))[lane];
++                    uint4 w1 = ((const device uint4*)(gw+base+width))[lane+width];
++                    #endif
++                    #pragma unroll
++                    for (uint j=0; j<4; ++j) {
++                        uint off = (expert*N + column + j%F)*C + k;
++                        bool other = UP && j>=2;
++                        #ifdef PACKED_EXACT
++                        // Load two packed words but preserve the original
++                        // 16-element per-lane reduction and SIMD tree.
++                        uint col = expert*N + column + j%F;
++                        uint base = (col/64)*(64*C/8) + k*8 + col%64;
++                        uint meta = (col/64)*(64*C/GS) + (k/GS)*64 + col%64;
++                        const device uint *ws = (other ? uw : gw) + base;
++                        float scale = float((other ? us : gs)[meta]);
++                        float bias = float((other ? ub : gb)[meta]);
++                        for (uint t=0; t<count; ++t) {
++                            float acc = 0;
++                            for (uint l=0; l<4; ++l) {
++                                ushort code = ushort(ws[64*(l/2)] >> (16*(l%2)));
++                                acc += v[t][l*4]*(code&15) + v[t][l*4+1]*(code&240)
++                                     + v[t][l*4+2]*(code&3840) + v[t][l*4+3]*(code&61440);
++                            }
++                            sums[t][j] += scale*acc + biasSum[t]*bias;
++                        }
++                        #else
++                        #ifdef STREAM_Q4
++                        half2 pair = as_type<half2>(meta[j]);
++                        float scale = float(pair.x), bias = float(pair.y);
++                        uint4 w4 = j < 2 ? w0 : w1;
++                        ushort4 words = as_type<ushort4>(j%2 ? w4.zw : w4.xy);
++                        #else
++                        const device uchar* w = (const device uchar*)(other ? uw : gw) + off/2;
++                        float scale = float((other ? us : gs)[off/GS]);
++                        float bias = float((other ? ub : gb)[off/GS]);
++                        // Fetch sixteen nibbles with one aligned vector load.
++                        // Match the original scale, bias and accumulation order.
++                        ushort4 words = *((const device ushort4*)w);
++                        #endif
++                        for (uint t=0; t<count; ++t) {
++                            float acc=0;
++                            for (int r=0; r<4; ++r) {
++                                #ifdef VECTOR_Q4
++                                ushort4 h = ushort4(words[r]);
++                                ushort4 nibbles = alignCodes ? (h>>ushort4(0,4,8,12)) & ushort4(15)
++                                                             : h & ushort4(15,240,3840,61440);
++                                // Each masked value is exactly representable
++                                // in half. Keep the products and sums in float.
++                                float4 codes = float4(half4(nibbles));
++                                #else
++                                uint h = words[r];
++                                float4 codes = float4(h&15, h&240, h&3840, h&61440);
++                                #endif
++                                float4 x4 = float4(v[t][4*r], v[t][4*r+1], v[t][4*r+2], v[t][4*r+3]);
++                                acc += x4.x*codes.x + x4.y*codes.y + x4.z*codes.z + x4.w*codes.w;
++                            }
++                            sums[t][j] += scale*acc + biasSum[t]*bias;
++                        }
++                        #endif
++                    }
++                }
++            } else {
++                for (uint k = lane*8; k<C; k+=256) {
++                    float v[count][8], biasSum[count] = {};
++                    for (uint t=0; t<count; ++t) {
++                        for (int l=0; l<8; ++l) {
++                            v[t][l] = float(x[(UP ? token[t] : destination[t])*C+k+l]);
++                            biasSum[t] += v[t][l];
++                        }
++                    }
++                    #pragma unroll
++                    for (uint j=0; j<4; ++j) {
++                        uint off = (column + j%F)*C + k;
++                        bool other = UP && j>=2;
++                        const device uchar* w = (const device uchar*)(other ? suw : shw) + off;
++                        float scale = float((other ? sus : shs)[off/128]);
++                        float bias = float((other ? sub : shb)[off/128]);
++                        for (uint t=0; t<count; ++t) {
++                            float a = 0;
++                            for (int l=0; l<8; ++l) a += v[t][l] * float(w[l]);
++                            sums[t][j] += a * scale + biasSum[t] * bias;
++                        }
++                    }
++                }
++            }
++            for (uint t=0; t<count; ++t) {
++                half y[4];
++                for (uint j=0; j<4; ++j) y[j] = half(simd_sum(sums[t][j]));
++                if (!lane) {
++                    #pragma clang fp contract(off)
++                    for (uint j=0; j<F; ++j)
++                        result[destination[t]*N + column+j] = UP ? (y[j]*mlx_sigmoid(y[j]))*y[j+2] : y[j];
++                }
++            }
++        };
++        #ifdef HYBRID
++        if (length == 1) pair_project(integral_constant<uint,1>());
++        else if (length == 2) pair_project(integral_constant<uint,2>());
++        else if constexpr (HYBRID == 3 || (HYBRID == 1 && S >= 6))
++            pair_project(integral_constant<uint,3>());
++        #else
++        while (left & (left-1)) pair_project(integral_constant<uint,2>());
++        if (left) pair_project(integral_constant<uint,1>());
++        #endif
++        """
++
++// MLX uses gather QMV until sorted RHS groups average four rows.
++// Preserve its accumulation order for both Flash Next matrix shapes.
++// Each SIMD group walks a packed column tile without transposing a layer.
++private let badgerPackedGather = MLXFast.metalKernel(
++    name: "badger_packed_gather", inputNames: ["x", "ids", "w", "sc", "bias"],
++    outputNames: ["y"], source: """
++        constexpr int V = C == 2560 ? 16 : 8;
++        uint lane = thread_index_in_simdgroup;
++        uint row = threadgroup_position_in_grid.y;
++        uint col = threadgroup_position_in_grid.x * 8 + simdgroup_index_in_threadgroup * 4;
++        uint tile = (ids[row]*N + col) / 64;
++        float acc[4] = {};
++        for (uint k = lane*V; k<C; k+=32*V) {
++            float v[V];
++            float sum = load_vector4_from<half,V>(x+(row/R)*C+k,v);
++            uint offset = tile*(64*C/8) + k*8 + col%64;
++            uint meta = tile*C + (k/64)*64 + col%64;
++            #pragma unroll
++            for (int i=0; i<4; ++i) {
++                float p=0;
++                for (int j=0; j<V/4; ++j) {
++                    ushort a = ushort(w[offset+i+64*(j/2)] >> (16*(j%2)));
++                    p += v[4*j]*(a&15) + v[4*j+1]*(a&240)
++                       + v[4*j+2]*(a&3840) + v[4*j+3]*(a&61440);
++                }
++                acc[i] += p*float(sc[meta+i]) + sum*float(bias[meta+i]);
++            }
++        }
++        for (int i=0; i<4; ++i) {
++            half value = half(simd_sum(acc[i]));
++            if (!lane) y[row*N+col+i] = value;
++        }
++        """, header: mlxOperationsHeader)
++
++struct BadgerExpertTable {
++    let table: MLXArray
++    let plane: Int // 1 gate, 2 up, 3 down
++}
++
++// Each SIMD group consumes a contiguous record per 512 input elements.
++// It begins with one half2(scale,bias) per 64 values for each of the four
++// outputs. Two arrays of uint4 follow, one per pair of output columns.
++// Down's final 128 inputs occupy exactly one quarter of the record.
++private let badgerStreamPack = MLXFast.metalKernel(
++    name: "badger_stream_pack", inputNames: ["gw","gs","gb","uw","us","ub"],
++    outputNames: ["packed"], source: """
++        constexpr uint F = UP ? 2 : 4;
++        uint g = thread_position_in_grid.x;
++        uint tile = g/(C/16), k = g%(C/16);
++        uint block = k/32*32, lane = k%32;
++        uint width = min(32u, C/16-block);
++        uint base = (tile*(C/16)+block)*9;
++        for (uint j=0; j<4; ++j) {
++            bool other = UP && j>=2;
++            uint row = tile*F + j%F;
++            uint src = row*(C/16)+k;
++            uint2 w = ((const device uint2*)(other ? uw : gw))[src];
++            uint start = base+width+(j/2)*width*4+lane*4+(j%2)*2;
++            *((device uint2*)(packed+start)) = w;
++            if ((lane&3u)==0) {
++                half sc = (other ? us : gs)[src/4];
++                half bias = (other ? ub : gb)[src/4];
++                packed[base+lane+j] = as_type<uint>(half2(sc,bias));
++            }
++        }
++        """)
++
++// Inverse map for both sorted prefill and direct prompt gathers. Input
++// offsets are in units of eight Q4 codes, including the short down tail.
++private let badgerStreamHeader = """
++    inline uint2 badger_stream_offsets(uint row, uint word, uint channels, uint plane) {
++        uint f = plane == 3 ? 4 : 2;
++        uint j = row%f + (plane == 2 ? 2 : 0);
++        uint block = word/64*32, lane = word/2%32;
++        uint width = min(32u, channels/16-block);
++        uint base = (row/f*(channels/16)+block)*9;
++        uint weight = base+width+(j/2)*width*4+lane*4+(j%2)*2+word%2;
++        return uint2(weight, base+lane/4*4+j);
++    }
++    """
++
++private let badgerStreamUnpack = MLXFast.metalKernel(
++    name: "badger_stream_unpack", inputNames: ["packed"], outputNames: ["w", "sc", "bias"],
++    source: """
++        uint out = thread_position_in_grid.x;
++        uint2 pos = badger_stream_offsets(out/(C/8), out%(C/8), C, PLANE);
++        w[out] = packed[pos.x];
++        if ((out&7u) == 0) {
++            half2 m = as_type<half2>(packed[pos.y]);
++            sc[out/8] = m.x;
++            bias[out/8] = m.y;
++        }
++        """, header: badgerStreamHeader)
++
++private let badgerStreamGather = MLXFast.metalKernel(
++    name: "badger_stream_gather", inputNames: ["x", "ids", "w"], outputNames: ["y"],
++    source: """
++        constexpr uint V = C == 2560 ? 16 : 8;
++        uint lane = thread_index_in_simdgroup;
++        uint row = threadgroup_position_in_grid.y;
++        uint col = threadgroup_position_in_grid.x * 8 + simdgroup_index_in_threadgroup * 4;
++        float acc[4] = {};
++        for (uint k = lane*V; k<C; k+=32*V) {
++            float v[V];
++            float sum = load_vector4_from<half,V>(x+(row/R)*C+k,v);
++            #pragma unroll
++            for (uint i=0; i<4; ++i) {
++                uint2 pos = badger_stream_offsets(ids[row]*N+col+i, k/8, C, PLANE);
++                half2 m = as_type<half2>(w[pos.y]);
++                float p = 0;
++                for (uint j=0; j<V/4; ++j) {
++                    ushort a = ushort(w[pos.x+j/2] >> (16*(j%2)));
++                    p += v[4*j]*(a&15) + v[4*j+1]*(a&240)
++                       + v[4*j+2]*(a&3840) + v[4*j+3]*(a&61440);
++                }
++                acc[i] += p*float(m.x) + sum*float(m.y);
++            }
++        }
++        for (uint i=0; i<4; ++i) {
++            half value = half(simd_sum(acc[i]));
++            if (!lane) y[row*N+col+i] = value;
++        }
++        """, header: mlxOperationsHeader + "\n" + badgerStreamHeader)
++
++private let badgerFullKPack = MLXFast.metalKernel(
++    name: "badger_fullk_pack", inputNames: ["gw","gs","gb","uw","us","ub"],
++    outputNames: ["packed"], source: """
++        // Pack gate + up or down per 16x32x16 cooperative tensor fragment.
++        uint lane=thread_index_in_simdgroup;
++        uint g=thread_position_in_grid.x / 32;
++        constexpr uint F = UP ? 16 : 32;
++        uint tile=(g/(C/64))*F;
++        uint row=((lane>>2)&4) | ((lane>>1)&3);
++        uint col=((lane&1) | ((lane>>2)&2))*4;
++        uint k=g%(C/64);
++        if (lane<8) {
++            uint4 meta;
++            for (uint j=0;j<4;++j) {
++                bool second=UP && j>=2;
++                uint element=(tile+(j*8)%F+lane)*(C/64)+k;
++                meta[j]=as_type<uint>(half2((second?us:gs)[element], (second?ub:gb)[element]));
++            }
++            *((device uint4*)(packed + g*288 + lane*4))=meta;
++        }
++        for (uint step=0;step<4;++step) {
++            ushort4 codes;
++            for (uint j=0;j<4;++j) {
++                bool second=UP && j>=2;
++                uint off=(tile+(j*8)%F+row)*C+k*64+step*16+col;
++                codes[j]=((const device ushort*)(second?uw:gw))[off/4];
++            }
++            *((device uint2*)(packed+g*288+32+step*64+lane*2))=as_type<uint2>(codes);
++        }
++        """)
++
++func badgerPackExpertTable(
++    _ a: QuantizedSwitchLinear, _ b: QuantizedSwitchLinear, paired: Bool
++) -> MLXArray {
++    let c = a.inputDims
++    // Both layouts use nine words per 64 weights, including scale and bias.
++    let groups = a.weight.size / 8 * (paired ? 2 : 1)
++    let pack = badgerStreamQ4 ? badgerStreamPack : badgerFullKPack
++    let table = pack([a.weight, a.scales, a.biases!, b.weight, b.scales, b.biases!],
++        template: [("C", c), ("UP", paired ? 1 : 0)],
++        grid: (groups, 1, 1), threadGroup: (128, 1, 1),
++        outputShapes: [[groups * 9]], outputDTypes: [.uint32])[0]
++    eval(table)
++    return table
++}
++
++private let badgerFullKUnpack = MLXFast.metalKernel(
++    name: "badger_fullk_unpack", inputNames: ["packed"], outputNames: ["w", "sc", "bias"],
++    source: """
++        // One lane per ordinary packed uint (eight nibbles). Gate and
++        // up occupy the first and last 16 columns of the same record.
++        constexpr uint F = PLANE == 3 ? 32 : 16;
++        uint out = thread_position_in_grid.x;
++        uint n = out/(C/8), k = out%(C/8);
++        uint row = n%8, j = (n%F)/8 + (PLANE == 2 ? 2 : 0);
++        uint base = (n/F*(C/64)+k/8)*288;
++        uint lane = ((row&4)<<2) | ((row&3)<<1) | ((k&1)<<3);
++        uint pos = (base+32)*2 + (k%8)/2*128 + lane*4+j;
++        const device ushort *shorts = (const device ushort*)packed;
++        w[out] = uint(shorts[pos]) | (uint(shorts[pos+4])<<16);
++        if ((k&7)==0) {
++            half2 m = as_type<half2>(packed[base + row*4+j]);
++            sc[out/8]=m.x;
++            bias[out/8]=m.y;
++        }
++        """)
++
++func badgerUnpackExpertTable(_ packed: BadgerExpertTable, _ q: QuantizedSwitchLinear) -> [MLXArray] {
++    let unpack = badgerStreamQ4 ? badgerStreamUnpack : badgerFullKUnpack
++    return unpack([packed.table],
++        template: [("C", q.inputDims), ("PLANE", packed.plane)],
++        grid: (q.weight.size, 1, 1), threadGroup: (128, 1, 1),
++        outputShapes: [q.weight.shape, q.scales.shape, q.scales.shape],
++        outputDTypes: [.uint32, .float16, .float16])
++}
++
++private let badgerFullKGather = MLXFast.metalKernel(
++    name: "badger_fullk_gather", inputNames: ["x", "ids", "w"],
++    outputNames: ["y"], source: """
++        constexpr int V = C == 2560 ? 16 : 8;
++        uint lane = thread_index_in_simdgroup;
++        uint row = threadgroup_position_in_grid.y;
++        uint col = threadgroup_position_in_grid.x * 8 + simdgroup_index_in_threadgroup * 4;
++        constexpr uint F = PLANE == 3 ? 32 : 16;
++        float acc[4] = {};
++        for (uint k = lane*V; k<C; k+=32*V) {
++            float v[V];
++            float sum = load_vector4_from<half,V>(x+(row/R)*C+k,v);
++            #pragma unroll
++            for (uint i = 0; i < 4; ++i) {
++                uint n = ids[row]*N + col+i, r = n%8;
++                uint j = n%F/8 + (PLANE == 2 ? 2 : 0);
++                uint base = (n/F*(C/64)+k/64)*288;
++                uint lane0 = ((r&4)<<2) | ((r&3)<<1);
++                half2 m = as_type<half2>(w[base+r*4+j]);
++                float p = 0;
++                for (int l=0; l<V/4; ++l) {
++                    uint part = (k%64)/4+l;
++                    uint src = lane0 | ((part&2)<<2) | (part&1);
++                    ushort a = ((const device ushort*)w)[(base+32)*2 + (part/4)*128 + src*4+j];
++                    p += v[4*l]*(a&15) + v[4*l+1]*(a&240)
++                       + v[4*l+2]*(a&3840) + v[4*l+3]*(a&61440);
++                }
++                acc[i] += p*float(m.x) + sum*float(m.y);
++            }
++        }
++        for (int i=0; i<4; ++i) {
++            half value = half(simd_sum(acc[i]));
++            if (!lane) y[row*N+col+i] = value;
++        }
++        """, header: mlxOperationsHeader)
++
++func badgerGatherQ4(_ x: MLXArray, _ ids: MLXArray, _ q: QuantizedSwitchLinear) -> MLXArray? {
++    let c = q.inputDims, n = q.outputDims
++    guard q.columnPacked, x.dtype == .float16, x.dim(-2) == 1, x.dim(-1) == c,
++          Device.defaultDevice().deviceType == .gpu, let biases = q.biases,
++          ids.size > 0, x.size == ids.size*c || x.size == c else { return nil }
++    let repeats = ids.size*c/x.size
++    if let packed = q.expertTable {
++        let gather = badgerStreamQ4 ? badgerStreamGather : badgerFullKGather
++        return gather([x, ids, packed.table],
++            template: [("C", c), ("N", n), ("R", repeats), ("PLANE", packed.plane)],
++            grid: (n*8,ids.size,1), threadGroup: (64,1,1),
++            outputShapes: [ids.shape + [1,n]], outputDTypes: [x.dtype])[0]
++    }
++    return badgerPackedGather([x, ids, q.weight, q.scales, biases],
++        template: [("C", c), ("N", n), ("R", repeats)],
++        grid: (n*8,ids.size,1), threadGroup: (64,1,1),
++        outputShapes: [ids.shape + [1,n]], outputDTypes: [x.dtype])[0]
++}
++
++private let badgerFullKSource = """
++        // 1 independent SIMD per tile. X always 40 threadgroups of 1 (gate) or 2 (down) simdgroups.
++        constexpr uint F = UP ? 16 : 32;
++        constexpr uint C = UP ? D : I;
++        constexpr uint N = UP ? I : D;
++        uint lane = thread_index_in_simdgroup;
++        uint group = threadgroup_position_in_grid.y;
++        if (group >= order[1]) return;
++        uint block = thread_position_in_grid.x >> 5;
++        uint tile = block * F;
++        bool shared = group==0;
++        if (UP && shared && block<S) {
++            uint t = block;
++            float acc=0;
++            for (uint k=lane*8; k<D; k+=256) {
++                float dotp = 0, sum = 0;
++                for (uint i=0;i<8;++i) {
++                    float v = float(x[t*D+k+i]);
++                    dotp += v * float(((const device uchar*)sgw)[k+i]);
++                    sum += v;
++                }
++                acc += dotp*float(sgs[k/64])+sum*float(sgb[k/64]);
++            }
++            half total=half(simd_sum(acc));
++            if (!lane) gates[t] = total;
++        }
++        uint expert = shared ? 0 : order[3*group];
++        uint2 masks = uint2(order[3*group+1],order[3*group+2]);
++        uint slot = (masks[(lane/8)%2] >> (4*(lane%8))) & 15u;
++        uint active = shared ? (1u<<S)-1 : simd_sum(lane<16 && slot ? (1u<<lane) : 0u);
++        uint count = popcount(active);
++        uint row = ((lane >> 2) & 4) | ((lane >> 1) & 3);
++        uint col = ((lane & 1) | ((lane >> 2) & 2)) * 4;
++        constexpr uint fragments = S>8 ? 2 : 1;
++        uint2 routes=0, inputs=0;
++        for (uint h=0;h<fragments;++h) {
++            uint bits=active;
++            for (uint r=0;r<row+8*h && bits;++r) bits &= bits-1;
++            if (!bits) continue;
++            uint t=ctz(bits);
++            uint rank=shared ? K+1 : (masks[t/8] >> (4*(t%8))) & 15u;
++            routes[h] = t*(K+1)+rank-1;
++            inputs[h] = UP ? t : routes[h];
++        }
++        constexpr auto desc = mpp::tensor_ops::matmul2d_descriptor(
++            16,32,16,false,true,true,mpp::tensor_ops::matmul2d_descriptor::mode::multiply_accumulate);
++        mpp::tensor_ops::matmul2d<desc, metal::execution_simdgroup> op;
++        auto a = op.get_left_input_cooperative_tensor<half,half,float>();
++        auto b = op.get_right_input_cooperative_tensor<half,half,float>();
++        auto c = op.get_destination_cooperative_tensor<
++            metal::remove_addrspace_t<decltype(a)>, metal::remove_addrspace_t<decltype(b)>, float>();
++        for (int i=0;i<16;++i) c[i] = 0;
++        for (uint g=0;g<C/64;++g) {
++            half4 scales,biases;
++            uint packedbase = ((expert*N+tile)/F * (C/64) + g) * 288;
++            if (!shared) {
++                uint4 meta = *((const device uint4*)(gw + packedbase + row*4));
++                for (uint j=0;j<4;++j) {
++                    half2 m=as_type<half2>(meta[j]);
++                    scales[j]=m.x; biases[j]=m.y;
++                }
++            } else
++            {
++                for (uint j=0;j<4;++j) {
++                    bool second = UP && j>=2;
++                    uint off = ((expert*N + tile + (j*8)%F + row)*(C/64) + g);
++                    scales[j] = (second ? sus : shs)[off/2];
++                    biases[j] = (second ? sub : shb)[off/2];
++                }
++            }
++            #pragma unroll
++            for (uint step=0;step<4;++step) {
++                uint k = g*64+step*16+col;
++                half4 x0 = ((const device half4*)x)[(inputs[0]*C+k)/4];
++                half4 x1 = S>8 ? ((const device half4*)x)[(inputs[1]*C+k)/4] : half4(0);
++                for (uint i=0;i<4;++i) {
++                    a[i]=x0[i]; a[4+i]=x1[i];
++                }
++                ushort4 words;
++                if (!shared) words=as_type<ushort4>(*((const device uint2*)(gw+packedbase+32+step*64+lane*2)));
++                for (uint j=0;j<4;++j) {
++                    bool second = UP && j>=2;
++                    uint off = ((expert*N + tile + (j*8)%F + row)*C + k);
++                    half4 q;
++                    if (shared) {
++                        uint packed = (second ? suw : shw)[off/4];
++                        q = half4(as_type<uchar4>(packed));
++                    } else {
++                        ushort bits=words[j];
++                        ushort4 nibble = (ushort4(bits) >> ushort4(0,4,8,12)) & ushort4(15);
++                        q = as_type<half4>(nibble | ushort4(0x6400)) - half4(1024);
++                    }
++                    half4 v=fma(q,half4(scales[j]),half4(biases[j]));
++                    for (uint i=0;i<4;++i) b[4*j+i]=v[i];
++                }
++                op.run(a,b,c);
++            }
++        }
++        for (uint h=0;h<fragments;++h) {
++            if (row+8*h>=count) continue;
++            uint pos=routes[h]*N+tile+col;
++            for (uint i=0;i<4;++i) {
++                half g=half(c[4*h+i]), u=half(c[8+4*h+i]);
++                if (UP) result[pos+i]=(g*mlx_sigmoid(g))*u;
++                else {
++                    result[pos+i]=g;
++                    result[pos+16+i]=u;
++                }
++            }
++        }
++        """
++
++private let badgerColumnInputs = [
++    "x", "order", "gw", "gs", "gb", "uw", "us", "ub", "shw", "shs", "shb",
++    "suw", "sus", "sub", "sgw", "sgs", "sgb",
++]
++private let badgerVectorQ4 = ProcessInfo.processInfo.environment["BADGER_VECTOR_Q4"] == "1"
++private let badgerColumnProgram: String = {
++    if badgerFullK { return badgerFullKSource }
++    var options = ""
++    if badgerHybridMoE > 0 {
++        options += "#define HYBRID \(badgerHybridMoE)\n"
++        if badgerStreamQ4 { options += "#define STREAM_Q4 1\n" }
++        if badgerVectorQ4 { options += "#define VECTOR_Q4 1\n" }
++    } else if badgerPackedQ4 {
++        options = badgerPackedFast ? "#define PACKED_FAST 1\n" : "#define PACKED_EXACT 1\n"
++    }
++    return options + badgerColumnSource
++}()
++private let badgerColumnHeader = (badgerFullK ? "#include <MetalPerformancePrimitives/MetalPerformancePrimitives.h>\n" : "") + mlxOperationsHeader
++private let badgerColumnUp = MLXFast.metalKernel(
++    name: badgerPackedQ4 ? "badger_chain_column_packed_up" : "badger_chain_column_up", inputNames: badgerColumnInputs,
++    outputNames: ["result", "gates"], source: badgerColumnProgram, header: badgerColumnHeader)
++private let badgerColumnDown = MLXFast.metalKernel(
++    name: badgerPackedQ4 ? "badger_chain_column_packed_down" : "badger_chain_column_down", inputNames: badgerColumnInputs,
++    outputNames: ["result", "gates"], source: badgerColumnProgram, header: badgerColumnHeader)
++
++private func badgerColumnExperts(
++    _ x: MLXArray, router: MLXArray, ids: MLXArray, order: MLXArray, logits: MLXArray,
++    w: Qwen4ExpMoEDecodeWeights, hyper: MLXArray, inject: MLXArray, streams: Int
++) -> MLXArray {
++    let d = x.dim(-1), s = x.size / d, k = logits.dim(-1), i = w.gate.outputDims
++    func project(_ input: MLXArray, up: Bool) -> [MLXArray] {
++        let a = up ? w.gate : w.down
++        let b = up ? w.up : w.down
++        let sa = up ? w.sharedGate : w.sharedDown
++        let sb = up ? w.sharedUp : w.sharedDown
++        let sg = w.sharedExpertGate
++        let kernel = up ? badgerColumnUp : badgerColumnDown
++        let tiles = badgerFullK ? 40 : (badgerPackedFast ? 20 : 80)
++        let sharedGroups = badgerFullK ? 1 : (badgerHybridMoE > 0 ? (s+1)/2 : (badgerPackedFast ? 4 : 1))
++        let threads = badgerFullK ? (up ? 32 : 64) : (up ? 128 : 256)
++        return kernel([input, order, a.expertTable?.table ?? a.weight, a.scales, a.biases!, b.weight, b.scales, b.biases!,
++            sa.weight, sa.scales, sa.biases!, sb.weight, sb.scales, sb.biases!,
++            sg.weight, sg.scales, sg.biases!],
++            template: [("D",d), ("I",i), ("K",k), ("S",s), ("GS",a.groupSize), ("UP",up ? 1 : 0)],
++            grid: (tiles*threads,s*k+sharedGroups,1), threadGroup: (threads,1,1),
++            outputShapes: [[s*(k+1)*(up ? i : d)], [s]], outputDTypes: [.float16,.float16])
++    }
++    let activated = project(x, up: true)
++    let rows = project(activated[0], up: false)
++    let result = badgerExpertCombine([rows[0], activated[1], logits, hyper, inject],
++        template: [("D",d), ("K",k), ("G",streams), ("T",x.dtype), ("COLUMN", 1)],
++        grid: (d / badgerCombineWidth,s,1), threadGroup: (128,1,1), outputShapes: [hyper.shape], outputDTypes: [x.dtype])[0]
++    return MLXFast.badgerVerification([router, ids, activated[0], rows[0], result]) ?? result
++}
++
++private let badgerCombineWidth = badgerStreamQ4 ? 4 : 1
 +private let badgerExpertCombine = MLXFast.metalKernel(
 +    name: "badger_m5_combine", inputNames: ["rows", "shared_gate", "logits", "hyper", "inject"],
 +    outputNames: ["out"], source: """
@@ -2572,18 +4122,36 @@ index 79bd65e9..a77ddfb4 100644
 +        logits += token*K;
 +        shared_gate += token;
 +        inject += token*G;
-+        out += token*G*D;
-+        hyper += token*G*D;
-+        rows += token*(K+1)*D;
++        // Four consecutive features share a single softmax and shared
++        // gate. Keep expert accumulation in FP32 and in router slot order.
++        #ifdef STREAM_Q4
++        using V = half4;
++        using A = float4;
++        constexpr uint width = D/4;
++        #else
++        using V = T;
++        using A = float;
++        constexpr uint width = D;
++        #endif
++        device V* dest = (device V*)out + token*G*width;
++        const device V* residual = (const device V*)hyper + token*G*width;
++        const device V* values = (const device V*)rows + token*(K+1)*width;
++        #ifdef BADGER_TAIL_K
++        // The M5 tensor path also calls this kernel on short prefills.
++        // Only column verification skips the low-ranked projections.
++        uint active = !COLUMN || token == 0 ? K : BADGER_TAIL_K;
++        #else
++        constexpr uint active = K;
++        #endif
 +        float maxval = Limits<float>::finite_min;
-+        for (int j = 0; j < K; j++) {
++        for (int j = 0; j < active; j++) {
 +            maxval = (maxval < logits[j]) ? logits[j] : maxval;
 +        }
 +        float e[K];
 +        float lanes[(K + 3) / 4];
 +        for (int l = 0; l < (K + 3) / 4; l++) {
 +            float normalizer = 0;
-+            for (int i = 0; i < 4 && 4*l+i < K; i++) {
++            for (int i = 0; i < 4 && 4*l+i < active; i++) {
 +                e[4 * l + i] = fast::exp(logits[4 * l + i] - maxval);
 +                normalizer += e[4 * l + i];
 +            }
@@ -2594,24 +4162,24 @@ index 79bd65e9..a77ddfb4 100644
 +        float inv = 1 / total;
 +
 +        {
-+            float acc = 0.0f;
-+            for (int j = 0; j < K; j++) {
++            A acc = 0.0f;
++            for (int j = 0; j < active; j++) {
 +                #pragma clang fp contract(off)
-+                acc += static_cast<float>(rows[j*D+f]) * (e[j] * inv);
++                acc += A(values[j*width+f]) * (e[j] * inv);
 +            }
-+            T gated = mlx_sigmoid(shared_gate[0]) * rows[K*D+f];
-+            T y = static_cast<T>(acc) + gated;
++            V gated = mlx_sigmoid(shared_gate[0]) * values[K*width+f];
++            V y = V(acc) + gated;
 +            for (int s = 0; s < G; s++) {
 +                #pragma clang fp contract(off)
 +                T scale = static_cast<T>(2) * mlx_sigmoid(inject[s] / static_cast<T>(G));
-+                out[s * D + f] = hyper[s * D + f] + y * scale;
++                dest[s*width+f] = residual[s*width+f] + y * scale;
 +            }
 +        }
-+        """, header: mlxOperationsHeader)
++        """, header: badgerStreamQ4 ? "#define STREAM_Q4 1\n" + mlxOperationsHeader : badgerTailHeader + mlxOperationsHeader)
 +
 +private func badgerTensorExperts(
 +    _ x: MLXArray, order: MLXArray, logits: MLXArray, w: Qwen4ExpMoEDecodeWeights,
-+    hyper: MLXArray, inject: MLXArray, streams: Int
++    hyper: MLXArray, inject: MLXArray, streams: Int, routing: (MLXArray, MLXArray)? = nil, forked: Bool = false
 +) -> MLXArray {
 +    let d = x.dim(-1)
 +    let s = x.size / d
@@ -2629,19 +4197,32 @@ index 79bd65e9..a77ddfb4 100644
 +            sa.weight, sa.scales, sa.biases!, sb.weight, sb.scales, sb.biases!,
 +            sg.weight, sg.scales, sg.biases!]
 +        return badgerExpertTensor(inputs,
-+            template: [("D",d), ("I",i), ("K",k), ("S",s), ("GS",a.groupSize), ("UP",up ? 1 : 0)],
++            template: [("D",d), ("I",i), ("K",k), ("S",s), ("GS",a.groupSize), ("UP",up ? 1 : 0), ("HYBRID",routing == nil ? 0 : (forked ? 2 : 1))],
 +            grid: (groups*128,1,1), threadGroup: (128,1,1),
 +            outputShapes: [[s*(k+1)*columns], [s]], outputDTypes: [.float16,.float16])
 +    }
-+    let activated = project(x.reshaped(-1), up: true)
++    let activated = project(routing == nil ? x.reshaped(-1) : x, up: true)
 +    let rows = project(activated[0], up: false)
-+    return badgerExpertCombine([rows[0], activated[1], logits.reshaped(-1), hyper.reshaped(-1), inject.reshaped(-1)],
-+        template: [("D",d), ("K",k), ("G",streams), ("T",x.dtype)],
-+        grid: (d,s,1), threadGroup: (128,1,1), outputShapes: [[hyper.size]],
-+        outputDTypes: [x.dtype])[0].reshaped(hyper.shape)
++    let result = badgerExpertCombine([rows[0], activated[1], logits, hyper, inject],
++        template: [("D",d), ("K",k), ("G",streams), ("T",x.dtype), ("COLUMN", 0)],
++        grid: (d / badgerCombineWidth,s,1), threadGroup: (128,1,1), outputShapes: [hyper.shape],
++        outputDTypes: [x.dtype])[0]
++    if let (router, ids) = routing,
++       let encoded = MLXFast.badgerVerification([router, ids, activated[0], rows[0], result]) {
++        return encoded
++    }
++    return result
 +}
 +
 +private let badgerCompactDelta = ProcessInfo.processInfo.environment["BADGER_COMPACT_DELTA"] == "1"
++// Three rows save two full states, at the cost of replay on a partial accept.
++// Both controllers can select one proposal plus the anchor. Keep the
++// same Q8 projections and recurrent checkpoints at that width.
++private let badgerDenseMinRows: Int = {
++    let env = ProcessInfo.processInfo.environment
++    return env["BADGER_CYCLE_MS"] != nil || env["BADGER_TRIM_DRAFT"] == "1" ? 2 : 3
++}()
++private let badgerCompactMinRows = ProcessInfo.processInfo.environment["BADGER_COMPACT_THREE"] == "1" ? badgerDenseMinRows : 4
 +
 +private let badgerReplayKernel = MLXFast.metalKernel(
 +    name: "badger_delta_replay", inputNames: ["base", "updates"], outputNames: ["out"],
@@ -2745,3 +4326,121 @@ index 79bd65e9..a77ddfb4 100644
 +        grid: (256*h, s, 1), threadGroup: (256, 1, 1),
 +        outputShapes: [[1, s, h*d]], outputDTypes: [q.dtype])[0]
 +}
+diff --git a/Libraries/MLXLMCommon/SwitchLayers.swift b/Libraries/MLXLMCommon/SwitchLayers.swift
+index 8027357a..e48d7cdf 100644
+--- a/Libraries/MLXLMCommon/SwitchLayers.swift
++++ b/Libraries/MLXLMCommon/SwitchLayers.swift
+@@ -478,6 +478,86 @@ open class SwitchLinear: Module, Quantizable {
+ }
+
+ open class QuantizedSwitchLinear: SwitchLinear, Quantized {
++    private(set) var columnPacked = false
++
++    // Keep the model's parameter shapes for MLX. Each parameter becomes
++    // a disjoint contiguous view of the table, so there is no second copy.
++    // All consumers of this layout read through expertTable instead of a plane.
++    private(set) var expertTable: BadgerExpertTable?
++
++    private func installExpertTable(_ table: MLXArray, plane: Int) throws {
++        guard let biases else {
++            throw ModelFactoryError.invalidConfiguration("Missing Flash Next Q4 bias")
++        }
++        let length = weight.size + scales.size
++        let start = plane == 2 ? length : 0
++        guard table.size == length * (plane == 3 ? 1 : 2) else {
++            throw ModelFactoryError.invalidConfiguration("Unexpected Flash Next Q4 packed table size")
++        }
++        let w = table[start ..< (start + weight.size)].reshaped(weight.shape)
++        let meta = table[(start + weight.size) ..< (start + length)].view(dtype: .float16)
++        let s = meta[..<scales.size].reshaped(scales.shape)
++        let b = meta[scales.size...].reshaped(biases.shape)
++        eval(w, s, b)
++        try update(parameters: ModuleParameters(values: [
++            "weight": .value(w), "scales": .value(s), "biases": .value(b)
++        ]), verify: [.shapeMismatch])
++        expertTable = BadgerExpertTable(table: table, plane: plane)
++        columnPacked = true
++    }
++
++    static func packBadgerExpertTables(
++        gate: QuantizedSwitchLinear, up: QuantizedSwitchLinear, down: QuantizedSwitchLinear
++    ) throws {
++        let projections = [gate, up, down]
++        if projections.allSatisfy({ $0.expertTable != nil }) { return }
++        for q in projections {
++            guard !q.columnPacked else {
++                throw ModelFactoryError.invalidConfiguration("Cannot repack Flash Next Q4 columns")
++            }
++            try q.validateBadgerColumns()
++        }
++        let pair = badgerPackExpertTable(gate, up, paired: true)
++        try gate.installExpertTable(pair, plane: 1)
++        try up.installExpertTable(pair, plane: 2)
++        let single = badgerPackExpertTable(down, down, paired: false)
++        try down.installExpertTable(single, plane: 3)
++    }
++
++    // Store [expert, outputTile, inputWord, outputColumn] contiguously.
++    // Metadata uses the same permutation, replacing words by groups.
++    // Keep the logical parameter shapes so tracing can bind the same
++    // buffers. Replace each projection before touching the next one.
++    private func validateBadgerColumns() throws {
++        guard bits == 4, groupSize == 64, mode == .affine, bias == nil,
++              numExperts == 512, outputDims % 64 == 0, inputDims % 64 == 0,
++              weight.dtype == .uint32, scales.dtype == .float16,
++              let biases, biases.dtype == .float16,
++              weight.shape == [numExperts, outputDims, inputDims/8],
++              scales.shape == [numExperts, outputDims, inputDims/64],
++              scales.shape == biases.shape else {
++            throw ModelFactoryError.invalidConfiguration("Unsupported packed Q4 expert weights")
++        }
++    }
++
++    func packBadgerColumns() throws {
++        if columnPacked { return }
++        try validateBadgerColumns()
++        guard let biases else {
++            throw ModelFactoryError.invalidConfiguration("Missing Flash Next Q4 bias")
++        }
++        func tile(_ a: MLXArray) -> MLXArray {
++            a.reshaped(numExperts, outputDims/64, 64, a.dim(2))
++                .swappedAxes(-1, -2).contiguous().reshaped(a.shape)
++        }
++        let w = tile(weight), s = tile(scales), b = tile(biases)
++        eval(w, s, b)
++        try update(parameters: ModuleParameters(values: [
++            "weight": .value(w), "scales": .value(s), "biases": .value(b)
++        ]), verify: [.shapeMismatch])
++        columnPacked = true
++    }
++
+     @ModuleInfo(key: "scales") var scales: MLXArray
+     @ModuleInfo(key: "biases") var biases: MLXArray?
+
+@@ -508,11 +588,23 @@ open class QuantizedSwitchLinear: SwitchLinear, Quantized {
+     override open func callAsFunction(
+         _ x: MLXArray, _ indices: MLXArray, sortedIndices: Bool = false
+     ) -> MLXArray {
++        if columnPacked, indices.size < 4 * numExperts,
++           let result = badgerGatherQ4(x, indices, self) {
++            return result
++        }
++        // A long prompt can still use MLX's sorted matrix-matrix kernel.
++        // Temporarily restore its row-major layout for this layer only.
++        func ordinary(_ plane: MLXArray) -> MLXArray {
++            guard columnPacked else { return plane }
++            return plane.reshaped(numExperts, outputDims/64, plane.dim(2), 64)
++                .swappedAxes(-1, -2).contiguous().reshaped(plane.shape)
++        }
++        let restored = expertTable.map { badgerUnpackExpertTable($0, self) }
+         var result = MLX.gatherQuantizedMM(
+             x,
+-            self.weight,
+-            scales: self.scales,
+-            biases: self.biases,
++            restored?[0] ?? ordinary(self.weight),
++            scales: restored?[1] ?? ordinary(self.scales),
++            biases: restored?[2] ?? self.biases.map(ordinary),
+             rhsIndices: indices,
+             transpose: true,
+             groupSize: self.groupSize,

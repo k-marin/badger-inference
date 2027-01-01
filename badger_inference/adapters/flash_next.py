@@ -1,5 +1,7 @@
 """Swift Flash Next Q4 resident or Q8 paged experts with mapped PLE."""
 
+import os
+
 PLE = "model.layers.1.ple.ple_embedding.ngram_embedding.shards."
 # Mirror the request bounds in native/flash-next/main.swift. The checkpoint
 # advertises a larger context than this worker accepts.
@@ -179,6 +181,12 @@ def choose_plan(store, profile, requested, gb, usable):
         need = fixed + slots * row + reserve
         return Plan("flash-next", gb, need, need, usable, f"{slots}/512 Q8 experts per layer and mapped PLE")
     need = store.total - store.ple_bytes + store.ple_ram_bytes + kv + 12 * G
+    if os.getenv("BADGER_TILED_HEAD") == "1" and set(getattr(store, "flash_kernels", ())).intersection(
+        {"BADGER_FLASH_M5_HEADS", "BADGER_FLASH_M5"}
+    ):
+        # The original head remains available for prefill. Each 32x64 tile
+        # stores 128 uint4 weight vectors and eight uint4 metadata vectors.
+        need += (248320 // 32) * (2560 // 64) * 136 * 16
     if usable < need:
         raise MemoryError(
             f"Flash Next needs {need / GB:.2f} GB, usable {usable / GB:.2f} GB"

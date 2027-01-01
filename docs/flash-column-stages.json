@@ -1,0 +1,292 @@
+{
+  "direct": {
+    "invalid_timestamps_in_log": 0,
+    "rounds": 22,
+    "rows": 101,
+    "wall_ms": 32.6943,
+    "covered_ms": 26.5136,
+    "before_submit_ms": 1.531,
+    "after_submit_ms": 4.6476,
+    "tail_ms": 0.0021,
+    "stages": {
+      "verify/expert_gate_up": {
+        "ms": 5.8852,
+        "buffers": 1056
+      },
+      "verify/recurrent_projection": {
+        "ms": 3.853,
+        "buffers": 1404
+      },
+      "verify/expert_down_combine": {
+        "ms": 3.5463,
+        "buffers": 1056
+      },
+      "verify/residual_mixer": {
+        "ms": 3.3587,
+        "buffers": 4268
+      },
+      "verify/other_quantized": {
+        "ms": 1.7655,
+        "buffers": 1208
+      },
+      "draft/other_quantized": {
+        "ms": 1.4884,
+        "buffers": 1012
+      },
+      "verify/target_head": {
+        "ms": 1.4634,
+        "buffers": 22
+      },
+      "verify/other": {
+        "ms": 1.2596,
+        "buffers": 8397
+      },
+      "verify/routing": {
+        "ms": 0.9499,
+        "buffers": 2112
+      },
+      "verify/recurrent_update": {
+        "ms": 0.802,
+        "buffers": 792
+      },
+      "verify/attention_projection": {
+        "ms": 0.6542,
+        "buffers": 204
+      },
+      "verify/normalization": {
+        "ms": 0.509,
+        "buffers": 2728
+      },
+      "draft/draft_head": {
+        "ms": 0.4151,
+        "buffers": 22
+      },
+      "verify/recurrent_replay": {
+        "ms": 0.4059,
+        "buffers": 324
+      },
+      "draft/other_matmul": {
+        "ms": 0.3179,
+        "buffers": 242
+      },
+      "draft/other": {
+        "ms": 0.2811,
+        "buffers": 1795
+      },
+      "verify/attention": {
+        "ms": 0.18,
+        "buffers": 792
+      },
+      "verify/other_matmul": {
+        "ms": 0.1496,
+        "buffers": 528
+      },
+      "draft/attention": {
+        "ms": 0.1402,
+        "buffers": 440
+      },
+      "verify/residual_inject": {
+        "ms": 0.1392,
+        "buffers": 1034
+      },
+      "draft/normalization": {
+        "ms": 0.138,
+        "buffers": 594
+      },
+      "draft/draft_topk": {
+        "ms": 0.1346,
+        "buffers": 22
+      },
+      "verify/cache_write": {
+        "ms": 0.0522,
+        "buffers": 528
+      },
+      "verify/argmax": {
+        "ms": 0.0449,
+        "buffers": 22
+      }
+    },
+    "expert_ms_by_width": {
+      "3": {
+        "rounds": 7,
+        "expert_down_combine": 2.795,
+        "expert_gate_up": 4.859
+      },
+      "4": {
+        "rounds": 5,
+        "expert_down_combine": 3.087,
+        "expert_gate_up": 5.082
+      },
+      "5": {
+        "rounds": 5,
+        "expert_down_combine": 3.785,
+        "expert_gate_up": 6.375
+      },
+      "6": {
+        "rounds": 2,
+        "expert_down_combine": 4.461,
+        "expert_gate_up": 7.398
+      },
+      "7": {
+        "rounds": 1,
+        "expert_down_combine": 4.786,
+        "expert_gate_up": 7.367
+      },
+      "8": {
+        "rounds": 2,
+        "expert_down_combine": 5.516,
+        "expert_gate_up": 8.72
+      }
+    }
+  },
+  "columns": {
+    "invalid_timestamps_in_log": 0,
+    "rounds": 22,
+    "rows": 101,
+    "wall_ms": 32.2856,
+    "covered_ms": 26.3299,
+    "before_submit_ms": 1.7401,
+    "after_submit_ms": 4.2126,
+    "tail_ms": 0.0031,
+    "stages": {
+      "verify/expert_gate_up": {
+        "ms": 5.7838,
+        "buffers": 1056
+      },
+      "verify/recurrent_projection": {
+        "ms": 3.8787,
+        "buffers": 1404
+      },
+      "verify/residual_mixer": {
+        "ms": 3.3565,
+        "buffers": 4268
+      },
+      "verify/expert_down": {
+        "ms": 3.2314,
+        "buffers": 1056
+      },
+      "verify/other_quantized": {
+        "ms": 1.8504,
+        "buffers": 1208
+      },
+      "draft/other_quantized": {
+        "ms": 1.4939,
+        "buffers": 1012
+      },
+      "verify/target_head": {
+        "ms": 1.4565,
+        "buffers": 22
+      },
+      "verify/other": {
+        "ms": 1.1066,
+        "buffers": 7341
+      },
+      "verify/routing": {
+        "ms": 0.989,
+        "buffers": 2112
+      },
+      "verify/recurrent_update": {
+        "ms": 0.8015,
+        "buffers": 792
+      },
+      "verify/attention_projection": {
+        "ms": 0.6576,
+        "buffers": 204
+      },
+      "verify/normalization": {
+        "ms": 0.4994,
+        "buffers": 2728
+      },
+      "draft/draft_head": {
+        "ms": 0.4098,
+        "buffers": 22
+      },
+      "verify/recurrent_replay": {
+        "ms": 0.4042,
+        "buffers": 324
+      },
+      "draft/other_matmul": {
+        "ms": 0.3245,
+        "buffers": 242
+      },
+      "draft/other": {
+        "ms": 0.2749,
+        "buffers": 1795
+      },
+      "verify/expert_combine": {
+        "ms": 0.265,
+        "buffers": 1056
+      },
+      "verify/attention": {
+        "ms": 0.1774,
+        "buffers": 792
+      },
+      "verify/other_matmul": {
+        "ms": 0.1501,
+        "buffers": 528
+      },
+      "draft/normalization": {
+        "ms": 0.1425,
+        "buffers": 594
+      },
+      "draft/attention": {
+        "ms": 0.1411,
+        "buffers": 440
+      },
+      "verify/residual_inject": {
+        "ms": 0.1388,
+        "buffers": 1034
+      },
+      "draft/draft_topk": {
+        "ms": 0.1342,
+        "buffers": 22
+      },
+      "verify/cache_write": {
+        "ms": 0.063,
+        "buffers": 528
+      },
+      "verify/argmax": {
+        "ms": 0.0451,
+        "buffers": 22
+      }
+    },
+    "expert_ms_by_width": {
+      "3": {
+        "rounds": 7,
+        "expert_combine": 0.261,
+        "expert_down": 2.431,
+        "expert_gate_up": 4.652
+      },
+      "4": {
+        "rounds": 5,
+        "expert_combine": 0.261,
+        "expert_down": 2.839,
+        "expert_gate_up": 4.973
+      },
+      "5": {
+        "rounds": 5,
+        "expert_combine": 0.267,
+        "expert_down": 3.493,
+        "expert_gate_up": 6.298
+      },
+      "6": {
+        "rounds": 2,
+        "expert_combine": 0.271,
+        "expert_down": 4.017,
+        "expert_gate_up": 7.271
+      },
+      "7": {
+        "rounds": 1,
+        "expert_combine": 0.272,
+        "expert_down": 4.455,
+        "expert_gate_up": 7.405
+      },
+      "8": {
+        "rounds": 2,
+        "expert_combine": 0.277,
+        "expert_down": 5.073,
+        "expert_gate_up": 8.656
+      }
+    }
+  }
+}

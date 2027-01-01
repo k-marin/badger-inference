@@ -1,5 +1,565 @@
 # Flash Next benchmark
 
+## Reducing expert work during verification
+
+The [new options](README.md#reducing-expert-work-during-verification) let DFlash2 shorten a verification block or spend fewer projections on later rows. Both are off by default. The first row of every cycle keeps all ten routed experts. Reducing the count on the other rows **changes the target model**. Those rows can enter the cache. Every proposed token still has to match the target prediction and there is no extra acceptance margin.
+
+### Streaming performance
+
+The [36 timed requests](../../docs/flash-tail-final.jsonl) ran on the 40-core M5 Max with 128 GiB, Jundot Flash Next Q4, DFlash2 Q8, compact checkpoints, vector Q4, the tiled head and the wide draft shortlist. The worker used the [vector configuration](README.md#vector-q4-and-draft-candidate-selection) with automatic rows and profiling counters. GPU tracing and route logging were off. The six fresh launches ran the three policies in table order and then in reverse order. Each received an arithmetic warmup and two passes over the [three coding prompts](tools/bench_prompts.py), with no prompt tokens reused. Each response had 384 visible tokens. Rates pool visible tokens and elapsed streaming time after the first chunk. Cycle time divides the same elapsed time by the number of verification rounds.
+
+| Policy | Tokens/s by launch | Pooled tokens/s | ms/cycle | Verify ms/cycle | Tokens/cycle | Proposals accepted | Control texts matched |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| Original automatic width | 162.82, 155.76 | 159.21 | 27.440 | 24.709 | 4.369 | 3,556 / 4,752 | 12/12 |
+| Trim with ten experts | 162.48, 158.23 | 160.33 | 27.249 | 24.525 | 4.369 | 3,544 / 4,696 | 4/12 |
+| Trim with five on later rows | 176.50, 176.06 | 176.28 | 24.412 | 21.729 | 4.303 | 3,528 / 4,980 | 0/12 |
+
+Trimming alone saved 1.0% of routed selections. Its small throughput difference was within launch variation. Combining it with five experts on later rows reduced routed selections by 38.7% and cycle time by 3.03 ms. Throughput rose 10.7%. The individual task rates were 168.90 tokens/s for the todo app, 199.73 for Swift and 164.18 for CSV. At 4.303 visible tokens per cycle the combined path needs 21.52 ms per cycle to sustain 200 tokens/s, another 2.90 ms below the measured time.
+
+The [initial sweep](../../docs/flash-tail-scan.jsonl) varied only the later expert count with trimming off. A single pass per configuration yielded 155.41 tokens/s at ten, 150.70 at eight, 160.68 at five, 153.46 at three and 120.24 at one. One expert cut cycle time to 23.61 ms but required 404 cycles versus 263 at ten. The reduced acceptance outweighed the shorter cycles.
+
+A [second sweep](../../docs/flash-tail-retest.jsonl) followed a rebuild that isolated the smaller combine kernel from M5 tensor prefill. It used one pass per worker. The original policy reached 162.95 tokens/s. With trimming, counts of ten, six, five, four and three yielded 160.68, 165.15, 178.41, 164.38 and 171.13 tokens/s respectively. At three experts the worker needed 286 cycles at 23.48 ms each. At five it needed 267 at 24.12 ms each. The latter was fastest overall on this test.
+
+### Output and work checks
+
+The [reference replay](../../docs/flash-tail-replay.json) used identical saved completions from the full worker. After the first token it forced the same 1,149 positions across all three tasks. The original policy disagreed with the reference at zero positions, trimming at six and trimming with five later experts at 51. Block sizes can affect numerical results with the full expert count. With a reduced expert count even the first row of the next cycle can use a changed cache. The same prompts informed the depth heuristic and the choice of count. Text hashes and replay measure agreement on those prompts. We did not grade generated programs or establish quality on other workloads.
+
+For a separate [routing check](../../docs/flash-tail-routes.json), we read the GPU's indirect projection records for one pass per configuration. We excluded warmup and checked the layer counts against the depth histogram. All texts matched the corresponding timed runs.
+
+| Policy | Cycles | Routed selections including single rows | Multi-row groups issued | Multi-row distinct IDs summed over layers and cycles |
+|---|---:|---:|---:|---:|
+| Original | 263 | 696,480 | 465,348 | 413,702 |
+| Trim | 263 | 689,760 | 459,652 | 409,701 |
+| Trim with five later experts | 267 | 426,960 | 298,857 | 272,859 |
+
+The last case includes 426,480 selections in the indirect tables plus 480 on a final single row handled by the ordinary one-token kernel. Counts exclude the shared Q8 expert. Each group issues one gate/up and one down projection, and can serve up to three rows.
+
+The [GPU profiles](../../docs/flash-tail-stages.json) used the second 64-token Python completion on each worker. Mean expert time per cycle changed from 9.819 to 7.811 ms. Gate/up took 6.113 and 4.741 ms, down took 3.421 and 2.687 ms, and combination took 0.285 and 0.383 ms. These are diagnostic timings. Tracing separates dispatches and the two completions differed, taking 21 cycles over 112 rows and 13 cycles over 81 rows respectively.
+
+The [kernel check](verify_tail.py) exercised 288 route tables and prefill cases across widths 1–16 and later expert counts 1–9. All 76,679,568 retained FP16 values matched the reference with the same ranks masked out, including when skipped slots contained NaNs. The M5 worker test in [test_dflash2.py](../../tests/test_dflash2.py) covers short requests, a predicted stop, long prefill and prefix reuse for both ten and five experts.
+
+## Interleaved Q4 expert weights
+
+[This layout](README.md#interleaved-q4-expert-weights) puts each SIMD group's four columns of scale and bias pairs next to the Q4 weights it will read. Each lane processes 16 inputs in the original order. For 512 inputs the record is 1,152 bytes. Down uses a 288-byte final record for its last 128 inputs. Gate and up share a table. The existing vector kernel handles dequantization. The final version also computes four adjacent residual features per thread, sharing one softmax across them. No changes to the draft, verification tree, number of experts or checkpoint files are needed.
+
+### Isolated checks
+
+The [verifier](verify_fullk.py) matched all nine original weight, scale and bias planes and six prompt gather cases. It also matched 18,539,928 FP16 values bit for bit across widths 1–16 on mixed, fully shared and disjoint routes. This includes activated experts, the shared gate, down projections and the injected residual. The M5 worker test in [test_dflash2.py](../../tests/test_dflash2.py) compared generated tokens including a long sorted prefill and prefix reuse.
+
+The [timed sweep](../../docs/flash-stream-kernels.csv) rotates the route pool across 512 experts to avoid repeatedly fetching the same small set of weights. Each case uses the same ten projections in both modes, with three warmup trials then 39 randomized trials. The timing includes routing, both expert projections and combination. It excludes packing. The percentages below compare sums of per-width median times. Positive numbers mean less time.
+
+| Routing | Widths 2–4 | Widths 2–8 |
+|---|---:|---:|
+| Ten distinct experts per token with no overlap | 0.28% | 0.53% |
+| One common expert and nine from a pool of 47 | 0.67% | 0.79% |
+| Ten common experts | 0.38% | 1.00% |
+
+### Isolating the weight layout
+
+These runs used the original scalar combine kernel. Both configurations used the [vector and ranked draft settings](README.md#vector-q4-and-draft-candidate-selection) with automatic width and ten routed experts. The machine was a 40-core M5 Max with 128 GiB running Jundot Flash Next Q4 and a Q8 DFlash2 draft.
+
+The [four profiles](../../docs/flash-stream-stages.json) used the second of two 64-token Python completions per launch with the same token IDs, 21 cycles and 112 verification rows each. Stage tracing separates command buffers. The times measure GPU execution and exclude time in the queue.
+
+| Mean ms/cycle | Vector Q4 | Interleaved Q4 |
+|---|---:|---:|
+| Gate and up | 6.707 | 6.669 |
+| Down | 3.690 | 3.660 |
+| Combine | 0.337 | 0.314 |
+| Total expert work | 10.734 | 10.642 |
+
+The two projections saved 0.069 ms per cycle on average. The unchanged combine kernel also varied. Total expert work took 10.964 and 10.504 ms in the two vector runs and 10.600 and 10.685 ms in the interleaved runs. The difference in means is smaller than the variation between launches.
+
+The [48 streaming requests](../../docs/flash-stream-requests.jsonl) ran as two four-launch tests. The order was vector, interleaved, interleaved, vector and then the reverse. Each launch ran an arithmetic warmup and two passes over [three coding prompts](tools/bench_prompts.py). Each response had 384 visible tokens. Pooled throughput divides the 383 tokens after each first chunk by streaming time. It excludes startup and first-token latency. The worker reused zero prompt tokens. We compared text hashes to the previous vector run. We did not grade the generated programs.
+
+| Layout alone | First four launches, tokens/s | Reversed order, tokens/s | Pooled tokens/s | Verification ms/cycle | Text matches |
+|---|---:|---:|---:|---:|---:|
+| Vector | 115.01 | 125.08 | 119.83 | 32.156 | 24/24 |
+| Interleaved | 109.40 | 128.28 | 118.09 | 32.700 | 24/24 |
+
+Each worker needed 2,104 cycles and accepted 7,112 of 9,504 proposals. Preparation with interleaving took 1.81–2.63 seconds at startup. Throughput fluctuated substantially on this system. The unchanged vector configuration ranged from 104.67 to 144.15 tokens/s across its four launches. The ordering reversed between tests, so the weight layout alone did not deliver a consistent throughput improvement.
+
+### Final build with four-feature combination
+
+The [final 24 requests](../../docs/flash-stream-final.jsonl) used the same protocol with the control on the first and last launches. Each optimized thread applies a single set of normalized probabilities and one shared gate to four features. The gate, up and down projections use the same interleaved tables as above. No GPU tracing was active during any HTTP test.
+
+| Mode | First launch tokens/s | Second launch tokens/s | Pooled tokens/s | Draft ms/cycle | Verify ms/cycle | Total ms/cycle | Mean first token |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| Vector | 162.55 | 162.18 | 162.36 | 2.530 | 24.220 | 26.908 | 121.2 ms |
+| Interleaved with four-feature combine | 162.31 | 161.75 | 162.03 | 2.538 | 24.270 | 26.963 | 107.0 ms |
+
+Each configuration accepted 3,556 of 4,752 proposals and required 1,052 cycles. All 12 interleaved responses matched the control. Preparation with the new layout took 1.81 and 1.84 seconds. The mean wait for the first token fell by 14.2 ms. Sustained throughput changed by −0.2%, within launch variation. The new path remains opt-in.
+
+In the [final pair of GPU profiles](../../docs/flash-stream-final-stages.json), both workers again generated identical tokens in 21 cycles and evaluated 112 rows. Expert GPU time was 10.389 ms per cycle for the control and 10.525 ms for the interleaved version. The latter spent 6.368 ms on gate and up, 3.809 ms on down and 0.348 ms on combination. The small gains in the isolated tests did not persist in the full model.
+
+At 4.369 visible tokens per cycle, 200 tokens/s requires 21.84 ms per cycle. The interleaved worker took 26.96 ms in the HTTP comparison. At constant acceptance it would need to save another 5.12 ms. Rearranging weights preserves the number of Q4 codes consumed by the active routes.
+
+### How often experts share work
+
+The [route counts](../../docs/flash-stream-routes.json) cover one more pass over the three coding prompts with the final configuration. The [route profiler](README.md#interleaved-q4-expert-weights) reads the GPU's dispatch records after completion. This pass excludes the arithmetic warmup and single-token prompt tails. All three texts matched the control. Layer counts at each width matched the depth histogram times 48 layers, totaling 12,624 layer executions in 263 cycles. We excluded these profiling requests from throughput measurements.
+
+The router issued 465,348 groups for 413,702 distinct expert selections, counting distinct IDs separately for each layer and cycle. Of these groups, 292,054 served a single token (62.8%), 115,456 served two and 57,838 served three. The current cap split work into 51,646 extra groups. This is a count of projection work groups, and cache hits can reduce traffic to memory.
+
+A four-row cap would issue 430,352 groups, a 7.5% reduction. We tested temporary three- and four-row variants with the same interleaved layout and four-feature combination. Both matched the automatic policy on 18,539,928 FP16 outputs. Each [timing comparison](../../docs/flash-stream-caps.csv) used 29 trials per case and ten projections per trial. Summing median times over widths 2–8, the four-row variant saved 3.0% on fully shared routes but cost 1.2% on mixed routes and 0.4% on disjoint routes. Fixed triples were within 0.1% on mixed routes. We kept the existing automatic caps and left the four-row prototype out of the release build.
+
+## Vector Q4 and draft candidate selection
+
+The [launch options](README.md#vector-q4-and-draft-candidate-selection) are independent experiments. The reference here is the **previous** hybrid Q4 worker with recurrent fusion enabled, called `base` in the data. All native variants used ten experts, a Q8 DFlash2 draft, automatic verification width, the M5 tiled head, compact checkpoints and the 95,744-token common prefix in the draft vocabulary. The tests ran on the 40-core M5 Max with 128 GiB and Jundot Flash Next Q4.
+
+Each fresh server received an arithmetic warmup, then two passes over the [three coding prompts](tools/bench_prompts.py). Each request produced 384 visible tokens. Rates divide the 383 tokens after each first chunk by streaming time, pooled across requests. They exclude loading, prompt processing and the wait for the first chunk. We compared SHA-256 hashes of response text against the previous hybrid worker and did not grade the generated programs. GPU tracing was off for HTTP timing.
+
+### What changed
+
+* The vector kernel uses aligned activation reads. It decodes weight nibbles once for three-row groups and preserves the original FP32 accumulation order. The [vector comparison](../../docs/flash-vector-kernels.csv) used 39 trials with ten projections per trial. Summed median time over widths 2–8 fell by 0.82% on mixed routes and 5.04% on fully shared routes. [Validation](verify_hybrid.py) matched 36,807,210 FP16 values for the three grouping policies.
+* The draft now has an optional Metal top-16 selector. It keeps FP32 logits until selection, breaks ties by token ID and merges lists without materializing a full vocabulary index. [The test](verify_draft_topk.py) checked both IDs and scores against a stable sort at nine widths. The target still sees the entire vocabulary.
+* The experimental tensor path packs each expert's gate and up projections together. Each SIMD group performs a complete matrix product over the input channels of one tile. [Packing and prefill](verify_fullk.py) matched all nine original weight, scale and bias planes and six gather cases exactly. Dequantizing before the multiplication changes rounding. Across 12,359,952 checked values the maximum relative L2 error per output array was 0.094%. At eight rows the [isolated timings](../../docs/flash-fullk-kernels.csv) fell from 245.52 to 217.58 µs for mixed routes and from 195.67 to 71.70 µs for fully shared routes. With two to four mixed rows the tensor implementation was slower.
+
+### Live measurements
+
+The [first 30 requests](../../docs/flash-vector-first.jsonl) tested five configurations once each. The control averaged 158.10 tokens/s and vector Q4 alone averaged 164.46. Adding the new selector yielded 153.62, including one first HTML request at 103.62. This run's draft time fell from 2.65 to 2.48 ms per cycle against the control. Both single-path changes preserved all six control responses and required 526 cycles.
+
+The [next 48 requests](../../docs/flash-vector-repeat.jsonl) ran in table order and then reversed it. The new selector was enabled in both new Badger configurations. Splash 1.9.3 used its automatic scheduler. Badger reused zero prompt tokens. Splash reused 32 per request on its second pass.
+
+| Mode | First launch t/s | Second launch t/s | Pooled t/s | ms/cycle | Visible tokens/cycle | Control text matches |
+|---|---:|---:|---:|---:|---:|---:|
+| M5 tensor experts | 153.00 | 105.53 | 124.91 | 34.71 | 4.336 | 0/12 |
+| Vector Q4 and ranked draft | 164.52 | 120.10 | 138.85 | 31.47 | 4.369 | 12/12 |
+| Badger control | 162.36 | 142.97 | 152.05 | 28.73 | 4.369 | 12/12 |
+| Splash | 195.10 | 189.42 | 192.22 | 24.98 | 4.803 | 0/12 |
+
+There was substantial background activity during the return pass. The control slowed by 12% and vector Q4 by 27%. The last tensor launch failed its memory check before serving any request. We repeated it when the original memory check passed. The table includes all completed requests. The large variation limits how much of the observed gap can be attributed to the kernel choices.
+
+### Back-to-back comparison under load
+
+The [24-request comparison](../../docs/flash-vector-paired.jsonl) used the same prompts, model, strict settings and warmup in the order control, vector and ranked draft, vector and ranked draft, control. The system remained under load. One launch stopped at its memory check, then succeeded on a fresh attempt before timing. The original memory limits stayed in place.
+
+| Mode | First launch t/s | Second launch t/s | Pooled t/s | Draft ms/cycle | Verify ms/cycle | Cycles |
+|---|---:|---:|---:|---:|---:|---:|
+| Badger control | 115.53 | 115.23 | 115.38 | 4.430 | 32.952 | 1,052 |
+| Vector Q4 and ranked draft | 117.46 | 114.35 | 115.89 | 4.216 | 32.996 | 1,052 |
+
+Both configurations accepted 3,556 of 4,752 proposals. All 12 responses matched the control exactly. Draft time fell by 4.8% and total cycle time by 0.17 ms. The pooled throughput difference was +0.44%, smaller than the variation across launches. The sign reversed on the second pair. This supports a faster draft stage, with no reliable end-to-end lead. At 4.369 tokens per cycle, 200 tokens/s still requires 21.84 ms for the entire cycle. Even the faster 164.52 tokens/s launch spent 23.91 ms in target verification alone.
+
+### GPU stages and acceptance
+
+The [instrumented GPU runs](../../docs/flash-vector-stages.json) use the second of two 64-token Python completions on each worker. All three produced identical token sequences in 21 cycles. The control and vector kernel verified 112 rows each. The tensor worker verified 110. Separate command buffers let us attribute time by stage, but greatly increase queue delays. The numbers below measure GPU execution per cycle, excluding queue delays.
+
+| Stage | Hybrid control | Vector and ranked draft | Tensor and ranked draft |
+|---|---:|---:|---:|
+| Draft vocabulary projection | 0.498 ms | 0.498 ms | 0.496 ms |
+| Draft top 16 | 0.197 ms | 0.026 ms | 0.039 ms |
+| Expert gate and up | 6.826 ms | 6.701 ms | 8.270 ms |
+| Expert down | 3.749 ms | 3.788 ms | 3.847 ms |
+| Expert combination | 0.293 ms | 0.328 ms | 0.393 ms |
+| Total expert work | 10.868 ms | 10.817 ms | 12.510 ms |
+
+The selector saved 0.170 ms per cycle in this trace. The new vectorized projections saved 0.051 ms including combination. Expert work still dominates. The tensor kernel's advantage on fully shared synthetic inputs did not carry over to these routes.
+
+For branching, `oldtree` and `tree` in the first comparison both used the vector kernel, FP32 selection, shared caches and an eight-row ceiling. The new [depth-dependent calibration](TreeCost.swift) raised recovered tokens from 21 to 43 and reduced cycles from 526 to 518. Proposals rose from 2,547 to 2,615. Throughput fell from 160.15 to 156.26 tokens/s. Each matched the control text on only one of six requests. Both runs used strict verification, but changes to the verification shape can alter target rounding.
+
+The [identical-prefix replay](../../docs/flash-vector-replay.json) forced the same three 384-token completions. The ranked single path took 263 cycles across 1,451 rows with no target disagreements. The previous tree needed 253 cycles across 1,505 rows. The calibrated tree took 260 cycles across 1,530 rows. It recovered 25 branch tokens instead of 10, but also cut off a correct next proposal 41 times instead of 17. Both tree runs had six target disagreements. Each tree planner adapted to the measured cost of verification, so these counts can vary across launches. Forced replay is a diagnostic only.
+
+## Hybrid experts and measured trees
+
+On 31 December 2026 the 40-core M5 Max with 128 GiB ran Jundot Flash Next Q4 with DFlash2. Badger used strict ten-expert verification, the M5 tiled head, compact recurrent checkpoints, direct Q4 columns and the 95,744-token draft shortlist. The [launch command](README.md#hybrid-experts-recurrent-fusion-and-measured-tree-scheduling) adds hybrid experts and recurrent fusion (`both`). The tree variant (`all`) adds `BADGER_COST_TREE=1` with the default eight-row ceiling. Splash 1.9.3 ran through `./badger serve flash-next --splash`.
+
+Each launch used an arithmetic warmup, then two passes over the [three coding prompts](tools/bench_prompts.py). One server ran at a time with GPU tracing off. All requests reached 384 visible tokens. The pooled rate divides 4,596 tokens per configuration by total time between the first and last text chunks. Cycle time uses that same interval. The second pass reused 32 prompt tokens per request in Splash and zero in Badger. Time to first token is excluded. Control matches compare response text hashes by task. We did not grade the generated programs.
+
+### First comparison
+
+The [first 48 requests](../../docs/flash-hybrid-requests.jsonl) ran in table order then in reverse. The control used the [previous throughput settings](README.md#m5-vocabulary-tiling-and-cycle-latency).
+
+| Mode | First launch t/s | Second launch t/s | Pooled t/s | Tokens/cycle | ms/cycle | Cycles | Control text matches |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| Badger control | 162.09 | 140.74 | 150.66 | 4.369 | 29.00 | 1,052 | 12/12 |
+| Hybrid experts and fusion | 162.14 | 150.83 | 156.28 | 4.369 | 27.95 | 1,052 | 12/12 |
+| Both kernels and measured tree | 163.98 | 146.38 | 154.68 | 4.493 | 29.04 | 1,023 | 6/12 |
+| Splash | 160.53 | 176.67 | 168.21 | 4.685 | 27.85 | 981 | 0/12 |
+
+The two kernels preserved all 3,556 accepted proposals out of 4,752. Mean verification time fell from 26.04 to 25.03 ms per round. The 3.7% pooled throughput gain came almost entirely from the second launch. The tree used 42 branching rounds and recovered 39 tokens. It saved 29 rounds overall, but the extra cost per round outweighed the savings.
+
+### Repeat after fixing the end of the tree
+
+The target normally contributes one token after the accepted draft. The planner now reserves space for that token at the output limit. The [next 36 requests](../../docs/flash-hybrid-final.jsonl) ran in the order below and then in reverse. The kernels and Splash were unchanged. This comparison used the same control hashes as the first.
+
+| Mode | First launch t/s | Second launch t/s | Pooled t/s | Tokens/cycle | ms/cycle | Cycles | Control text matches |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| Splash | 197.23 | 175.11 | 185.51 | 4.833 | 26.05 | 951 | 1/12 |
+| Both kernels and measured tree | 161.93 | 160.95 | 161.44 | 4.484 | 27.78 | 1,025 | 4/12 |
+| Hybrid experts and fusion | 162.01 | 162.81 | 162.41 | 4.369 | 26.90 | 1,052 | 12/12 |
+
+Splash completed more useful tokens per cycle and finished each cycle faster. Even on the first pass with zero prefix reuse, Splash averaged 186.55 tokens/s and the two kernels averaged 163.77. One Splash CSV response matched the control exactly. It took 78 cycles, compared with 92 for the two kernels and 89–90 for matching tree responses. The other prompts can diverge between workers. The launch variation and output differences limit how precisely we can attribute the gap.
+
+The tree recovered 40 tokens in 50 branching rounds. Compared with the two kernels alone, it raised tokens per cycle by 2.6% at a 3.3% cost in cycle time. It helped on the HTML task (158.58 vs 153.04 tokens/s) and slowed Swift (179.13 vs 182.46) and CSV (149.37 vs 154.87). All three changes remain optional.
+
+At 4.369 tokens per cycle, Badger needs 23.55 ms to tie this Splash result and 21.84 ms to reach 200 tokens/s. Target verification alone took 24.07 ms per cycle. Eliminating all draft time would still leave a gap. At the current 26.90 ms cycle time, 200 tokens/s requires 5.38 visible tokens per cycle.
+
+In [two additional launches](../../docs/flash-hybrid-wide.jsonl) with `BADGER_DFLASH_TREE_ROWS=16`, the planner reached 13 and 15 rows. The first launch averaged 152.13 tokens/s, including a 105.02 tokens/s CSV response with 33.43 ms of verification per cycle. The second averaged 164.04. Combined, the wider ceiling used 1,022 cycles at 28.49 ms, averaging 157.86 tokens/s with 5/12 control matches. It recovered 58 tokens, but only saved three cycles overall compared with the eight-row ceiling. The extra width did not close the gap.
+
+### Identical-prefix diagnostics
+
+The [replay results](../../docs/flash-hybrid-replay.json) use the same three saved 384-token control completions for each policy. The [replay tool](README.md#replay-a-saved-coding-completion) hashes the prompt and response tokens for comparison and forces the saved continuation at each step. The diagnostic counts disagreements at reached target positions. It uses measured verification time plus a fixed 2.6 ms allowance for drafting to avoid learning replay overhead. Only live generation measures throughput.
+
+| Prompt | Control or kernels alone, cycles | With tree, cycles | Rows without / with tree | Correct next proposal cut off, without / with tree | Tree target disagreements |
+|---|---:|---:|---:|---:|---:|
+| HTML task list | 97 | 95 | 473 / 484 | 15 / 11 | 4 |
+| Swift | 74 | 75 | 480 / 501 | 6 / 4 | 2 |
+| CSV | 92 | 89 | 498 / 508 | 14 / 8 | 1 |
+
+Control and the two kernels alone had zero disagreements. The tree saved four cycles across the three references and verified 42 more rows. It reduced premature cuts from 35 to 23. In 49 remaining misses, the correct successor ranked second in the draft. Changing row counts can change floating-point reduction order and greedy tokens. A replay follows the reference even after a disagreement, while generation continues with the actual target choice.
+
+### GPU profile and numerical checks
+
+The [GPU profiles](../../docs/flash-hybrid-stages.json) use the second of two 64-token Python completions per worker. All five captures used 112 rows over 21 rounds and produced identical token IDs. Separate command buffers allow stage attribution but add overhead. With ordinary batching, elapsed time per cycle fell from 27.11 ms to 25.87 ms and GPU coverage fell from 26.07 ms to 24.90 ms. The tree chose no forks on this short example.
+
+| GPU stage | Control ms/cycle | Both kernels ms/cycle |
+|---|---:|---:|
+| Expert gate and up | 6.27 | 6.03 |
+| Expert down | 3.59 | 3.38 |
+| Expert combine | 0.28 | 0.27 |
+| Recurrent projections and residual injection | 3.66 | 3.41 |
+| Recurrent update | 0.87 | 0.85 |
+| Recurrent checkpoint replay | 0.50 | 0.53 |
+| Residual mixer | 3.29 | 3.21 |
+
+The 9.69 ms for expert gate, up, down and combine remains the largest measured cost. The new recurrent kernel folded 735 of 987 separate residual injections into the projection in this trace. These are instrumented GPU measurements from a different workload than the HTTP comparisons.
+
+The [expert verifier](verify_hybrid.py) compared all three hybrid policies with ordinary Q4 columns for mixed and fully shared routes at widths 2–16. It matched 36,807,210 FP16 values bit for bit. The [calibration sweep](../../docs/flash-hybrid-kernels.csv) used 19 trials of 10 projections per timed case. Summing the medians across the sampled widths, automatic grouping saved 0.90%, fixed pairs 0.60% and fixed triples 0.95%. Automatic grouping led on the mixed routes alone. The small differences make live testing important.
+
+The [recurrent verifier](verify_fused_residual.py) checked packed and split inputs, both gate strides and widths 2–8. It matched 1,433,600 FP16 residual outputs and all recurrent states and checkpoints exactly.
+
+A separate [18-request grouping check](../../docs/flash-hybrid-caps.jsonl) ran fixed pairs, fixed triples and automatic grouping in that order, each with fusion enabled. Each had a single launch with 2,298 timed tokens. All three used 526 cycles and reproduced all six control responses. Pairs averaged 157.19 tokens/s, triples 151.38 and automatic grouping 142.74. On the second pass alone the rates were 163.97, 162.05 and 141.29. The final launch also had higher mean time to first token (139 vs 120 ms). The large variation between launches of the same automatic policy makes this a weak basis for choosing a permanent setting.
+
+## Flash Next Q4 cycle time
+
+**The optimized worker averaged 29.28 ms per round with 4.369 visible tokens per round.** The opt-in 21 ms controller averaged 21.26 ms with 2.080 tokens per round. For total generation time, use the [throughput command](README.md#m5-vocabulary-tiling-and-cycle-latency) without the controller.
+
+| Mode | First launch t/s | Second launch t/s | Pooled t/s | Tokens/cycle | ms/cycle | Cycles | Control text matches |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| Previous aligned kernel | 157.30 | 135.52 | 145.60 | 4.369 | 30.01 | 1,052 | 12/12 |
+| Parallel mixer and tiled vocabulary | 161.97 | 138.28 | 149.19 | 4.369 | 29.28 | 1,052 | 12/12 |
+| Same worker with `BADGER_CYCLE_MS=21` | 101.74 | 94.21 | 97.83 | 2.080 | 21.26 | 2,210 | 3/12 |
+
+On 31 December 2026 the 40-core M5 Max with 128 GiB ran the Jundot Flash Next Q4 checkpoint with strict ten-expert verification, compact recurrent checkpoints and the 95,744-token draft prefix. The [36 timed requests](../../docs/flash-cycle-budget.jsonl) used the [three coding prompts](bench.py) with a 384-token cap. Each fresh server received the arithmetic warmup followed by two passes over the prompts. We ran the table in order then in reverse, one worker at a time, with GPU tracing off. Each mode produced 4,596 visible tokens after the first chunks. Pooled rates divide those tokens by total streaming time. No prompt tokens were reused. Text comparisons use a SHA-256 hash per response. The programs were not graded.
+
+The earlier 29.32 ms result came from a different pair of launches. In this comparison the control and optimized worker both slowed on the return pass. Cycle times were 27.77 and 26.97 ms on the first pass, then 32.24 and 31.59 ms on the return pass. The pooled improvement was 0.73 ms per round, or 2.5% in throughput. Both workers verified 5.517 rows per round and accepted 3,556 of 4,752 proposals. Draft time fell from 2.93 to 2.82 ms and verification time from 26.92 to 26.32 ms. At that acceptance rate, 200 tokens/s requires 21.84 ms, another 7.44 ms below the pooled result.
+
+The latency controller verified two rows in 1,702 rounds and three in 508 rounds. It accepted 2,394 of 2,718 proposals. This higher fraction yielded fewer useful tokens per round. Throughput fell by 34.4% versus the optimized worker. Shorter verification shapes can change target rounding, and elapsed time affects the choice of shape. The two launches averaged 21.05 and 21.45 ms. The controller is a soft target and cannot meet every deadline.
+
+### Kernel and cache checks
+
+The residual mixer distributes the final sigmoid and multiplication over SIMD lanes while preserving the accumulation order. The recurrent path skips allocating initial state when both cache entries exist. The M5 vocabulary head groups 32 output rows and 64 input channels per tile. One aligned load supplies each lane's four weight words and the four tensor steps share the same scale and bias. The additional table occupies 644 MiB. The [mixer comparison](verify_mixer.py) matched 2,088,960 FP16 results and the [vocabulary comparison](verify_tiled_head.py) matched 36,829,888 FP16 logits at widths 2–16, including the fixed and adaptive draft tails. A separate experimental normalization fusion matched synthetic inputs but changed two of three coding responses, so we discarded it.
+
+The [GPU traces](../../docs/flash-cycle-stages.json) cover a different workload, the second of two 64-token Python completions. With normal command batching, both throughput workers used 112 rows in 21 cycles and emitted identical token IDs. Cycle time fell from 27.12 to 26.32 ms. GPU intervals covered 25.32 ms of the latter, with 0.61 ms waiting for submission. The latency run used 77 rows across 31 cycles and averaged 21.08 ms. Its second completion matched the control, but its two completions differed from one another.
+
+| GPU stage | Control ms/cycle | Optimized ms/cycle |
+|---|---:|---:|
+| Residual mixer | 3.54 | 3.19 |
+| Target vocabulary head | 1.49 | 1.16 |
+| Draft vocabulary head | 0.59 | 0.46 |
+| Expert gate, up, down and combine | 9.96 | 9.96 |
+| Recurrent projection | 3.47 | 3.47 |
+
+Stage tracing submits each operation separately and adds overhead. The table is useful for attributing changes. The normal timeline measures the overall cycle. Even removing the entire measured submission gap would leave the verification work above the 21 ms goal on this trace.
+
+## Aligned column reads on Flash Next Q4
+
+**Native Badger reached 148.99 visible tokens/s against Splash at 196.49.** The aligned kernel improved pooled native throughput by 3.1% in this comparison and kept all 12 control response hashes. The previous binary ranged from 134.47 to 156.26 tokens/s, so the size of the end-to-end gain is uncertain. The 200 tokens/s target remains open.
+
+| Engine | First launch t/s | Second launch t/s | Pooled t/s | Tokens/cycle | ms/cycle | Cycles |
+|---|---:|---:|---:|---:|---:|---:|
+| Badger, previous column reads | 156.26 | 134.47 | 144.55 | 4.369 | 30.22 | 1,052 |
+| Badger, aligned column reads | 148.92 | 149.06 | 148.99 | 4.369 | 29.32 | 1,052 |
+| Splash 1.9.3 | 195.69 | 197.29 | 196.49 | 4.869 | 24.78 | 944 |
+
+On 31 December 2026 the 40-core M5 Max with 128 GiB ran the Jundot Flash Next Q4 checkpoint. Both native binaries used the [compact checkpoint command](README.md#compact-checkpoints-packed-q4-and-draft-coverage) with `BADGER_WIDE_SHORTLIST=1`. The launcher selected three-row compact replay. Splash ran with `./badger serve flash-next --splash`. Each server ran alone and used its own DFlash2 implementation with automatic width. We launched the three modes in table order and then reversed it. Each launch received the arithmetic warmup and two repetitions of the [three coding prompts](bench.py). The [36 request records](../../docs/flash-aligned-q4.jsonl) include text hashes, timing, reuse and acceptance. These are throughput tests. We did not grade the generated programs.
+
+Each pooled rate divides 4,596 visible tokens after the initial chunks by total stream time. The first timed HTML request on the new shader ran at 111.5 tokens/s versus 149.3 on its repeat. Both are included. Pooling just the second repetition of each launch gives 143.72 tokens/s for previous reads, 152.77 for aligned reads and 197.48 for Splash. Native Badger reused no prompt tokens. Splash reused 32 on every repeated request. Without any prefix hits, the first repetitions averaged 145.39 tokens/s for the aligned kernel and 195.50 for Splash. Mean time to first token on those uncached prompts was 124 ms versus 47 ms.
+
+At the measured 4.369 tokens/cycle, Badger needs 22.23 ms per cycle for parity and 21.84 ms for 200 tokens/s. Both the cycle time and the number of useful tokens matter. Splash evaluated 9.53 rows/cycle against Badger's 5.52. It accepted 3,659 of 8,049 proposals, compared with 3,556 of 4,752 for Badger. The counts include any accepted suffix beyond an output cap. The rate calculation uses only visible tokens.
+
+A [separate GPU profile](../../docs/flash-packed-stages.json) used two identical 64-token Python completions per worker and summarized the second completion. The old and aligned workers both used 112 verification rows in 21 cycles and returned identical token IDs. Gate/up, down and combine together fell from 10.24 to 9.95 ms per cycle in stage mode. On the aligned worker the sum of the three median intervals increased from 6.77 ms at three rows to 13.88 ms at eight. A launch with normal command batching covered 26.12 of 27.12 ms per cycle with GPU intervals. The gap before submission was 0.62 ms. Even eliminating that gap would leave most of the difference to 200 tokens/s. These traces measure a different workload from the HTTP tests.
+
+### Expert kernel trials
+
+The existing Q4 word layout allows an aligned 8-byte load of sixteen weights at once. The column kernel now reads them together and keeps its original FP32 accumulation order. This does not require transposing model weights at startup. The routed gate, up and down projections passed [2,332,935 FP16 checks](verify_columns.py) against paired execution. The [packed comparison](verify_packed.py) also matched 6,179,976 exact-mode values.
+
+The [isolated GPU samples](../../docs/flash-q4-kernels.csv) compare identical inputs in randomized order, excluding three warmup trials per shape. Each trial evaluated ten projections or projection sequences. At three to eight rows, the aligned kernel reduced combined median paired time by 2.6–3.5% in the 37-trial mixed-route test. At 16 rows the decrease was 8.3%. The separate sharing experiment compared the original pair with groups of three, groups of four and a four-row variant that processes activations sequentially (`chunk`). With mixed routes and with all tokens selecting the same ten experts, none consistently beat pairs. The worker keeps paired execution. For the earlier checkpoint, shortlist and overlap tables below, ordinary columns used the earlier scalar loads.
+
+## Shortlist and draft overlap under repeated requests
+
+The [36 repeated requests](../../docs/flash-shortlist-final.jsonl) used the 95,744-token fixed shortlist and three-row compact recurrent checkpoints with the original column kernel. Each server received an arithmetic warmup, then two rounds of the HTML, Swift and CSV prompts in `bench.py`. We launched Badger, Splash and Badger with `BADGER_DFLASH_OVERLAP=1`, then reversed the order. No tracing or concurrent inference ran during the comparison. Each mode emitted 4,596 measured tokens after the first visible chunk of each response.
+
+| Mode | First launch t/s | Second launch t/s | Pooled t/s | Tokens/cycle | ms/cycle | Cycles |
+|---|---:|---:|---:|---:|---:|---:|
+| Native, wider shortlist | 156.22 | 141.93 | 148.73 | 4.369 | 29.37 | 1,052 |
+| Native, wider shortlist and overlap | 151.22 | 150.64 | 150.93 | 4.336 | 28.73 | 1,060 |
+| Splash 1.9.3 | 194.92 | 171.90 | 182.69 | 4.813 | 26.34 | 955 |
+
+There were 1,048 early draft submissions over 1,060 cycles with overlap. This confirms submission order alone. The observed 1.5% pooled gain reversed between launch pairs and the Swift response changed. The two other responses matched. Overlap remains opt-in.
+
+The first round of requests in each launch reused no prefix on either engine. Their pooled rates were 154.58 tokens/s for the wider list, 153.81 with overlap and 184.71 for Splash. On repeats Splash reused 32 input tokens per request and native Badger reused none. Mean time to first token on Splash fell from 47.93 ms to 23.01 ms. Without overlap, Badger took 118.44 and 129.64 ms respectively. The throughput figures above exclude first-token latency.
+
+## Wider and adaptive draft vocabularies
+
+A follow-up on the same M5 Max removed the router-reuse and QKV-fusion experiments from the shortlist comparison. The [42 coding requests](../../docs/flash-shortlist-requests.jsonl) used the same warmup, limits, prompt order and forward/reverse protocol as the [checkpoint comparison](#compact-checkpoints-and-packed-expert-weights). The two passes varied substantially. The compact control emitted identical text in 272 cycles per pass at 152.05 then 128.58 tokens/s. These measurements do not establish a stable 9.6% speedup for the wider vocabulary.
+
+| Configuration | Forward t/s | Reverse t/s | Pooled t/s | Tokens/cycle | ms/cycle | Text matches |
+|---|---:|---:|---:|---:|---:|---:|
+| Compact, fixed 65,536 | 152.05 | 128.58 | 139.34 | 4.224 | 30.32 | 6/6 |
+| Compact, fixed 95,744 | 155.71 | 149.95 | 152.77 | 4.369 | 28.60 | 4/6 |
+| Adaptive from 65,536 | 149.14 | 144.33 | 146.69 | 4.271 | 29.12 | 0/6 |
+| Adaptive from 95,744 | 155.73 | 144.76 | 150.05 | 4.369 | 29.12 | 4/6 |
+| Fixed 95,744 + column cost prior | 156.01 | 139.07 | 147.06 | 4.542 | 30.88 | 2/6 |
+| Fixed 95,744 + shared tree | 155.62 | 139.64 | 147.20 | 4.524 | 30.73 | 2/6 |
+| Splash | 174.77 | 191.94 | 182.95 | 4.728 | 25.84 | 0/6 |
+
+All native runs used [three-row compact checkpoints](README.md#compact-checkpoints-packed-q4-and-draft-coverage). The fixed 95,744 run adds `BADGER_WIDE_SHORTLIST=1`. Adaptive runs add `BADGER_ADAPTIVE_SHORTLIST=1` to the corresponding fixed run. The cost and tree runs add the same settings as in the checkpoint comparison. All three prompt token sequences were identical with `--compact-agent` enabled and disabled in the Flash Next chat template, at 33, 38 and 36 tokens. These requests used no tools.
+
+The adaptive mode starting from 65,536 chose the narrow range 138 times and expanded to 95,744 for 400 cycles. The larger starting prefix covered all 526 cycles without expansion. These prompts do not measure the larger multilingual ranges. In the fixed runs the wider list saved 18 cycles, from 544 to 526, in both series. The cost prior saved another 20 but made each cycle longer. The shared tree rescued 60 tokens at a cost of 48 forks. The fixed wider list remains opt-in because two of six responses changed.
+
+## Compact checkpoints and packed expert weights
+
+On 31 December 2026 the M5 Max with 128 GiB ran the same Jundot Flash Next Q4 checkpoint on native Badger and Splash 1.9.3. **Compact checkpoints from three rows reached 152.27 tokens/s. Splash reached 172.19 tokens/s.** In this series they spent almost the same time per cycle. Splash emitted more tokens per cycle. Both fell short of 200 tokens/s.
+
+| Mode | Forward t/s | Reverse t/s | Pooled t/s | Tokens/cycle | ms/cycle | Text matches |
+|---|---:|---:|---:|---:|---:|---:|
+| Columns, compact from four rows | 149.31 | 151.12 | 150.21 | 4.224 | 28.12 | 6/6 |
+| Packed, original reduction | 143.75 | 144.02 | 143.89 | 4.224 | 29.36 | 6/6 |
+| Packed, split reduction | 135.35 | 136.48 | 135.91 | 4.046 | 29.77 | 2/6 |
+| Full recurrent checkpoints | 137.23 | 138.03 | 137.63 | 4.224 | 30.69 | 6/6 |
+| Compact from three rows | 152.04 | 152.51 | 152.27 | 4.224 | 27.74 | 6/6 |
+| Three rows + router reuse | 149.50 | 150.10 | 149.80 | 4.224 | 28.20 | 6/6 |
+| Add fused draft QKV | 147.19 | 149.70 | 148.44 | 4.224 | 28.46 | 6/6 |
+| Add wider draft vocabulary | 150.60 | 153.30 | 151.94 | 4.369 | 28.75 | 4/6 |
+| Wider vocabulary + column cost prior | 144.98 | 152.96 | 148.86 | 4.542 | 30.51 | 2/6 |
+| Wider vocabulary + wide verification | 133.94 | 146.83 | 140.09 | 4.271 | 30.49 | 2/6 |
+| Wider vocabulary + shared tree | 146.16 | 151.83 | 148.94 | 4.524 | 30.37 | 2/6 |
+| Splash | 167.03 | 177.68 | 172.19 | 4.768 | 27.69 | 0/6 |
+
+The [72 request records](../../docs/flash-packed-requests.jsonl) cover one forward and one reverse pass, with a separate server launch for each row and pass. Each launch ran an arithmetic warmup and the three coding prompts in [bench.py](bench.py) at 384 visible tokens per prompt. Rates divide 2,298 tokens after the first visible token of each request by total streaming seconds per mode. The comparison excludes startup, prompt processing and first-token latency. All modes used compact agent mode, no tools, greedy decoding, and no GPU tracing. Matching counts compare hashes of generated text with the first column control on the same prompt. No tests graded the generated programs. Output differences can affect acceptance. The two engines use their own precision and caching settings.
+
+Use the [compact command](README.md#compact-checkpoints-packed-q4-and-draft-coverage) for the fifth row. Set `BADGER_COMPACT_THREE=0` for the first row and also turn off `BADGER_COMPACT_DELTA` for full checkpoints. The packed runs replace `BADGER_COLUMN_MOE` in the first row with `BADGER_PACKED_Q4`, with and without `BADGER_PACKED_EXACT`. The next three rows after compact add `BADGER_ROUTER_REUSE`, `BADGER_DRAFT_QKV` and `BADGER_WIDE_SHORTLIST` cumulatively. Each of the last three native rows adds one experiment to that wider configuration. The prior uses `BADGER_COLUMN_COST=1`. Wide verification uses `--wide-verify`. Shared tree uses `BADGER_DFLASH_TREE=1 BADGER_PRUNE_TREE=1 BADGER_SHARED_BRANCH=1 BADGER_DFLASH_TREE_ROWS=8 BADGER_DFLASH_OVERLAP=1`. Splash used `./badger serve flash-next --splash`.
+
+### What changed
+
+* Moving from full to three-row compact checkpoints improved pooled throughput by 10.6%. The last step from four to three rows gained 1.4% with the same 544 cycles and the same output hashes. These are two launches per mode. Small changes may reflect machine load.
+* The wider shortlist saved 18 cycles compared with the same configuration using the shorter list. Expanding the tree rescued 60 tokens over 48 forks, but increased cycle time. Splash processed about 8.92 rows per cycle versus 5.46 for native compact. Splash accepted 1,819 of 3,817 proposals versus 1,758 of 2,424 for compact. A higher percentage accepted did not translate to higher throughput.
+* Initial repacking made 33–38 token prefills take 1.33–1.43 s because the worker transposed entire layers back to row-major order. Direct packed prefill and the one-row column path brought mean first-token latency to 114 ms for both packed modes. Four-row compact with ordinary columns averaged 118 ms. The first prototype also changed prompt-tail arithmetic. The corrected exact mode matched all six responses.
+* [Packed kernel tests](verify_packed.py) matched 576,000 MLX prefill values and 6,179,976 original-reduction FP16 values bit for bit. The split reduction's largest relative RMS error was 0.0093%. The [router test](verify_router_reuse.py) matched all 207,360 FP32 logits. Full-model tests covered long prefill, prefix replay, three-row checkpoints and Q8 and BF16 draft projections. The [M5 test](verify_m5.py) compares every projected shortlist row with the full head at widths three to sixteen.
+
+### GPU profile by stage and verification width
+
+The [eight traces](../../docs/flash-packed-stages.json) cover the second of two 64-token Python completions per worker with prefix reuse disabled. All generated the same 64 token IDs. The wall timings come from `profile_worker.py` in timeline mode, which preserves command batching. They include MLX scheduling. Stage mode records more frequent timestamps and bypasses direct Metal encoding to expose separate kernels. Its intervals cannot be added to the ordinary timeline.
+
+| Mean stage interval in ms/cycle | Columns | Compact from three | Packed split | Compact + wider list |
+|---|---:|---:|---:|---:|
+| Expert gate and up | 5.98 | 5.87 | 7.53 | 6.35 |
+| Expert down | 3.48 | 3.41 | 3.26 | 3.62 |
+| Combine | 0.30 | 0.29 | 0.29 | 0.27 |
+| Recurrent projections | 4.00 | 3.94 | 4.03 | 3.48 |
+| Residual mixer | 3.63 | 3.54 | 3.43 | 3.54 |
+| Other target quantized operations | 1.87 | 1.94 | 1.55 | 2.82 |
+| Target head | 1.49 | 1.47 | 1.47 | 1.48 |
+| Router and selection | 1.04 | 1.01 | 0.99 | 1.06 |
+| Recurrent update | 0.87 | 0.82 | 0.82 | 0.84 |
+| Recurrent replay | 0.43 | 0.73 | 0.44 | 0.45 |
+| Draft head | 0.42 | 0.42 | 0.42 | 0.59 |
+
+Columns and three-row compact each evaluated 101 rows in 22 cycles. The packed split run evaluated 98 in 22. Its isolated speedup did not carry over to a full model with 48 layers. The wider list evaluated 112 in 21. Comparing per-cycle means across different row counts mixes the effect of the kernel and the workload.
+
+The compact timeline covered 24.64 of 25.65 ms with GPU intervals. The wider-list timeline covered 26.40 of 27.38 ms, with 0.61 ms uncovered before command submission and 0.37 ms after. Buffer coverage is the union of elapsed intervals. It does not show whether all GPU cores were busy.
+
+With the wider list, median wall time rose from 22.49 ms at three rows to 33.12 ms at eight. On the separate stage trace, the sums of median expert intervals at those widths were 6.95 and 14.30 ms. Only five and seven cycles contributed respectively. The observed growth in expert work is much larger than the uncovered submission interval. Splash logged cached step estimates of 18.88 and 22.37 ms at the same widths. Those estimates come from its own calibration workload, so they are useful for comparing scheduling decisions but are not a matched kernel benchmark.
+
+### Splash source comparison
+
+The local checkout matched [incoai/splash at 0f6074d](https://github.com/incoai/splash/tree/0f6074d4fb75d46f692ba410fe993916ae7b6cec). Flash Next uses [ten routed experts out of 512](https://github.com/incoai/splash/blob/0f6074d4fb75d46f692ba410fe993916ae7b6cec/runtime/model/Qwen4Exp.hpp#L48-L84). Its [column kernel](https://github.com/incoai/splash/blob/0f6074d4fb75d46f692ba410fe993916ae7b6cec/runtime/metal/kernels/common/gguf_column_tile.h#L8-L32) assigns neighboring output columns to adjacent lanes. Its draft checks [recent token coverage](https://github.com/incoai/splash/blob/0f6074d4fb75d46f692ba410fe993916ae7b6cec/runtime/model/DFlashDraft.cpp#L115-L133) when choosing between [vocabulary ranges](https://github.com/incoai/splash/blob/0f6074d4fb75d46f692ba410fe993916ae7b6cec/runtime/model/QwenHybridLayout.hpp#L35-L38). Badger's optional adaptive vocabulary also offers a smaller 65,536-token starting prefix. Neither implementation restricts the target head in this comparison.
+
+## Column-parallel experts and planned verification
+
+On 31 December 2026 the M5 Max with 128 GiB ran Flash Next Q4 and DFlash2. **Column-parallel experts reached 142.05 tokens/s against 139.54 for direct Metal.** Both launch orders favored the new kernel. The 1.8% pooled gain is small compared with variation between launches. Splash 1.9.3 reached 192.93. None of the tested configurations reached 200 tokens/s pooled.
+
+| Mode | First pass t/s | Reverse pass t/s | Pooled t/s | Tokens/cycle | ms/cycle | Cycles | Text matches |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| Direct Metal | 146.76 | 132.99 | 139.54 | 4.224 | 30.27 | 544 | 6/6 |
+| Column-parallel experts | 150.82 | 134.24 | 142.05 | 4.224 | 29.74 | 544 | 6/6 |
+| Best-first tree | 134.93 | 125.68 | 130.14 | 4.089 | 31.42 | 562 | 0/6 |
+| Tree with shared cache | 142.58 | 124.50 | 132.93 | 4.089 | 30.76 | 562 | 0/6 |
+| Planned single path | 129.87 | 113.05 | 120.88 | 4.436 | 36.70 | 518 | 2/6 |
+| Planned single path with tuning | 133.97 | 131.24 | 132.59 | 3.948 | 29.78 | 582 | 1/6 |
+| All five switches | 127.19 | 114.06 | 120.27 | 3.798 | 31.58 | 605 | 1/6 |
+| Splash | 191.03 | 194.87 | 192.93 | 4.758 | 24.66 | 483 | 0/6 |
+
+The [48 HTTP records](../../docs/flash-planned-verify.jsonl) cover a forward and reverse pass in table order. Each server ran alone with stage tracing off. Each fresh launch received an arithmetic warmup and three coding prompts from `bench.py` (HTML, Swift and CSV) at 384 visible tokens each. Rates pool 2,298 tokens after the first over streaming time per mode. The warmup excludes one-time plan preparation from the table. The second pass slowed for every native mode. These measurements do not isolate background workload, temperature or GPU frequency. Programs were not graded.
+
+The [example command](README.md#column-parallel-experts-and-planned-verification) enables the column kernel. Remove `BADGER_COLUMN_MOE` for the direct control. Tree and planned runs added `BADGER_DFLASH_OVERLAP=1` to that control. Both tree runs enabled the best-first selector and tree verification with the default eight-row ceiling. The shared run added `BADGER_SHARED_BRANCH=1`. Planned single path used `BADGER_GPU_PLAN=1`, with `BADGER_TUNE_ROWS=1` added in the tuning experiment. The combined mode added both of those flags and column-parallel experts to the shared tree. Splash used `./badger serve flash-next --splash`.
+
+The column kernel preserved the control's output hashes and accepted 1,758 of 2,424 proposals. Verification averaged 26.86 ms per cycle versus 27.36 for direct Metal. At this acceptance, 200 tokens/s requires 21.12 ms for the entire cycle. The [synthetic test](verify_columns.py) matched all 2,332,935 FP16 activation, gate and residual values for widths two through sixteen.
+
+The two best-first configurations matched each other exactly on all six requests but differed from the direct control. Each rescued 26 tokens in 68 fork cycles and still needed 18 more cycles than the control. The untuned single-path plan used up to eight rows every cycle. It needed fewer cycles but took longer to verify them. Tuning cut the cycle time and lost useful tokens per cycle. For scheduled and overlapping runs, work moves across the host draft/verify boundary, so compare total stream time rather than interpreting the host timer as pure GPU time. All new switches remain opt-in.
+
+### Column kernel checks
+
+On the [separate stage trace](../../docs/flash-column-stages.json) the two workers generated identical IDs on both 64-token Python completions. The warmed requests each ran 22 cycles over 101 rows. The gate/up, down and combine intervals summed to 9.43 ms per cycle for the direct control and 9.28 ms for columns. Routing took 0.95 and 0.99 ms respectively. Stage tracing uses the non-indirect fallback to label each operation. The HTTP runs above used indirect dispatch for columns. Do not infer end-to-end speed from the stage sums.
+
+The model-backed comparisons also exercised cached replay and branch isolation across the 2,048-token sparse-attention threshold. The eight-row best-first verifier produced identical token IDs with separate caches, shared caches and shared caches with planned column execution. A separate 16-row isolated test reached all 16 rows and selected a sibling in three of seven cycles in each of two repeated requests.
+
+## Limiting speculative expert work
+
+On 31 December 2026 the M5 Max Q4 worker with DFlash2 verified 2.2% fewer rows and rejected 9.9% fewer proposals with the [expert budget](README.md#limiting-speculative-expert-work). It needed 24 more cycles. **Keep the budget off for speed.**
+
+| Mode | Verified rows | Unused rows | Cycles | Target ms/cycle | Pooled tokens/s |
+|---|---:|---:|---:|---:|---:|
+| Direct Metal | 5,936 | 1,332 | 1,088 | 25.52 | 149.34 |
+| Direct Metal with budget | 5,804 | 1,200 | 1,112 | 25.13 | 148.25 |
+
+The [24 HTTP records](../../docs/flash-expert-budget.jsonl) use the single-path command with direct Metal enabled. Each fresh server received an arithmetic warmup and two rotations of the 384-token HTML, Swift and CSV requests in `bench.py`. Runs with the budget came first and last (147.98 and 148.52 tokens/s). The middle two control runs reached 149.15 and 149.53. Rates pool tokens after the first over streaming time. All 12 budgeted outputs matched the control hashes. The programs were not graded.
+
+A separate stage trace of a 64-token Python completion produced identical token IDs. The warmed worker with the budget used 98 rows over 24 cycles versus 101 over 22. Each of the two expert stages therefore ran 1,152 times instead of 1,056. Fewer rows do not guarantee fewer dispatches. The synthetic aligned Q4 loads, alternative tile schedules and shared down-projection splits did not give a consistent enough advantage to ship.
+
+## Recurrent projection and residual update
+
+On 31 December 2026 the 128 GiB M5 Max ran Flash Next Q4 with DFlash2. The [fused recurrent projection](README.md#persistent-verification-and-draft-lookahead) removed 35 dispatches per cycle on average. It did not give a repeatable throughput improvement, so it remains opt-in.
+
+| Mode | Launch rates in time order (tokens/s) | Pooled tokens/s | ms/cycle | Text matches |
+|---|---|---:|---:|---:|
+| Direct Metal | 145.08, 125.33, 138.13, 144.19 | 137.71 | 30.68 | 12/12 |
+| Direct + recurrent | 146.03, 119.91, 141.99, 123.53 | 131.90 | 32.03 | 12/12 |
+| Direct + recurrent + mixer | 146.53, 144.57, 132.40, 125.55 | 136.71 | 30.90 | 12/12 |
+| Direct + mixer | 109.06, 125.88 | 116.87 | 36.15 | 6/6 |
+| Splash | 186.66, 188.66 | 187.66 | 25.20 | 1/6 |
+
+The [48 requests](../../docs/flash-recurrent-requests.jsonl) used the [single-path command](README.md#persistent-verification-and-draft-lookahead) with `BADGER_DIRECT_METAL=1`, toggling `BADGER_FUSE_RECURRENT` and `BADGER_FUSE_MIX`. Splash used `./badger serve flash-next --splash`. Each server ran alone with stage tracing disabled, an arithmetic warmup and three 384-token coding requests from `bench.py`. The first group ran direct, recurrent, both and Splash, then reversed order. The second ran mixer, both, direct and recurrent, then reversed order. Rates pool tokens after the first over stream time. Each Badger launch accepted 879 of 1,212 proposals in 272 cycles. All matched the first direct launch by text hash. Splash often generated different text. No programs were graded. Large swings between launches limit comparisons across groups and with earlier runs.
+
+The [GPU stage trace](../../docs/flash-recurrent-inject.json) compares the second of two identical 64-token Python requests on each worker with direct Metal enabled and prefix reuse off. Both workers generated the same IDs in 22 cycles over 101 verification rows. With one dispatch per traced buffer, the count fell from 30,602 to 29,832. The 770 fused projections reduced separate residual updates from 1,034 to 264. Residual updates fell from 0.175 to 0.037 ms per cycle. Recurrent projections including the fused operation rose from 3.960 to 4.040 ms. Total GPU coverage moved from 27.33 to 27.31 ms per cycle. Stage tracing changes submission timing, so these intervals should only be compared within the trace experiment.
+
+The [kernel check](verify_recurrent_inject.py) compared 2,723,840 FP16 values bit for bit across three to sixteen rows, with both the four-column gate and the packed 324-column mixer output. All matched.
+
+## GPU stages and verification
+
+On 31 December 2026 the M5 Max with 128 GiB ran Flash Next Q4 with DFlash2. **Direct Metal reached 100.82 tokens/s against Splash 1.9.3 at 129.78.** None of the new modes beat direct Metal. They remain disabled by default.
+
+### End-to-end coding throughput
+
+| Mode | First pass t/s | Reverse pass t/s | Pooled t/s | Tokens/cycle | ms/cycle | Cycles | Text matches |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| Single path | 107.98 | 91.03 | 98.78 | 4.224 | 42.76 | 544 | reference |
+| Direct Metal | 110.02 | 93.04 | 100.82 | 4.224 | 41.90 | 544 | 6/6 |
+| Persistent Metal | 96.52 | 93.76 | 95.12 | 4.224 | 44.41 | 544 | 6/6 |
+| Persistent with density | 45.23 | 50.70 | 47.81 | 4.303 | 90.01 | 534 | 2/6 |
+| Draft lookahead | 91.26 | 92.77 | 92.01 | 4.209 | 45.74 | 546 | 6/6 |
+| Pruned tree | 88.40 | 91.00 | 89.68 | 4.369 | 48.72 | 526 | 2/6 |
+| Pruned tree with all three changes | 45.89 | 50.48 | 48.07 | 4.256 | 88.52 | 540 | 0/6 |
+| Splash | 129.81 | 129.75 | 129.78 | 4.671 | 35.99 | 492 | 0/6 |
+
+The [48 HTTP records](../../docs/flash-gpu-pipeline.jsonl) include text hashes, timings, lookahead decisions and acceptance counts. Every launch ran alone with GPU tracing off. The first pass followed table order. The second reversed the entire sequence. Each fresh server received an arithmetic warmup and the HTML, Swift and CSV prompts in `bench.py` capped at 384 visible tokens. Pooled rates use 2,298 tokens after first streamed tokens per configuration. Text matches compare with the first single-path launch. All Badger configurations repeated their own text on all three requests. We did not grade the programs. Background load varied, so small differences are uncertain.
+
+Use the [single-path control](README.md#persistent-verification-and-draft-lookahead) and the documented switches for each setting. Direct Metal uses `BADGER_DIRECT_METAL=1`. Persistent enables it automatically. Both tree modes used pruning, overlap and a 16-row ceiling. The combined mode added persistent bindings, density and lookahead. Splash used `./badger serve flash-next --splash`.
+
+Lookahead changed six primary paths across the two single-path launches. The target accepted 1,756 of 2,430 proposals versus 1,758 of 2,424 without lookahead. Density saved ten cycles but more than doubled cycle time. Direct Metal spent 36.91 ms per cycle in target verification including host submission and waits. At 4.224 tokens per cycle, matching Splash would require a whole cycle of 32.55 ms. Reaching 200 tokens/s would require 21.12 ms.
+
+### Worker GPU traces
+
+The [stage and timeline summaries](../../docs/flash-gpu-stages.json) use the [profiling tools](README.md#profiling-gpu-stages-on-flash-next-q4) on a different workload, a 64-token Python completion. Each mode ran twice on a freshly loaded worker with prefix reuse disabled. Measurements use the second request. The baseline, timeline and persistent runs all generated identical IDs in 22 rounds over 101 target rows. Density generated different IDs over 18 rounds and 100 rows.
+
+| Baseline stage | Mean GPU interval per cycle in ms |
+|---|---:|
+| Expert gate and up | 6.28 |
+| Recurrent projections | 4.13 |
+| Expert down and combine | 3.71 |
+| Residual mixers | 3.48 |
+| Other quantized projections | 1.91 |
+| Target vocabulary head | 1.55 |
+| Routing and selection | 0.98 |
+| Recurrent update | 0.81 |
+| Attention projections | 0.71 |
+| Normalization | 0.55 |
+| Recurrent replay | 0.41 |
+| Attention operations | 0.19 |
+| Draft phase, all stages | 3.09 |
+
+The table lists selected target stages and the full draft phase. Attribution uses named kernels, known matrix shapes and the host draft boundary. General MLX operations are grouped separately when their purpose cannot be identified. Stage mode separates primitives, raising wall time to 47.27 ms per cycle. Its summed GPU intervals can overlap across streams. The table cannot be subtracted from HTTP wall time or used to infer physical memory bandwidth.
+
+At five rows, median gate/up time rose from 6.72 to 22.53 ms under density. Down and combine took 3.98 ms originally. Density took 20.69 ms for down and another 0.43 ms for combine. The slowdown appeared at every observed width from three through eight. These are small samples with different generated paths, including five baseline and two density rounds at width five.
+
+| Normal batching | Command buffers | Wall ms/cycle | GPU coverage ms | Gap before submission ms | Gap after submission ms |
+|---|---:|---:|---:|---:|---:|
+| Baseline | 3,115 | 31.81 | 27.06 | 3.27 | 1.48 |
+| Persistent direct Metal | 2,250 | 28.18 | 26.29 | 1.20 | 0.69 |
+
+Coverage measures the union of this worker's GPU command-buffer intervals. The uncovered time includes work by the host and potentially other GPU clients. These two short timelines compare persistent direct Metal with ordinary MLX batching. They do not isolate the effect of scratch reuse alone. The longer coding runs above include a separate direct Metal control.
+
+## Tree pruning
+
+On 31 December 2026, pruning increased 16-row tree throughput by **32.7%**, from 63.79 to 84.64 tokens/s on the M5 Max with 128 GiB. Single-path Badger remained faster at 96.86 tokens/s. Splash 1.9.3 reached 119.90 tokens/s. Pruning is opt-in because changing verification shapes also changed generated text.
+
+| Configuration | Pass 1 tokens/s | Pass 2 tokens/s | Pooled tokens/s | Cycles | Stream ms/cycle | Accepted / proposed |
+|---|---:|---:|---:|---:|---:|---:|
+| Single path | 108.42 | 87.53 | 96.86 | 544 | 43.61 | 1758 / 2424 |
+| Tree up to 16 rows | 64.76 | 62.85 | 63.79 | 500 | 72.04 | 1800 / 3954 |
+| Tree with pruning | 89.14 | 80.57 | 84.64 | 526 | 51.62 | 1774 / 2530 |
+| Splash | 123.51 | 116.50 | 119.90 | 490 | 39.11 | 1812 / 3443 |
+
+The [24 HTTP request records](../../docs/flash-prune.jsonl) include output hashes and timings. Pass one followed table order and pass two reversed it. Each fresh server ran alone with an arithmetic warmup followed by one rotation of the HTML, Swift and CSV prompts in `bench.py`. Each request streamed 384 visible tokens. Pooled throughput uses 2,298 tokens after first tokens across both passes. Other applications were active and rates varied between launches. These are throughput and replay checks without program grading.
+
+All Badger runs used Flash Next Q4, DFlash2, automatic depth, paired experts, M5 heads, Q8 draft, draft shortlist and compact checkpoints. Both tree runs used overlap and a 16-row budget. To reproduce the pruned run add `BADGER_PRUNE_TREE=1 BADGER_DFLASH_TREE_ROWS=16` to the [branching command](README.md#experimental-branching-and-overlap). Splash used `./badger serve flash-next --splash`.
+
+Pruning reduced the number of fork cycles from 290 to 42 and the maximum width from 16 to 11. Counting the anchor per cycle, the target processed 3,056 rows instead of 4,454, a 31.4% reduction. It accepted 26 fewer proposals and needed 26 more cycles. All three Badger modes repeated their own results exactly. Only CSV matched between the two tree modes. The `matches` field compares each response with the first single-path response for its task.
+
+The scheduler estimates the extra emitted tokens from each prefix of the alternative paths. It compares estimated tokens per millisecond against the primary path alone. The cost estimate adds 0.75 times the fitted per-row cost for opening a tree and 0.5 times that cost for every row above eight. These are heuristics. Accepted tokens still require full ten-expert target verification.
+
+A separate down-projection prototype shared Q4 weights across adjacent tokens while preserving score order. It matched all 8,355,840 FP16 outputs in the synthetic comparison but slowed all nine timed combinations of 4, 5 and 8 rows and pools of 10, 25 and 80 experts. It was excluded from the worker.
+
+## Paired gate/up and narrower down projections
+
+On 31 December 2026 the M5 Max with 128 GiB ran Flash Next Q4 with DFlash2. **The single-path control was fastest among the Badger configurations in both passes.** Both [new switches](README.md#profiling-and-tuning-paired-q4-experts) remain off. The test used all ten experts and strict verification.
+
+| Configuration | Pass 1 tokens/s | Pass 2 tokens/s | Pooled tokens/s | Cycles | Mean verify ms |
+|---|---:|---:|---:|---:|---:|
+| Single-path control | 98.36 | 139.71 | 115.44 | 544 | 32.71 |
+| Balanced paired rows | 92.96 | 138.04 | 111.10 | 544 | 34.05 |
+| Four-feature down tiles | 84.05 | 135.01 | 103.60 | 544 | 36.48 |
+| Both | 76.54 | 122.00 | 94.07 | 544 | 40.41 |
+| Splash 1.9.3 | 108.17 | 165.60 | 130.86 | 496 | unavailable |
+
+The [30 HTTP requests](../../docs/flash-expert-tiles.jsonl) used one arithmetic warmup per server followed by HTML, Swift and CSV coding prompts with 384 visible tokens each. The control used compact checkpoints, automatic depth, paired experts, M5 heads, Q8 draft and shortlist. The first pass followed table order. The second reversed Badger launch order and again ended with Splash. Only one server ran at a time. Pooled rates divide 2,298 tokens after the first streamed tokens by total streaming time. Background load varied significantly. The timings establish no consistent advantage for either switch.
+
+All 18 experimental responses matched the control text hashes and cycle counts. Splash produced different text. We did not grade program correctness. In the faster pass the control needed 272 cycles versus Splash's 246. Badger spent 27.36 ms per cycle on verification alone, including host work and waiting. At the same 4.22 tokens per round, matching 165.60 tokens/s would require 25.51 ms for the whole cycle. Reaching 200 would require 21.12 ms.
+
+### Isolated GPU measurements
+
+Each value is the mean of two per-launch medians in microseconds per synthetic layer. The [Metal command-buffer timings](../../docs/flash-expert-gpu.csv) use eight weight banks and five shared routed experts per token. At 16 rows only the gate/up layout changes, so the final two columns there measure run-to-run variation.
+
+| Rows | Gate/up base | Gate/up balanced | Down base | Down with narrow tiles enabled |
+|---:|---:|---:|---:|---:|
+| 4 | 111.82 | 126.77 | 63.85 | 59.73 |
+| 6 | 167.78 | 138.91 | 85.55 | 82.94 |
+| 8 | 175.16 | 220.67 | 110.71 | 108.58 |
+| 16 | 311.78 | 314.25 | 205.96 | 207.61 |
+
+The narrow down kernel saved a few microseconds here. Separate MLX tests with five tokens and expert pools of 10, 25 and 80 took 79–83 µs with narrow tiles versus 66–68 µs with the original tiles. The synthetic improvement did not carry through to the full worker. The kernel checks across one to sixteen rows matched 23,679,232 gate and activation values across four modes and 8,355,840 down outputs bit for bit.
+
+## M5 verification experiments
+
+On 31 December 2026, Splash 1.9.3 reached **128.68 tokens/s** and the fastest native Flash Next Q4 configuration reached **99.82 tokens/s**. The [new paths](README.md#experimental-m5-verification) remain experimental and disabled by default.
+
+The M5 Max with 128 GiB ran one server at a time in the order below. Each received an arithmetic warmup and one rotation of the HTML, Swift and CSV coding tasks in `bench.py` with 384 visible tokens each. Throughput pools 1,149 tokens after first tokens. Cycle time divides the same streamed interval by all reported cycles, so it approximates wall time per round. Other applications were active and both engines ran slower than in the earlier direct Metal comparison. One rotation cannot establish a stable speedup.
+
+| Mode | Tokens/s | ms/cycle | Cycles | Accepted / proposed | Text matches |
+|---|---:|---:|---:|---:|---:|
+| Single path | 99.82 | 42.32 | 272 | 879 / 1212 | reference |
+| Split Q8 head | 84.98 | 49.71 | 272 | 879 / 1212 | 3/3 |
+| Chained M5 experts with indirect dispatch | 58.24 | 70.97 | 278 | 874 / 1268 | 0/3 |
+| Hardware calibration | 86.93 | 49.14 | 269 | 882 / 1243 | 0/3 |
+| 16-row tree with overlap | 60.01 | 76.59 | 250 | 900 / 1977 | reference |
+| Tree with deferred cache updates | 65.16 | 70.53 | 250 | 900 / 1977 | 3/3 |
+| Tree with grouped forks and all experiments | 47.34 | 91.24 | 266 | 885 / 1868 | 0/3 |
+| Splash | 128.68 | 36.59 | 244 | 906 / 1729 | 0/3 |
+
+The [24 request records](../../docs/flash-six.jsonl) compare visible text hashes against the single path for split, chain, calibration and Splash, and against the 16-row tree for deferred and combined runs. No program correctness grading was performed. Tree proposals include unused alternatives, so acceptance fractions alone can mislead.
+
+Splash streamed 4.71 tokens per cycle compared with 4.22 for the single path. The 16-row tree reached 4.60 but spent much longer verifying each block. The single path already spent about 37 ms per round inside target verification. At its observed acceptance, the entire cycle would need to fit in 21.1 ms to reach 200 tokens/s. Eliminating the roughly 4.5 ms draft time alone would leave most of the gap.
+
 ## Direct Metal verification
 
 On 31 December 2026, the M5 Max with 128 GiB ran Flash Next Q4 with DFlash2 through the local HTTP frontend. The [direct encoder](README.md#direct-metal-verification) averaged **138.78 tokens/s** across two single-path launches, compared with **139.69 tokens/s** for the regular backend. Splash 1.9.3 averaged **174.85 tokens/s** in one launch. The direct encoder remains off by default.

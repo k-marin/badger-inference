@@ -7,24 +7,33 @@ import time
 import mlx.core as mx
 
 
-def kernel(path, name):
+def kernel(path, name, features=8):
     text = path.read_text()
 
     def extract(key):
         return text.split('private let ' + key + ' = """')[1].split('    """')[0]
 
-    return mx.fast.metal_kernel(
+    source = extract("moeExpertsDownSource")
+    dynamic = "constexpr int F = " not in source
+    compiled = mx.fast.metal_kernel(
         name=name,
         input_names="act shared_gate idx logits dw ds db sdw sds sdb hyper inject".split(),
         output_names=["out"], header=extract("mlxOperationsHeader"),
-        source=extract("moeExpertsDownSource"),
+        source=source,
     )
+
+    def dispatch(*, template, **kwargs):
+        if dynamic:
+            template = [*template, ("F", features)]
+        return compiled(template=template, **kwargs)
+
+    return dispatch
 
 
 def check(old, new):
     mx.random.seed(31)
     random.seed(31)
-    kernels = [kernel(old, "down_control"), kernel(new, "down_candidate")]
+    kernels = [kernel(old, "down_control"), kernel(new, "down_candidate", 4)]
     dtype = mx.float16
     d, width, streams = 2560, 640, 4
 
@@ -39,12 +48,15 @@ def check(old, new):
     widths = []
     for file in (old, new):
         source = file.read_text().split('private let moeExpertsDownSource = """')[1]
-        width_per_group = int(source.split('constexpr int F = ')[1].split(';')[0])
-        assert f"(hidden / {width_per_group}), tokens, 1)" in source
+        if "constexpr int F = " in source.split('"""')[0]:
+            width_per_group = int(source.split('constexpr int F = ')[1].split(';')[0])
+        else:
+            width_per_group = (8, 4)[len(widths)]
+            assert "(hidden / features), tokens, 1)" in source
         widths.append(width_per_group)
     compared = 0
     for k in (10, 5):
-        for n in range(1, 9):
+        for n in range(1, 17):
             for pool in (k, 25, 80):
                 ids = [i for _ in range(n) for i in random.sample(range(pool), k)]
                 inputs = [rand(n * (k + 1) * width), rand(n), mx.array(ids, dtype=mx.uint32),

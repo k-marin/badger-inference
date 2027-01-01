@@ -225,7 +225,7 @@ def check_activations(filename, k, baseline=None, bench=False):
                 )
 
             expected = run(0, original)
-            for mode in (1, 2, 3):
+            for mode in (1, 2, 3, 4):
                 for orig, new in zip(expected, run(mode)):
                     assert mx.array_equal(orig.view(mx.uint16), new.view(mx.uint16)).item(), (
                         variant,

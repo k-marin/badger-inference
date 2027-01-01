@@ -3,6 +3,7 @@
 import os, http.client, json, time, sys, statistics, pathlib
 from pathlib import Path
 from tokenizers import Tokenizer
+from tools.bench_prompts import TASKS
 
 if len(sys.argv) != 3 or int(sys.argv[2]) < 1:
     raise SystemExit("Usage: bench.py OUTPUT_PREFIX POSITIVE_REPEAT_COUNT")
@@ -76,11 +77,7 @@ def run(prompt, n):
     )
 
 
-tasks = {
-    "todo": "create todo app html js. Return the complete standalone HTML in chat only. No tools or file edits.",
-    "swift": "Implement an LRU cache in Swift with a dictionary and doubly linked list. Include unit tests, complexity analysis and a usage example.",
-    "csv": "Write a Python parser for CSV with quoted fields, escaped quotes and multiline values. Include detailed comments and a test suite.",
-}
+tasks = TASKS
 if os.environ.get("BADGER_BENCH_COPY") == "1":
     source = "".join(
         f"def scale_{i}(value: int) -> int:\n    return value * {i} + {i + 1}\n\n"

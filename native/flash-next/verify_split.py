@@ -36,7 +36,7 @@ def check():
         lengths = mx.sqrt(mx.square(x.astype(mx.float32)).sum(axis=1))
         params = [("D", d), ("S", s), ("N", n)]
         common = dict(grid=(n, 1, 1), threadgroup=(64, 1, 1))
-        ref = full(inputs=[x, w, sc, bias], template=params+[("SKIP", 0)], **common,
+        ref = full(inputs=[x, w, sc, bias], template=params+[("SKIP", 0), ("TAIL", 288)], **common,
                    output_shapes=[(s, n)], output_dtypes=[mx.float16])[0]
 
         def run(exact, upper, best):

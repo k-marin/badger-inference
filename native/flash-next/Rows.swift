@@ -12,6 +12,7 @@ final class FlashRows: Sendable {
   private struct Output: @unchecked Sendable {
     let base: UnsafeMutableRawPointer
   }
+  private let scheduled = ProcessInfo.processInfo.environment["BADGER_GPU_PLAN"] == "1"
   private let parallel = ProcessInfo.processInfo.environment["BADGER_PARALLEL_ROWS"] != "0"
 
   enum Failure: Error { case unsupportedLayout }
@@ -112,6 +113,22 @@ final class FlashRows: Sendable {
   }
 
   func gather(_ history: MLXArray, _ mul: [Int64], _ sizes: [Int], _ eos: Int) -> MLXArray {
+    // For a short Q4 verification, MLX schedules the host lookup after
+    // the history is ready. No Swift-side evaluation of the draft here.
+    let count = history.size - 2
+    if scheduled, widthBytes == 80, history.dim(0) == 1, (1...16).contains(count),
+       let packed = MLXFast.badgerGather(history: history, words: count * 400, fill: { [self] ids, dst in
+         let data = pack(Array(ids), mul, sizes, eos)
+         data.withUnsafeBytes { src in
+           dst.copyMemory(from: src.baseAddress!, byteCount: data.count)
+         }
+       }) {
+      let len = count * 16
+      let weights = packed[0..<(len*20)].reshaped(len, 20)
+      let meta = packed[(len*20)...].view(dtype: .bfloat16).reshaped(2, len, 5)
+      return dequantized(weights, scales: meta[0], biases: meta[1],
+        groupSize: 32, bits: 4).asType(.float16).reshaped(1, count, 2560)
+    }
     let ids = history.asArray(Int32.self)
     let n = ids.count - 2
     precondition(history.dim(0) == 1)

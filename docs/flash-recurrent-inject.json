@@ -1,0 +1,286 @@
+{
+  "control": {
+    "invalid_timestamps_in_log": 0,
+    "rounds": 22,
+    "rows": 101,
+    "wall_ms": 33.1027,
+    "covered_ms": 27.3327,
+    "before_submit_ms": 1.4318,
+    "after_submit_ms": 4.3356,
+    "tail_ms": 0.0027,
+    "stages": {
+      "verify/expert_gate_up": {
+        "ms": 6.0474,
+        "buffers": 1056
+      },
+      "verify/recurrent_projection": {
+        "ms": 3.9601,
+        "buffers": 1404
+      },
+      "verify/expert_down_combine": {
+        "ms": 3.6312,
+        "buffers": 1056
+      },
+      "verify/residual_mixer": {
+        "ms": 3.4283,
+        "buffers": 4268
+      },
+      "verify/other_quantized": {
+        "ms": 1.818,
+        "buffers": 1208
+      },
+      "draft/other_quantized": {
+        "ms": 1.54,
+        "buffers": 1012
+      },
+      "verify/target_head": {
+        "ms": 1.5048,
+        "buffers": 22
+      },
+      "verify/other": {
+        "ms": 1.424,
+        "buffers": 8397
+      },
+      "verify/routing": {
+        "ms": 0.9592,
+        "buffers": 2112
+      },
+      "verify/recurrent_update": {
+        "ms": 0.8155,
+        "buffers": 792
+      },
+      "verify/attention_projection": {
+        "ms": 0.6765,
+        "buffers": 204
+      },
+      "verify/normalization": {
+        "ms": 0.5626,
+        "buffers": 2728
+      },
+      "verify/recurrent_replay": {
+        "ms": 0.4588,
+        "buffers": 324
+      },
+      "draft/draft_head": {
+        "ms": 0.4105,
+        "buffers": 22
+      },
+      "draft/other_matmul": {
+        "ms": 0.3001,
+        "buffers": 242
+      },
+      "draft/other": {
+        "ms": 0.2991,
+        "buffers": 1795
+      },
+      "verify/attention": {
+        "ms": 0.188,
+        "buffers": 792
+      },
+      "verify/residual_inject": {
+        "ms": 0.1754,
+        "buffers": 1034
+      },
+      "draft/normalization": {
+        "ms": 0.1633,
+        "buffers": 594
+      },
+      "verify/other_matmul": {
+        "ms": 0.1609,
+        "buffers": 528
+      },
+      "draft/attention": {
+        "ms": 0.1465,
+        "buffers": 440
+      },
+      "draft/draft_topk": {
+        "ms": 0.1342,
+        "buffers": 22
+      },
+      "verify/argmax": {
+        "ms": 0.0539,
+        "buffers": 22
+      },
+      "verify/cache_write": {
+        "ms": 0.0523,
+        "buffers": 528
+      }
+    },
+    "expert_ms_by_width": {
+      "3": {
+        "rounds": 7,
+        "expert_down_combine": 2.853,
+        "expert_gate_up": 4.894
+      },
+      "4": {
+        "rounds": 5,
+        "expert_down_combine": 3.118,
+        "expert_gate_up": 5.204
+      },
+      "5": {
+        "rounds": 5,
+        "expert_down_combine": 3.869,
+        "expert_gate_up": 6.613
+      },
+      "6": {
+        "rounds": 2,
+        "expert_down_combine": 4.532,
+        "expert_gate_up": 7.622
+      },
+      "7": {
+        "rounds": 1,
+        "expert_down_combine": 4.811,
+        "expert_gate_up": 7.636
+      },
+      "8": {
+        "rounds": 2,
+        "expert_down_combine": 5.728,
+        "expert_gate_up": 8.824
+      }
+    }
+  },
+  "fused": {
+    "invalid_timestamps_in_log": 0,
+    "rounds": 22,
+    "rows": 101,
+    "wall_ms": 33.0499,
+    "covered_ms": 27.3123,
+    "before_submit_ms": 1.4403,
+    "after_submit_ms": 4.2954,
+    "tail_ms": 0.002,
+    "stages": {
+      "verify/expert_gate_up": {
+        "ms": 6.0993,
+        "buffers": 1056
+      },
+      "verify/expert_down_combine": {
+        "ms": 3.6181,
+        "buffers": 1056
+      },
+      "verify/residual_mixer": {
+        "ms": 3.4171,
+        "buffers": 4268
+      },
+      "verify/recurrent_projection": {
+        "ms": 2.4991,
+        "buffers": 634
+      },
+      "verify/other_quantized": {
+        "ms": 1.8227,
+        "buffers": 1208
+      },
+      "draft/other_quantized": {
+        "ms": 1.5498,
+        "buffers": 1012
+      },
+      "verify/recurrent_projection_inject": {
+        "ms": 1.5411,
+        "buffers": 770
+      },
+      "verify/target_head": {
+        "ms": 1.4841,
+        "buffers": 22
+      },
+      "verify/other": {
+        "ms": 1.3469,
+        "buffers": 8397
+      },
+      "verify/routing": {
+        "ms": 0.984,
+        "buffers": 2112
+      },
+      "verify/recurrent_update": {
+        "ms": 0.8366,
+        "buffers": 792
+      },
+      "verify/attention_projection": {
+        "ms": 0.6635,
+        "buffers": 204
+      },
+      "verify/normalization": {
+        "ms": 0.5577,
+        "buffers": 2728
+      },
+      "verify/recurrent_replay": {
+        "ms": 0.4703,
+        "buffers": 324
+      },
+      "draft/draft_head": {
+        "ms": 0.415,
+        "buffers": 22
+      },
+      "draft/other": {
+        "ms": 0.3032,
+        "buffers": 1795
+      },
+      "draft/other_matmul": {
+        "ms": 0.2753,
+        "buffers": 242
+      },
+      "verify/attention": {
+        "ms": 0.182,
+        "buffers": 792
+      },
+      "draft/normalization": {
+        "ms": 0.1734,
+        "buffers": 594
+      },
+      "draft/attention": {
+        "ms": 0.1562,
+        "buffers": 440
+      },
+      "verify/other_matmul": {
+        "ms": 0.1558,
+        "buffers": 528
+      },
+      "draft/draft_topk": {
+        "ms": 0.1346,
+        "buffers": 22
+      },
+      "verify/cache_write": {
+        "ms": 0.0566,
+        "buffers": 528
+      },
+      "verify/argmax": {
+        "ms": 0.0502,
+        "buffers": 22
+      },
+      "verify/residual_inject": {
+        "ms": 0.0365,
+        "buffers": 264
+      }
+    },
+    "expert_ms_by_width": {
+      "3": {
+        "rounds": 7,
+        "expert_down_combine": 2.831,
+        "expert_gate_up": 5.094
+      },
+      "4": {
+        "rounds": 5,
+        "expert_down_combine": 3.131,
+        "expert_gate_up": 5.203
+      },
+      "5": {
+        "rounds": 5,
+        "expert_down_combine": 3.831,
+        "expert_gate_up": 6.593
+      },
+      "6": {
+        "rounds": 2,
+        "expert_down_combine": 4.489,
+        "expert_gate_up": 7.772
+      },
+      "7": {
+        "rounds": 1,
+        "expert_down_combine": 4.805,
+        "expert_gate_up": 7.635
+      },
+      "8": {
+        "rounds": 2,
+        "expert_down_combine": 5.545,
+        "expert_gate_up": 9.188
+      }
+    }
+  }
+}

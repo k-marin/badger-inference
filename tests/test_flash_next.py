@@ -89,6 +89,16 @@ class FlashNext(unittest.TestCase):
         with self.assertRaises(MemoryError):
             choose(self.s, self.p, "auto", 75, self.vm)
 
+    def test_tiled_head_reserve(self):
+        self.s.flash_kernels = ("BADGER_FLASH_M5_HEADS",)
+        with patch.dict("os.environ", BADGER_TILED_HEAD="0"):
+            normal = choose(self.s, self.p, "auto", 100, self.vm)
+        with patch.dict("os.environ", BADGER_TILED_HEAD="1"):
+            tiled = choose(self.s, self.p, "auto", 100, self.vm)
+            self.assertEqual(tiled.resident - normal.resident, 248320 * 2560 * 68 // 64)
+            self.s.flash_kernels = ()
+            self.assertEqual(choose(self.s, self.p, "auto", 100, self.vm).resident, normal.resident)
+
     def test_flash_available(self):
         from badger_inference.planning import flash_available
         vm = SimpleNamespace(free=80 * G, available=98 * G)

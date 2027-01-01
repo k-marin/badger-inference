@@ -37,10 +37,140 @@ class SwiftWorker:
             if kernels and environment.get("BADGER_EXPERTS", "grouped") != "grouped":
                 raise ValueError("Experimental verification kernels require grouped experts")
             environment.update(dict.fromkeys(kernels, "1"))
+            if environment.get("BADGER_TILED_HEAD", "0") not in ("0", "1"):
+                raise ValueError("BADGER_TILED_HEAD must be 0 or 1")
+            if environment.get("BADGER_TILED_HEAD") == "1" and not set(kernels).intersection(
+                {"BADGER_FLASH_M5_HEADS", "BADGER_FLASH_M5"}
+            ):
+                raise ValueError("BADGER_TILED_HEAD requires --m5-matmul heads or full")
+            if environment.get("BADGER_TILED_HEAD") == "1" and environment.get("BADGER_SPLIT_HEAD") == "1":
+                raise ValueError("BADGER_TILED_HEAD and BADGER_SPLIT_HEAD are mutually exclusive")
             environment.pop("BADGER_FLASH_DFLASH2_FILE", None)
             auto_rows = bool(dflash2 and getattr(store, "adaptive_rows", False))
+            for flag in ("BADGER_FUSED_RESIDUAL", "BADGER_COST_TREE", "BADGER_RANK_TREE", "BADGER_TRIM_DRAFT",
+                         "BADGER_TILED_INPUTS", "BADGER_CONFIDENCE_RERANK",
+                         "BADGER_DRAFT_TOPK", "BADGER_VECTOR_Q4", "BADGER_FULLK_MOE", "BADGER_STREAM_Q4"):
+                if environment.get(flag, "0") not in ("0", "1"):
+                    raise ValueError(f"{flag} must be 0 or 1")
+            if environment.get("BADGER_RANK_TREE") == "1" and environment.get("BADGER_COST_TREE") != "1":
+                raise ValueError("BADGER_RANK_TREE requires BADGER_COST_TREE=1")
+            if environment.get("BADGER_DRAFT_TOPK") == "1" and (
+                not auto_rows or getattr(store, "measured_rows", False) or environment.get("BADGER_TILED_HEAD") != "1"
+            ):
+                raise ValueError("BADGER_DRAFT_TOPK requires BADGER_TILED_HEAD=1 and --dflash2 --verify-rows auto")
+            if environment.get("BADGER_VECTOR_Q4") == "1" and environment.get("BADGER_HYBRID_MOE") not in ("1", "2", "3"):
+                raise ValueError("BADGER_VECTOR_Q4 requires BADGER_HYBRID_MOE=1, 2 or 3")
+            if environment.get("BADGER_FUSED_RESIDUAL") == "1" and not dflash2:
+                raise ValueError("BADGER_FUSED_RESIDUAL requires --dflash2")
+            if environment.get("BADGER_COST_TREE") == "1":
+                if (not auto_rows or getattr(store, "measured_rows", False)
+                        or any(environment.get(key) == "1" for key in (
+                            "BADGER_CALIBRATE", "BADGER_GPU_PLAN", "BADGER_TUNE_ROWS", "BADGER_DFLASH_LOOKUP",
+                            "BADGER_DRAFT_LOOKAHEAD", "BADGER_PRUNE_TREE", "BADGER_EXPERT_BUDGET", "BADGER_FLASH_FAST"))
+                        or "BADGER_CYCLE_MS" in environment):
+                    raise ValueError("BADGER_COST_TREE requires strict DFlash2 with --verify-rows auto "
+                                     "and no other scheduler")
+                for key in ("BADGER_DFLASH_TREE", "BADGER_BEST_TREE", "BADGER_SHARED_BRANCH"):
+                    if environment.setdefault(key, "1") != "1":
+                        raise ValueError(f"BADGER_COST_TREE requires {key}=1")
             if environment.get("BADGER_DFLASH_TREE") == "1" and not auto_rows:
                 raise ValueError("BADGER_DFLASH_TREE requires --dflash2 and --verify-rows auto or measured")
+            if environment.get("BADGER_PRUNE_TREE") == "1" and environment.get("BADGER_DFLASH_TREE") != "1":
+                raise ValueError("BADGER_PRUNE_TREE requires BADGER_DFLASH_TREE=1")
+            if environment.get("BADGER_DRAFT_LOOKAHEAD") == "1" and not auto_rows:
+                raise ValueError("BADGER_DRAFT_LOOKAHEAD requires --dflash2 and --verify-rows auto or measured")
+            tree = environment.get("BADGER_DFLASH_TREE") == "1"
+            best = environment.get("BADGER_BEST_TREE") == "1"
+            planned = environment.get("BADGER_GPU_PLAN") == "1"
+            tuning = environment.get("BADGER_TUNE_ROWS") == "1"
+            if "BADGER_CYCLE_MS" in environment:
+                try:
+                    cycle_ms = float(environment["BADGER_CYCLE_MS"])
+                except ValueError:
+                    cycle_ms = 0
+                if (not 1 <= cycle_ms <= 1000 or not auto_rows or getattr(store, "measured_rows", False)
+                        or tree or planned or tuning or any(environment.get(key) == "1" for key in (
+                            "BADGER_DRAFT_LOOKAHEAD", "BADGER_EXPERT_BUDGET", "BADGER_CALIBRATE",
+                            "BADGER_FLASH_FAST", "BADGER_DFLASH_LOOKUP"))):
+                    raise ValueError("BADGER_CYCLE_MS requires 1–1000 ms, strict single-path DFlash2 "
+                                     "and --verify-rows auto without other schedulers")
+                environment["BADGER_CYCLE_MS"] = str(cycle_ms)
+            if best and (not tree or environment.get("BADGER_PRUNE_TREE") == "1"
+                         or environment.get("BADGER_DRAFT_LOOKAHEAD") == "1"):
+                raise ValueError("BADGER_BEST_TREE requires BADGER_DFLASH_TREE=1 without pruning or lookahead")
+            if environment.get("BADGER_SHARED_BRANCH") == "1" and not tree:
+                raise ValueError("BADGER_SHARED_BRANCH requires BADGER_DFLASH_TREE=1")
+            if (planned or tuning) and (
+                not auto_rows or getattr(store, "measured_rows", False) or (tree and not best)
+                or (tuning and not planned and not best)
+                or any(environment.get(key) == "1" for key in (
+                    "BADGER_DRAFT_LOOKAHEAD", "BADGER_EXPERT_BUDGET", "BADGER_CALIBRATE", "BADGER_FLASH_FAST"))
+            ):
+                raise ValueError("BADGER_GPU_PLAN and BADGER_TUNE_ROWS require --dflash2 --verify-rows auto "
+                                 "without competing schedulers. Use BADGER_BEST_TREE for trees and "
+                                 "BADGER_GPU_PLAN for single-path tuning.")
+            packed = environment.get("BADGER_PACKED_Q4") == "1"
+            if environment.get("BADGER_FULLK_MOE") == "1" and (
+                not packed or environment.get("BADGER_PACKED_EXACT") == "1"
+            ):
+                raise ValueError("BADGER_FULLK_MOE requires BADGER_PACKED_Q4=1 without BADGER_PACKED_EXACT")
+            hybrid = environment.get("BADGER_HYBRID_MOE", "0")
+            tail = environment.get("BADGER_TAIL_EXPERTS", "10")
+            if tail not in {str(n) for n in range(1, 11)}:
+                raise ValueError("BADGER_TAIL_EXPERTS must be an integer from 1 to 10")
+            trim = environment.get("BADGER_TRIM_DRAFT") == "1"
+            rerank = environment.get("BADGER_CONFIDENCE_RERANK") == "1"
+            tiled_inputs = environment.get("BADGER_TILED_INPUTS") == "1"
+            if tiled_inputs and (not dflash2 or tree or "BADGER_FLASH_M5_HEADS" not in kernels
+                                 or "BADGER_FLASH_INT8" in kernels):
+                raise ValueError("BADGER_TILED_INPUTS requires single-path DFlash2 and --m5-matmul heads "
+                                 "without INT8 activations")
+            if (trim or tail != "10" or rerank) and (
+                not auto_rows or getattr(store, "measured_rows", False) or tree or planned or tuning
+                or "BADGER_CYCLE_MS" in environment or any(environment.get(key) == "1" for key in (
+                    "BADGER_FLASH_FAST", "BADGER_DFLASH_LOOKUP", "BADGER_DFLASH_OVERLAP", "BADGER_EXPERT_BUDGET",
+                    "BADGER_CALIBRATE", "BADGER_DRAFT_LOOKAHEAD"))
+            ):
+                raise ValueError("BADGER_TRIM_DRAFT, BADGER_TAIL_EXPERTS and BADGER_CONFIDENCE_RERANK "
+                                 "require single-path DFlash2 with --verify-rows auto and no competing scheduler")
+            if tail != "10" and (hybrid not in ("1", "2", "3") or packed or environment.get("BADGER_STREAM_Q4") == "1"):
+                raise ValueError("BADGER_TAIL_EXPERTS requires hybrid resident Q4 columns without packing")
+            if environment.get("BADGER_STREAM_Q4") == "1" and (packed or hybrid not in ("1", "2", "3")):
+                raise ValueError("BADGER_STREAM_Q4 requires BADGER_HYBRID_MOE=1, 2 or 3 without BADGER_PACKED_Q4")
+            if hybrid != "0" and (hybrid not in ("1", "2", "3") or packed or getattr(store, "q8_slots", 0)
+                                  or environment.get("BADGER_COLUMN_MOE") != "1"):
+                raise ValueError("BADGER_HYBRID_MOE requires mode 1, 2 or 3 with resident Q4 "
+                                 "and BADGER_COLUMN_MOE=1 without BADGER_PACKED_Q4")
+            if environment.get("BADGER_COLUMN_COST") == "1" and (
+                not auto_rows or not (packed or environment.get("BADGER_COLUMN_MOE") == "1")
+            ):
+                raise ValueError("BADGER_COLUMN_COST requires adaptive rows and column experts")
+            if environment.get("BADGER_PACKED_EXACT") == "1" and not packed:
+                raise ValueError("BADGER_PACKED_EXACT requires BADGER_PACKED_Q4=1")
+            if environment.get("BADGER_COMPACT_THREE") == "1" and environment.get("BADGER_COMPACT_DELTA") != "1":
+                raise ValueError("BADGER_COMPACT_THREE requires BADGER_COMPACT_DELTA=1")
+            for flag in ("BADGER_WIDE_SHORTLIST", "BADGER_ADAPTIVE_SHORTLIST"):
+                if environment.get(flag) == "1" and "BADGER_FLASH_SHORT" not in kernels:
+                    raise ValueError(f"{flag} requires --draft-shortlist")
+            if environment.get("BADGER_DRAFT_QKV") == "1" and not dflash2:
+                raise ValueError("BADGER_DRAFT_QKV requires --dflash2")
+            if packed and getattr(store, "q8_slots", 0):
+                raise ValueError("BADGER_PACKED_Q4 requires resident grouped Q4 experts")
+            if (packed or environment.get("BADGER_COLUMN_MOE") == "1") and (
+                not dflash2 or any(environment.get(key) == "1" for key in
+                                   ("BADGER_CHAIN_EXPERTS", "BADGER_DENSITY", "BADGER_FLASH_FAST"))
+                or not set(kernels).intersection({"BADGER_FLASH_M5", "BADGER_FLASH_M5_HEADS", "BADGER_FLASH_M5_MOE"})
+            ):
+                flag = "BADGER_PACKED_Q4" if packed else "BADGER_COLUMN_MOE"
+                raise ValueError(f"{flag} requires DFlash2 with M5 heads, moe or full "
+                                 "without fast, chain or density mode")
+            if environment.get("BADGER_DENSITY") == "1" and (
+                not dflash2 or environment.get("BADGER_CHAIN_EXPERTS") == "1"
+                or not set(kernels).intersection({"BADGER_FLASH_M5", "BADGER_FLASH_M5_HEADS", "BADGER_FLASH_M5_MOE"})
+            ):
+                raise ValueError("BADGER_DENSITY requires DFlash2 and M5 heads, moe or full without chained experts")
+            if environment.get("BADGER_GPU_TRACE") not in (None, "stages", "timeline"):
+                raise ValueError("BADGER_GPU_TRACE must be stages or timeline")
             rows = environment.get("BADGER_DFLASH_TREE_ROWS")
             if rows is not None and (environment.get("BADGER_DFLASH_TREE") != "1"
                                      or rows not in {str(n) for n in range(4, 17)}):
@@ -52,6 +182,13 @@ class SwiftWorker:
                 measured = getattr(store, "measured_rows", False)
                 environment["BADGER_REQUIRE_AUTO_ROWS"] = "measured" if measured else "1"
                 environment.setdefault("BADGER_DFLASH_FUSED", "1")
+                # Three-row replay kept all control tokens on the paired
+                # M5 Q4 path. Preserve the four-row threshold elsewhere.
+                if (not measured and not packed and not tree and not getattr(store, "q8_slots", 0)
+                        and environment.get("BADGER_COMPACT_DELTA") == "1"
+                        and environment.get("BADGER_COLUMN_MOE") == "1"
+                        and {"BADGER_FLASH_PAIR", "BADGER_FLASH_M5_HEADS"}.issubset(kernels)):
+                    environment.setdefault("BADGER_COMPACT_THREE", "1")
             if dflash2:
                 environment["BADGER_FLASH_DFLASH2_FILE"] = str(dflash2)
             slots = getattr(store, "q8_slots", 0)
@@ -118,7 +255,18 @@ class SwiftWorker:
                     if not ready.endswith(flags):
                         raise ValueError("Requested Metal kernels need ./native/flash-next/build")
                     ready = ready.removesuffix(flags)
+                options = (" tiled-inputs" if tiled_inputs else "") + (" rerank" if rerank else "")
+                if options:
+                    if not ready.endswith(options):
+                        raise ValueError("Tiled inputs or confidence reranking unconfirmed. "
+                                         "Rebuild with ./native/flash-next/build")
+                    ready = ready.removesuffix(options)
                 if auto_rows:
+                    work = (" trim" if trim else "") + (f" tail={tail}" if tail != "10" else "")
+                    if work:
+                        if not ready.endswith(work):
+                            raise ValueError("Draft trimming or expert count unconfirmed. Rebuild with ./native/flash-next/build")
+                        ready = ready.removesuffix(work)
                     suffix = " measured" if measured else " auto"
                     if not ready.endswith(" dflash2" + suffix):
                         raise ValueError("Adaptive verification needs ./native/flash-next/build")

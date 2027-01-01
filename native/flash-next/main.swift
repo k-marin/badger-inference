@@ -15,6 +15,7 @@ private struct Command: Decodable {
   let depth: Int
   let agent: Bool?
   let adaptiveRows: Bool?
+  let replay: [Int32]?
 }
 private enum AdapterError: Error { case checkpoint, request, device }
 private func emit(_ line: String) {
@@ -86,6 +87,8 @@ private final class FlashPrefix {
   let enabled = ProcessInfo.processInfo.environment["BADGER_PREFIX_CACHE"] != "0"
   private(set) var sharedEnd = 0
   private var points = [Slot: Point]()
+  var tuner = FlashTuner()
+  var treeCosts = FlashTreeCosts()
   private(set) var target = [KVCache]()
   func adopt(_ selected: [KVCache]) { target = selected }
   private(set) var draft = [KVCache]()
@@ -239,6 +242,91 @@ struct FlashDepth {
       hits = 0
       misses = 0
     }
+  }
+}
+
+// Request-local soft latency target. Integrate the wall-time error in
+// fractional rows so adjacent widths can straddle the requested mean.
+// Bound each adjustment to keep cold shader compilation and backpressure
+// from exhausting the budget of the next several rounds.
+struct FlashCycleBudget {
+  let target: Double
+  private var rows = 3.0
+
+  init(target: Double) { self.target = target }
+
+  func limit(_ depth: Int) -> Int {
+    min(depth, max(1, Int(rows.rounded()) - 1))
+  }
+
+  mutating func record(depth: Int, ms: Double) {
+    guard ms.isFinite, ms > 0, depth > 0 else { return }
+    // Avoid accumulating credit when the confidence cap is already tighter.
+    if ms < target && depth + 1 < Int(rows.rounded()) { return }
+    // At the measured ~2 ms/row slope, correct half the error per cycle.
+    let adjustment = max(-1, min(1, (target - ms) / 4))
+    // Carry at most one row of debt at the two-row minimum.
+    rows = min(8, max(1, rows + adjustment))
+  }
+}
+
+// Width is decided before reading any current draft IDs. Only aggregate
+// timing and success counts survive requests in the same loaded worker.
+struct FlashTuner {
+  private struct Sample {
+    var visits = 0
+    var ms = 0.0
+    var kept = 0.0
+  }
+  private var table = [Sample](repeating: Sample(), count: 17)
+  private(set) var completed = 0
+  private(set) var prepared = false
+  mutating func finishPreparing() { prepared = true }
+
+  static func widths(upTo cap: Int) -> [Int] {
+    let top = min(16, max(2, cap))
+    return Array(Set([min(4, top), min(5, top), min(6, top), min(7, top), min(8, top), top])).sorted()
+  }
+
+  mutating func seed(_ rows: Int, ms: Double) {
+    guard (2...16).contains(rows), ms.isFinite, ms > 0 else { return }
+    table[rows].ms = ms
+  }
+
+  func choose(upTo cap: Int) -> Int {
+    let choices = Self.widths(upTo: cap)
+    // Warm every shape and collect three samples, then revisit a
+    // different width every 16 cycles to follow changes in context cost.
+    if let cold = choices.reversed().first(where: { table[$0].visits < 4 }) { return cold }
+    if completed % 16 == 0 { return choices[(completed / 16) % choices.count] }
+    func rate(_ w: Int) -> Double {
+      let s = table[w]
+      return s.kept / max(0.01, s.ms)
+    }
+    return choices.max { rate($0) < rate($1) }!
+  }
+
+  mutating func record(rows: Int, kept: Int, ms: Double) {
+    guard (2...16).contains(rows), (1...rows).contains(kept), ms > 0, ms.isFinite else { return }
+    var sample = table[rows]
+    sample.visits += 1
+    if sample.visits > 1 {
+      // Exclude first use (compilation). Clip stalls and smooth noisy
+      // single-cycle acceptance with an eight-cycle prior.
+      if sample.ms == 0 { sample.ms = ms }
+      if sample.visits == 2 { sample.kept = min(Double(rows), 4.2 + 0.24 * Double(rows - 6)) }
+      let weight = 1.0 / Double(min(32, sample.visits + 7))
+      sample.ms += weight * (min(sample.ms * 1.5, max(sample.ms * 0.5, ms)) - sample.ms)
+      sample.kept += weight * (Double(kept) - sample.kept)
+    }
+    table[rows] = sample
+    completed += 1
+  }
+
+  var report: String {
+    table.indices.filter { table[$0].visits > 0 }.map { i in
+      String(format: "%d:%d:%.2f:%.2f", i, table[i].visits, table[i].kept, table[i].ms)
+    }.joined(separator: " ")
   }
 }
 
@@ -422,12 +510,205 @@ struct FlashFork {
     return paths.filter { !$0.suffix.isEmpty }
   }
 
+  // Compare the complete successor-conditioned paths already emitted by
+  // the GPU. A close second choice can have a much stronger continuation.
+  static func rerank(_ values: inout [Int32], limit: Int, stops: [Int],
+                     schedule: DFlash2.Schedule) -> Bool {
+    guard values.count == 71, (2...7).contains(limit) else { return false }
+    func utility(_ scores: ArraySlice<Int32>) -> Double {
+      let depth = DFlash2.depth(scores, limit: limit, schedule: schedule)
+      var reach = 1.0, expected = 1.0
+      for (i, score) in scores.prefix(depth).enumerated() {
+        reach *= schedule.chance(score, depth: i)
+        expected += reach
+      }
+      return expected / schedule.cost(depth + 1)
+    }
+    func ordinary(_ id: Int32) -> Bool { id >= 0 && id < 248044 && !stops.contains(Int(id)) }
+    guard values[1...limit].allSatisfy(ordinary) else { return false }
+    var best = utility(values[8..<15])
+    var choice: Int?
+    for i in 0..<min(3, limit-1) {
+      guard values[22+i] > 0, ordinary(values[15+i]), values[15+i] != values[1+i] else { continue }
+      let offset = 29+7*i
+      guard values[(offset+i+1)..<(offset+limit)].allSatisfy(ordinary) else { continue }
+      var scores = Array(values[8..<15])
+      scores[i] = values[22+i]
+      for j in (i+1)..<limit { scores[j] = values[50+7*i+j] }
+      let score = utility(scores[...])
+      if score > best { best = score; choice = i }
+    }
+    guard let i = choice else { return false }
+    // Retain the old primary as an alternative at the divergence. Paths
+    // that diverged later were conditioned on the old prefix and expire.
+    values.swapAt(1+i, 15+i)
+    values.swapAt(8+i, 22+i)
+    for j in (i+1)..<7 {
+      values.swapAt(1+j, 29+7*i+j)
+      values.swapAt(8+j, 50+7*i+j)
+      values[22+j] = 0
+    }
+    return true
+  }
+
+  // Primary rows are already budgeted. Each runner-up is mutually
+  // exclusive with the primary and the other first divergences. A suffix
+  // row can only pay off if every earlier edge of that path was accepted.
+  static func profitable(_ values: [Int32], depth: Int, limit: Int, stops: [Int],
+                         budget: Int, schedule: DFlash2.Schedule) -> [FlashFork] {
+    let primary = depth + 1
+    guard values.count == 71, (2...7).contains(depth), primary < budget else { return [] }
+    let end = min(7, limit)
+    var paths = (0..<min(depth, 3)).map { FlashFork(common: $0+1, suffix: []) }
+    var gain = [Double](repeating: 0, count: paths.count)
+    var reach = 1.0, expected = 1.0
+    for i in 0..<depth {
+      let id = values[i+1]
+      if i < paths.count {
+        let other = values[15+i]
+        if other != id && other < 248044 && !stops.contains(Int(other)) {
+          gain[i] = reach * Double(values[22+i]) / 10000
+        }
+      }
+      if stops.contains(Int(id)) { break }
+      reach *= schedule.chance(values[8+i], depth: i)
+      expected += reach
+    }
+
+    // Marginal gains decrease within each suffix, so choosing the largest
+    // available gain gives the best prefix-closed tree at each total width.
+    // Include the single path and charge once for forking the cache. The
+    // extra charge beyond eight rows reflects the wider verification path.
+    var best = expected / schedule.cost(primary)
+    var result = [FlashFork]()
+    for rows in (primary+1)...budget {
+      guard let i = gain.indices.max(by: { gain[$0] < gain[$1] }), gain[i] > 0 else { break }
+      let j = i + paths[i].suffix.count
+      let id = j == i ? values[15+i] : values[29+7*i+j]
+      paths[i].suffix.append(id)
+      expected += gain[i]
+      let extra = schedule.slope * (0.75 + 0.5 * Double(max(0, rows-8)))
+      let rate = expected / (schedule.cost(rows) + extra)
+      if rate > best {
+        best = rate
+        result = paths.filter { !$0.suffix.isEmpty }
+      }
+      if j+1 >= end || id >= 248044 || stops.contains(Int(id)) {
+        gain[i] = 0
+      } else {
+        let next = values[29+7*i+j+1]
+        gain[i] *= stops.contains(Int(next)) ? 0 : schedule.chance(values[50+7*i+j+1], depth: j+1)
+      }
+    }
+    return result
+  }
+
   func selected(_ winners: [Int32], block: [Int32]) -> Bool {
     winners.prefix(common-1).elementsEqual(block[1..<common]) && winners[common-1] == suffix[0]
   }
 }
 
+// Expand only children of an already packed parent. The verifier accepts
+// divergences anywhere on the primary path and one continuation per sibling.
+// Keep that representation so rollback, caches and sparse masks stay shared.
+struct FlashBestTree {
+  private struct Edge {
+    let id: Int32
+    let score: Int32
+    let slot: Int
+    let depth: Int
+    let path: Int  // -1 for a child of the primary path
+    let reach: Double
+  }
+  var block: [Int32]
+  var scores = [Int32]()
+  var forks = [FlashFork]()
+  var forkScores = [[Int32]]()
+
+  static func plan(_ lattice: [Int32], limit: Int, budget: Int, adaptive: Bool, stops: [Int],
+                   schedule: DFlash2.Schedule) -> FlashBestTree {
+    precondition(lattice.count == 1 + (1 + 6 * 16) * 8)
+    let end = min(7, limit)
+    let cap = end <= 1 ? 2 : min(16, budget)
+    var result = FlashBestTree(block: [lattice[0]])
+    var frontier = [Edge]()
+    func expand(_ group: Int, depth: Int, path: Int, reach: Double) {
+      guard depth < end else { return }
+      for rank in 0..<4 {
+        let i = 1 + 8 * group + 2 * rank
+        let id = lattice[i] >> 4, score = lattice[i+1]
+        guard score > 0, id >= 0, id < 248044, !stops.contains(Int(id)) else { continue }
+        let chance = schedule.chance(score, depth: depth)
+        frontier.append(Edge(id: id, score: score, slot: Int(lattice[i] & 15),
+                             depth: depth, path: path, reach: reach * chance))
+        // An existing sibling can only have one successor.
+        if path >= 0 { break }
+      }
+    }
+
+    expand(0, depth: 0, path: -1, reach: 1)
+    var expected = 1.0, bestRate = 0.0
+    var best: FlashBestTree?
+    for rows in 2...cap {
+      guard let index = frontier.indices.max(by: { frontier[$0].reach < frontier[$1].reach }) else { break }
+      let edge = frontier.remove(at: index)
+      var path = edge.path
+      if path == -1 && edge.depth == result.scores.count {
+        result.block.append(edge.id)
+        result.scores.append(edge.score)
+      } else {
+        if path == -1 {
+          path = result.forks.count
+          result.forks.append(FlashFork(common: edge.depth + 1, suffix: []))
+          result.forkScores.append([])
+        }
+        result.forks[path].suffix.append(edge.id)
+        result.forkScores[path].append(edge.score)
+      }
+
+      expected += edge.reach
+      if adaptive && rows >= 3 {
+        let rate = expected / schedule.cost(rows)
+        if rate > bestRate { bestRate = rate; best = result }
+      }
+      if rows == cap { break }
+      expand(1 + edge.depth * 16 + edge.slot, depth: edge.depth + 1, path: path, reach: edge.reach)
+      if result.forks.count == 3 {
+        // Once all branch slots are occupied, only existing paths may grow.
+        frontier.removeAll { $0.path == -1 && $0.depth < result.scores.count }
+      }
+    }
+    if result.scores.isEmpty {
+      // A stop/control-only distribution still needs the anchor prediction.
+      // Preserve the ordinary single-proposal target path for this boundary.
+      result.block.append(lattice[1] >> 4)
+      result.scores.append(lattice[2])
+    }
+    return best ?? result
+  }
+
+  // All siblings under a reached parent have a target label. A losing
+  // branch contributes just its first edge, never its unreachable tail.
+  func learn(_ schedule: inout DFlash2.Schedule, primary: Int, selected: Int?, kept: Int) -> Int {
+    var labels = 0
+    for (i, fork) in forks.enumerated() where fork.common - 1 <= primary {
+      let accepted = selected == i ? kept - fork.common : 0
+      schedule.recordLabels(forkScores[i][...], accepted: accepted, offset: fork.common - 1)
+      labels += min(forkScores[i].count, accepted + 1)
+    }
+    return labels
+  }
+}
+
+private let sharedBranch = ProcessInfo.processInfo.environment["BADGER_SHARED_BRANCH"] == "1"
+private let gpuPlan = ProcessInfo.processInfo.environment["BADGER_GPU_PLAN"] == "1"
+private let tuneRows = ProcessInfo.processInfo.environment["BADGER_TUNE_ROWS"] == "1"
+private let cycleMS = ProcessInfo.processInfo.environment["BADGER_CYCLE_MS"].flatMap(Double.init)
 private let treeEnabled = ProcessInfo.processInfo.environment["BADGER_DFLASH_TREE"] == "1"
+private let pruneTree = ProcessInfo.processInfo.environment["BADGER_PRUNE_TREE"] == "1"
+private let costTree = ProcessInfo.processInfo.environment["BADGER_COST_TREE"] == "1"
+private let rankTree = ProcessInfo.processInfo.environment["BADGER_RANK_TREE"] == "1"
+let bestTree = ProcessInfo.processInfo.environment["BADGER_BEST_TREE"] == "1"
 private let treeBudget = ProcessInfo.processInfo.environment["BADGER_DFLASH_TREE_ROWS"].flatMap(Int.init)
 private let treeDiagnostic = ProcessInfo.processInfo.environment["BADGER_TREE_CHECK"] ?? "0"
 private let treeCheck = treeDiagnostic != "0"
@@ -435,6 +716,43 @@ private let overlapEnabled = ProcessInfo.processInfo.environment["BADGER_DFLASH_
 private let copyEnabled = !fastVerification
   && ProcessInfo.processInfo.environment["BADGER_FLASH_Q8_SLOTS"] == nil
   && ProcessInfo.processInfo.environment["BADGER_FLASH_COPY"] != "0"
+
+// Trace once per worker on disposable cache views. This prepares MLX's
+// per-width traces and direct Metal pipelines without committing any rows.
+private func preparePlans(_ model: Qwen4ExpModel, _ target: [KVCache],
+                          _ anchor: Int32, _ req: Command, _ tuner: inout FlashTuner) throws {
+  let cap = bestTree ? (treeBudget ?? 8) : req.depth + 1
+  guard !tuner.prepared, req.prompt.count + cap <= contextLimit else { return }
+  let start = ProcessInfo.processInfo.systemUptime
+  let seed = Array(req.prompt.suffix(cap - 1))
+  let ids = MLXArray([anchor] + (0..<(cap-1)).map { seed[$0 % seed.count] })
+  let widths = tuneRows ? FlashTuner.widths(upTo: cap) : [cap]
+  for n in widths {
+    let input = ids[..<n].reshaped(1, n)
+    for trial in 0..<(tuneRows ? 2 : 1) {
+      let copies = target.map { $0.copy() }
+      let begin = ProcessInfo.processInfo.systemUptime
+      if bestTree {
+        // The longest legal path has eight rows including the anchor.
+        var ends = [min(8, n-1)]
+        while ends.last! < n { ends.append(min(n, ends.last! + 7)) }
+        let common = [0] + Array(repeating: 1, count: ends.count - 1)
+        let paths = sharedBranch ? [copies] : [copies] + ends.dropFirst().map { _ in target.map { $0.copy() } }
+        let (tokens, _, _) = model.badgerFork(input, caches: paths, common: common, ends: ends)
+        eval(tokens)
+      } else {
+        let result = try model.badgerForward(input, copies, prefill: false)
+        eval(result.tokens)
+      }
+      if trial == 1 {
+        tuner.seed(n, ms: 1000 * (ProcessInfo.processInfo.systemUptime - begin) + 2.6)
+      }
+    }
+  }
+  tuner.finishPreparing()
+  log(String(format: "Flash prepared verification widths %@ in %.3f s",
+             String(describing: widths), ProcessInfo.processInfo.systemUptime - start))
+}
 
 // At round start, current is the target's next token. The draft cache
 // ends immediately before the shifted tokens in pending.
@@ -447,6 +765,9 @@ private func speculate(
   var target = prefix.target
   let dflash = prefix.dflash
   let confidence = dflash != nil && req.adaptiveRows == true
+  guard !(gpuPlan || tuneRows || bestTree || cycleMS != nil || trimDraft || tailExperts < 10)
+          || confidence else { throw AdapterError.request }
+  var cycleBudget = cycleMS.map(FlashCycleBudget.init(target:))
   let draft = prefix.draft
   let n = point?.length ?? 0
   var current: Int32
@@ -489,9 +810,14 @@ private func speculate(
                seconds, req.prompt.count - n, Double(Memory.activeMemory) / 1e9,
                Double(Memory.peakMemory) / 1e9))
   }
+  if let reference = req.replay {
+    emit("replayStart \(current == reference[0] ? 0 : 1)")
+    current = reference[0]
+  }
   if req.stops.contains(Int(current)) { return }
+  if gpuPlan { try preparePlans(model, target, current, req, &prefix.tuner) }
   emit("prefill \(req.prompt.count)")
-  emit(String(current))
+  if req.replay == nil { emit(String(current)) }
   var count = 1
   var accepted = 0
   var relaxed = 0
@@ -501,12 +827,20 @@ private func speculate(
   var lastSaved = req.prompt.count
   var fd = pollfd(fd: STDIN_FILENO, events: Int16(POLLIN), revents: 0)
   let profile = ProcessInfo.processInfo.environment["BADGER_PROFILE"] == "1"
+  let gpuTrace = ProcessInfo.processInfo.environment["BADGER_GPU_TRACE"] != nil
   let measured = confidence && ProcessInfo.processInfo.environment["BADGER_REQUIRE_AUTO_ROWS"] == "measured"
   guard !treeEnabled || confidence else {
     log("BADGER_DFLASH_TREE requires --verify-rows auto or measured")
     throw AdapterError.request
   }
   let tree = treeEnabled
+  let rerank = confidence && ProcessInfo.processInfo.environment["BADGER_DRAFT_LOOKAHEAD"] == "1"
+  var candidateRanker: DFlash2.ConfidenceReranker? = confidenceRerank ? .init() : nil
+  let budgeted = confidence && ProcessInfo.processInfo.environment["BADGER_EXPERT_BUDGET"] == "1"
+  var expertBudget = DFlash2.ExpertBudget()
+  var feedback = FlashTreeFeedback(ranked: rankTree)
+  var changedPaths = 0
+  var rankedRounds = 0, rankedRows = 0, displaced = 0, siblingLabels = 0
   var ready: MLXArray?
   var forks = 0, selected = 0, rescued = 0, launches = 0, maxRows = 0
   let calibrated = confidence && ProcessInfo.processInfo.environment["BADGER_CALIBRATE"] == "1"
@@ -522,6 +856,13 @@ private func speculate(
   copy?.record([current], copied: nil)
   var history = dflash != nil && copyEnabled && lookupEnabled ? FlashHistory(req.prompt) : nil
   history?.record([current])
+  var vocabulary: DFlash2.Vocabulary?
+  var vocabularyRounds: [Int: Int] = [:]
+  if ProcessInfo.processInfo.environment["BADGER_ADAPTIVE_SHORTLIST"] == "1" {
+    vocabulary = DFlash2.Vocabulary(wideBase: ProcessInfo.processInfo.environment["BADGER_WIDE_SHORTLIST"] == "1")
+    vocabulary?.record(req.prompt.suffix(63))
+    vocabulary?.record([current])
+  }
   var nextLookup = history?.propose(limit: min(plan.current, req.count - count))
   // Copied rounds still produce target features needed by future drafts.
   // Project these in batches before the next draft or prefix snapshot.
@@ -540,6 +881,10 @@ private func speculate(
   defer {
     let elapsed = ProcessInfo.processInfo.systemUptime - started
     if profile && rounds > 0 {
+      if vocabulary != nil {
+        let summary = vocabularyRounds.keys.sorted().map { "\($0)=\(vocabularyRounds[$0]!)" }
+        log("Flash adaptive draft prefix rounds " + summary.joined(separator: " "))
+      }
       if let history {
         log("Flash lookup attempts=\(history.attempts) accepted=\(history.accepted)/\(history.proposed)")
       }
@@ -547,6 +892,25 @@ private func speculate(
         log("Flash copy attempts=\(copy.attempts) accepted=\(copy.accepted)/\(copy.proposed)")
       }
       log("Flash forks=\(forks) selected=\(selected) rescued=\(rescued) prelaunches=\(launches) maxTreeRows=\(maxRows)")
+      if tuneRows { log("Flash row tuning samples=\(prefix.tuner.completed) width:visits:kept:ms \(prefix.tuner.report)") }
+      if costTree {
+        log("Flash tree cost samples=\(prefix.treeCosts.observations) selectorLabels=\(feedback.labels) width/visits/ms \(prefix.treeCosts.report)")
+      }
+      if let cycleMS { log("Flash cycle target ms=\(cycleMS)") }
+      if gpuPlan { log("Flash scheduled rows enabled lazy=\(!tree)") }
+      if sharedBranch { log("Flash shared branch commits=\(forks)") }
+      if rerank { log("Flash draft lookahead changed=\(changedPaths)") }
+      if let ranker = candidateRanker {
+        log("Flash confidence rerank changed=\(ranker.changed) reached=\(ranker.reached) wins=\(ranker.wins) losses=\(ranker.losses)")
+      }
+      if bestTree {
+        log("Flash best tree rounds=\(rankedRounds) rows=\(rankedRows) changed=\(displaced) labels=\(siblingLabels)")
+      }
+      if budgeted { log("Flash expert budget rows=\(rounds + proposed) unused=\(proposed - accepted)") }
+      if trimDraft || tailExperts < 10 {
+        let routes = 48 * (10 * rounds + tailExperts * proposed)
+        log("Flash verification work rows=\(rounds + proposed) unused=\(proposed - accepted) routed=\(routes)")
+      }
       log("Flash depth counts \(widths)")
       let ms = 1000 / Double(rounds)
       // Count tokens actually emitted after the initial token. The last
@@ -569,15 +933,24 @@ private func speculate(
     let lookup = nextLookup
     let copied = lookup ?? copy?.propose(remaining: req.count - count, mtp: plan.current)
     var depth = copied?.count ?? min(plan.current, req.count - count)
+    let cap = bestTree ? (treeBudget ?? 8) : req.depth + 1
+    let tunedCap = tuneRows && copied == nil ? prefix.tuner.choose(upTo: cap) : nil
+    let scheduled = gpuPlan && !tree && copied == nil
+    if scheduled, let tunedCap { depth = min(depth, tunedCap - 1) }
     let proposals: MLXArray?
-    if lookup != nil {
+    // With one output left the anchor is sufficient. Replay still needs
+    // the candidate ranks for its last diagnostic record.
+    let anchorOnly = trimDraft && count + 1 == req.count && req.replay == nil
+    if anchorOnly || lookup != nil {
       proposals = nil
     } else if let dflash {
       flushFeatures()
-      let path = ready ?? dflash.propose(model, anchor: current, confidence: confidence, tree: tree)
+      if profile, let prefix = vocabulary?.prefix { vocabularyRounds[prefix, default: 0] += 1 }
+      let path = ready ?? dflash.propose(model, anchor: current, confidence: confidence, tree: tree || rerank || confidenceRerank,
+                                draftPrefix: vocabulary?.prefix, replay: req.replay?[count...])
       ready = nil
-      if overlapEnabled && !confidence { asyncEval(path) }
-      proposals = confidence ? path : path[0...depth]
+      if scheduled || (overlapEnabled && !confidence) { asyncEval(path) }
+      proposals = confidence && !scheduled ? path : path[0...depth]
     } else if let head {
       // Teacher-force the accepted prefix on the MTP head, then chain
       // its own hidden streams only for the speculative suffix.
@@ -618,22 +991,70 @@ private func speculate(
     }
     var scores = ArraySlice<Int32>()
     var branches = [FlashFork]()
+    var ranked: FlashBestTree?
+    var lattice: [Int32]?
+    var rankedWinner: Int?
     var block: [Int32]
-    let lazyTarget = overlapEnabled && dflash != nil && !confidence && copied == nil
-    if let copied {
+    let lazyTarget = scheduled || (overlapEnabled && dflash != nil && !confidence && copied == nil)
+    if anchorOnly {
+      block = [current]
+      depth = 0
+    } else if let copied {
       block = [current] + copied
     } else if lazyTarget {
       block = [] // Submit the target graph before reading draft IDs on the host.
     } else if let proposals {
-      let values = proposals.asArray(Int32.self)
-      if confidence {
+      var values = proposals.asArray(Int32.self)
+      if bestTree {
+        if costTree { lattice = values }
+        let budget = tunedCap ?? treeBudget ?? 8
+        let choice = costTree
+          ? FlashBestTree.measured(values, limit: depth, budget: budget, stops: req.stops,
+                                   schedule: schedule, costs: prefix.treeCosts, feedback: feedback,
+                                   remaining: req.count - count)
+          : FlashBestTree.plan(values, limit: depth, budget: budget,
+                               adaptive: tunedCap == nil && treeBudget == nil,
+                               stops: req.stops, schedule: schedule)
+        ranked = choice
+        block = choice.block
+        scores = choice.scores[...]
+        branches = choice.forks
+        let rows = block.count + branches.reduce(0) { $0 + $1.suffix.count }
+        rankedRounds += 1
+        rankedRows += rows
+        if !branches.isEmpty && block.count < min(rows, depth + 1) { displaced += 1 }
+        depth = scores.count
+      } else if confidence {
+        if rerank && FlashFork.rerank(&values, limit: depth, stops: req.stops, schedule: schedule) {
+          changedPaths += 1
+        }
         scores = values[8..<15]
         // Keep the calibrated primary depth. The row budget only caps
         // verification work and never forces a longer primary path.
-        depth = DFlash2.depth(scores, limit: depth, schedule: schedule)
-        if let treeBudget, tree { depth = min(depth, treeBudget - 2) }
+        let limit = depth
+        if trimDraft {
+          depth = DFlash2.trimmedDepth(scores, path: values, limit: limit, remaining: req.count - count,
+                                       stops: req.stops, schedule: schedule)
+        } else {
+          depth = budgeted
+            ? expertBudget.depth(scores, limit: limit, schedule: schedule)
+            : DFlash2.depth(scores, limit: limit, schedule: schedule)
+          if let cycleBudget { depth = cycleBudget.limit(depth) }
+        }
+        if let treeBudget, tree { depth = min(depth, treeBudget - (pruneTree ? 1 : 2)) }
+        // Decide width before using the runner-up. The alternative and
+        // its conditional suffix must fit the same target verification.
+        if confidenceRerank {
+          candidateRanker?.rerank(&values, depth: depth, stops: req.stops)
+          scores = values[8..<15]
+        }
         block = Array(values.prefix(depth + 1))
-        if tree { branches = FlashFork.plan(values, depth: depth, stops: req.stops, budget: treeBudget) }
+        if tree {
+          branches = pruneTree
+            ? FlashFork.profitable(values, depth: depth, limit: limit, stops: req.stops,
+                                   budget: treeBudget ?? 16, schedule: schedule)
+            : FlashFork.plan(values, depth: depth, stops: req.stops, budget: treeBudget)
+        }
       } else {
         block = values
       }
@@ -659,7 +1080,7 @@ private func speculate(
       for branch in branches {
         packed += branch.suffix
         ends.append(packed.count)
-        caches.append(target.map { $0.copy() })
+        if !sharedBranch { caches.append(target.map { $0.copy() }) }
       }
       maxRows = max(maxRows, packed.count)
       let reference = treeCheck ? target.map { $0.copy() } : []
@@ -679,7 +1100,7 @@ private func speculate(
             let changed = packed.enumerated().map { j, token -> Int32 in
               indices.contains(j) ? token : (token == 33 ? 34 : 33)
             }
-            let copies = ends.map { _ in reference.map { $0.copy() } }
+            let copies = (sharedBranch ? [0] : ends).map { _ in reference.map { $0.copy() } }
             let (testIDs, testTaps, _) = model.badgerFork(MLXArray(changed).reshaped(1, -1),
               caches: copies, common: common, ends: ends)
             let rows = MLXArray(indices.map { Int32($0) })
@@ -700,13 +1121,19 @@ private func speculate(
           }
         }
       }
-      if let i = branches.firstIndex(where: { $0.selected(all, block: block) }) {
+      // Replay selects the path matching the supplied continuation. Keep
+      // the real target predictions for measuring divergence below.
+      let labels = req.replay.map { Array($0[count...].prefix(7)) } ?? all
+      if let i = branches.firstIndex(where: { $0.selected(labels, block: block) }) {
         let fork = branches[i]
+        rankedWinner = i
         commitPath(i + 1)
         sibling = (fork.common, ends[i])
         selected += 1
-        target = caches[i+1]
-        prefix.adopt(target)
+        if !sharedBranch {
+          target = caches[i+1]
+          prefix.adopt(target)
+        }
         block = Array(block.prefix(fork.common)) + fork.suffix
         predicted = Array(all.prefix(fork.common)) + all[ends[i]..<ends[i+1]]
         streams = concatenated([taps[0..., ..<fork.common], taps[0..., ends[i]..<ends[i+1]]], axis: 1)
@@ -726,7 +1153,18 @@ private func speculate(
       streams = result.streams
     }
     draftTime += verify - begin
-    verifyTime += ProcessInfo.processInfo.systemUptime - verify
+    let finished = ProcessInfo.processInfo.systemUptime
+    verifyTime += finished - verify
+    if gpuTrace {
+      let rows = depth + 1 + branches.reduce(0) { $0 + $1.suffix.count }
+      log("BadgerRound \(rounds) \(rows) \(begin) \(verify) \(finished)")
+    }
+    let actual = req.replay == nil ? nil : predicted
+    if let reference = req.replay {
+      for i in predicted.indices where count+i < reference.count {
+        predicted[i] = reference[count+i]
+      }
+    }
     var kept = 1
     while kept < block.count {
       let i = kept - 1
@@ -744,6 +1182,15 @@ private func speculate(
       if req.stops.contains(Int(block[kept - 1])) { break }
     }
     if let sibling { rescued += kept - sibling.common }
+    candidateRanker?.observe(predicted.prefix(min(kept, req.count - count)))
+    if let lattice {
+      feedback.observe(lattice, winners: predicted.prefix(min(kept, req.count - count)))
+    } else if let ranked {
+      let primary = sibling.map { $0.common - 1 } ?? (kept - 1)
+      siblingLabels += ranked.learn(&schedule, primary: primary, selected: rankedWinner, kept: kept)
+      // Hardware calibration records primary labels below.
+      if !calibrated { schedule.recordLabels(scores, accepted: primary) }
+    }
     if calibrated && copied == nil {
       let rows = depth + 1 + branches.reduce(0) { $0 + $1.suffix.count }
       // Only the primary path up to its first mismatch has target labels.
@@ -754,12 +1201,28 @@ private func speculate(
       schedule.observe(scores.prefix(depth), accepted: kept - 1,
                        ms: 1000 * (ProcessInfo.processInfo.systemUptime - begin))
     }
+    if let tunedCap, req.count - count >= cap {
+      // Score the requested cap, including any early stop by the planner.
+      prefix.tuner.record(rows: tunedCap, kept: kept,
+        ms: 1000 * (ProcessInfo.processInfo.systemUptime - begin))
+    }
+    if budgeted && copied == nil { expertBudget.record(depth: depth, kept: kept, schedule: schedule) }
+    if let actual, let ranks = dflash?.referenceRanks {
+      let emitted = min(kept, req.count - count)
+      let mismatches = (0..<emitted).filter { actual[$0] != predicted[$0] }.count
+      let rows = depth + 1 + branches.reduce(0) { $0 + $1.suffix.count }
+      let recovered = sibling.map { max(0, emitted - $0.common) } ?? 0
+      // Position, widths, coverage and timing only. The diagnostic stream
+      // contains neither the forced continuation nor any model token IDs.
+      emit("replay \(count) \(rows) \(depth) \(block.count-1) \(kept-1) \(emitted) \(recovered) \(mismatches) \(1000*(finished-verify)) \(ranks.asArray(Int32.self))")
+    }
     if profile { widths[depth] += 1 }
     rounds += 1
     if profile { acceptedBins[kept - 1] += 1 }
     accepted += kept - 1
     proposed += depth + branches.reduce(0) { $0 + $1.suffix.count }
     history?.record(predicted.prefix(kept), copied: lookup?.count ?? 0)
+    vocabulary?.record(predicted.prefix(kept))
     nextLookup = history?.propose(limit: min(plan.current, req.count - count - kept))
     // The draft only depends on the selected taps and bonus ID. Enqueue
     // before the host rolls back target caches and streams accepted tokens.
@@ -771,7 +1234,8 @@ private func speculate(
       } else {
         dflash.append(streams[0..., 0..<kept])
       }
-      let path = dflash.propose(model, anchor: predicted[kept-1], confidence: confidence, tree: tree)
+      let path = dflash.propose(model, anchor: predicted[kept-1], confidence: confidence, tree: tree || rerank,
+                                draftPrefix: vocabulary?.prefix)
       asyncEval(path)
       ready = path
       launches += 1
@@ -788,7 +1252,7 @@ private func speculate(
     copy?.record(predicted.prefix(kept), copied: copied?.count)
     for id in predicted.prefix(kept) {
       if count >= req.count || req.stops.contains(Int(id)) { return }
-      emit(String(id))
+      if req.replay == nil { emit(String(id)) }
       count += 1
     }
     current = predicted[kept - 1]
@@ -800,11 +1264,23 @@ private func speculate(
       dflash?.append(hidden)
     }
     pending = MLXArray(Array(predicted.prefix(kept))).reshaped(1, -1)
+    // Verification has synchronized on the GPU and cache commit is complete.
+    // Exclude replay diagnostics from draft time and never learn from cache checks.
+    if costTree && !treeCheck, let ranked {
+      let rows = ranked.block.count + ranked.forks.reduce(0) { $0 + $1.suffix.count }
+      let elapsed = req.replay == nil ? ProcessInfo.processInfo.systemUptime - begin : finished - verify + 0.0026
+      prefix.treeCosts.record(rows: rows, fork: !ranked.forks.isEmpty, ms: elapsed * 1000)
+    }
+    cycleBudget?.record(depth: depth, ms: 1000 * (ProcessInfo.processInfo.systemUptime - begin))
   }
 }
 
 private let lookupEnabled = ProcessInfo.processInfo.environment["BADGER_DFLASH_LOOKUP"] == "1"
 private let fastVerification = ProcessInfo.processInfo.environment["BADGER_FLASH_FAST"] == "1"
+private let trimDraft = ProcessInfo.processInfo.environment["BADGER_TRIM_DRAFT"] == "1"
+private let confidenceRerank = ProcessInfo.processInfo.environment["BADGER_CONFIDENCE_RERANK"] == "1"
+private let tiledInputs = ProcessInfo.processInfo.environment["BADGER_TILED_INPUTS"] == "1"
+private let tailExperts = Int(ProcessInfo.processInfo.environment["BADGER_TAIL_EXPERTS"] ?? "10") ?? 0
 private let draftMargin: Float = 1.5
 
 private func serve(_ root: URL) throws {
@@ -814,7 +1290,13 @@ private func serve(_ root: URL) throws {
   let enabled = kernels.filter { ProcessInfo.processInfo.environment[$0] == "1" }
   for key in kernels + ["BADGER_ADAPTIVE_MTP", "BADGER_OVERLAP_ROWS", "BADGER_FLASH_COPY",
                         "BADGER_COMPACT_DELTA", "BADGER_Q4_CONTIGUOUS", "BADGER_DFLASH_LOOKUP",
-                        "BADGER_DFLASH_TREE", "BADGER_DFLASH_OVERLAP"] {
+                        "BADGER_DFLASH_TREE", "BADGER_DFLASH_OVERLAP", "BADGER_PRUNE_TREE",
+                        "BADGER_BEST_TREE", "BADGER_SHARED_BRANCH", "BADGER_GPU_PLAN", "BADGER_COST_TREE", "BADGER_FUSED_RESIDUAL", "BADGER_REPLAY",
+                        "BADGER_VECTOR_Q4", "BADGER_DRAFT_TOPK", "BADGER_RANK_TREE", "BADGER_FULLK_MOE",
+                        "BADGER_STREAM_Q4", "BADGER_TRIM_DRAFT", "BADGER_TILED_INPUTS", "BADGER_CONFIDENCE_RERANK",
+                        "BADGER_PACKED_Q4", "BADGER_PACKED_EXACT", "BADGER_COMPACT_THREE", "BADGER_TILED_HEAD",
+                        "BADGER_DRAFT_QKV", "BADGER_WIDE_SHORTLIST", "BADGER_ADAPTIVE_SHORTLIST", "BADGER_COLUMN_COST",
+                        "BADGER_ROUTER_REUSE", "BADGER_TUNE_ROWS", "BADGER_COLUMN_MOE", "BADGER_EXPERT_BUDGET", "BADGER_FUSE_RECURRENT", "BADGER_DRAFT_LOOKAHEAD", "BADGER_PERSISTENT", "BADGER_DENSITY"] {
     if let setting = ProcessInfo.processInfo.environment[key], !["0", "1"].contains(setting) {
       log("\(key) must be 0 or 1")
       throw AdapterError.request
@@ -824,6 +1306,168 @@ private func serve(_ root: URL) throws {
   if ProcessInfo.processInfo.environment["BADGER_DFLASH_TREE_ROWS"] != nil,
      !treeEnabled || !(4...16).contains(treeBudget ?? 0) {
     log("BADGER_DFLASH_TREE_ROWS requires tree mode and a row budget from 4 through 16")
+    throw AdapterError.request
+  }
+  let env = ProcessInfo.processInfo.environment
+  guard (1...10).contains(tailExperts), (env["BADGER_TAIL_EXPERTS"] ?? "10") == String(tailExperts) else {
+    log("BADGER_TAIL_EXPERTS must be an integer from 1 to 10")
+    throw AdapterError.request
+  }
+  if tiledInputs {
+    guard draftPath != nil, env["BADGER_FLASH_M5_HEADS"] == "1",
+          env["BADGER_FLASH_INT8"] != "1", !treeEnabled else {
+      log("BADGER_TILED_INPUTS requires single-path DFlash2 and --m5-matmul heads without INT8 activations")
+      throw AdapterError.request
+    }
+  }
+  if trimDraft || tailExperts < 10 || confidenceRerank {
+    guard draftPath != nil, env["BADGER_REQUIRE_AUTO_ROWS"] == "1", !treeEnabled,
+          !fastVerification, !gpuPlan, !tuneRows, !lookupEnabled, !overlapEnabled,
+          env["BADGER_CYCLE_MS"] == nil, env["BADGER_EXPERT_BUDGET"] != "1",
+          env["BADGER_DRAFT_LOOKAHEAD"] != "1", env["BADGER_CALIBRATE"] != "1" else {
+      log("BADGER_TRIM_DRAFT, BADGER_TAIL_EXPERTS and BADGER_CONFIDENCE_RERANK require single-path DFlash2 auto without another scheduler")
+      throw AdapterError.request
+    }
+    if trimDraft { log("Flash draft trimming enabled") }
+    if confidenceRerank { log("Flash confidence reranking enabled") }
+  }
+  if tailExperts < 10 {
+    guard ["1","2","3"].contains(env["BADGER_HYBRID_MOE"] ?? ""),
+          env["BADGER_STREAM_Q4"] != "1", env["BADGER_PACKED_Q4"] != "1" else {
+      log("BADGER_TAIL_EXPERTS requires hybrid resident Q4 columns without packing")
+      throw AdapterError.request
+    }
+    log("Approximate DFlash2 verification with 10 anchor experts and \(tailExperts) per later row. Output can change.")
+  }
+  if rankTree && !costTree {
+    log("BADGER_RANK_TREE requires BADGER_COST_TREE=1")
+    throw AdapterError.request
+  }
+  if env["BADGER_DRAFT_TOPK"] == "1" {
+    guard draftPath != nil, env["BADGER_TILED_HEAD"] == "1", env["BADGER_REQUIRE_AUTO_ROWS"] == "1" else {
+      log("BADGER_DRAFT_TOPK requires the tiled head and automatic DFlash2 rows")
+      throw AdapterError.request
+    }
+    log("Flash ranked FP32 draft candidates enabled")
+  }
+  if env["BADGER_VECTOR_Q4"] == "1" {
+    guard ["1","2","3"].contains(env["BADGER_HYBRID_MOE"] ?? "") else {
+      log("BADGER_VECTOR_Q4 requires BADGER_HYBRID_MOE=1, 2 or 3")
+      throw AdapterError.request
+    }
+    log("Flash vector Q4 experts enabled")
+  }
+  if rankTree { log("Flash calibrated tree ranking enabled") }
+  if costTree {
+    guard bestTree, sharedBranch, !gpuPlan, !tuneRows, !lookupEnabled, draftPath != nil,
+          env["BADGER_REQUIRE_AUTO_ROWS"] == "1", env["BADGER_CALIBRATE"] != "1" else {
+      log("BADGER_COST_TREE requires shared best-first DFlash2 with automatic rows and no other scheduler")
+      throw AdapterError.request
+    }
+  }
+  if bestTree && (!treeEnabled || pruneTree || env["BADGER_DRAFT_LOOKAHEAD"] == "1") {
+    log("BADGER_BEST_TREE requires BADGER_DFLASH_TREE without pruning or lookahead")
+    throw AdapterError.request
+  }
+  if sharedBranch && !treeEnabled {
+    log("BADGER_SHARED_BRANCH requires BADGER_DFLASH_TREE")
+    throw AdapterError.request
+  }
+  let packed = env["BADGER_PACKED_Q4"] == "1"
+  let streamQ4 = env["BADGER_STREAM_Q4"] == "1"
+  if streamQ4 && (!["1","2","3"].contains(env["BADGER_HYBRID_MOE"] ?? "") || packed) {
+    log("BADGER_STREAM_Q4 requires BADGER_HYBRID_MOE=1, 2 or 3 without BADGER_PACKED_Q4")
+    throw AdapterError.request
+  }
+  let fullK = env["BADGER_FULLK_MOE"] == "1"
+  if fullK && (!packed || env["BADGER_PACKED_EXACT"] == "1") {
+    log("BADGER_FULLK_MOE requires BADGER_PACKED_Q4=1 without BADGER_PACKED_EXACT")
+    throw AdapterError.request
+  }
+  if env["BADGER_FUSED_RESIDUAL"] == "1" {
+    guard draftPath != nil else {
+      log("BADGER_FUSED_RESIDUAL requires --dflash2")
+      throw AdapterError.request
+    }
+    log("Flash fused recurrent residual enabled")
+  }
+  if let hybrid = env["BADGER_HYBRID_MOE"], hybrid != "0" {
+    guard ["1","2","3"].contains(hybrid), env["BADGER_COLUMN_MOE"] == "1",
+          !packed, env["BADGER_FLASH_Q8_SLOTS"] == nil else {
+      log("BADGER_HYBRID_MOE requires 1, 2 or 3 and resident Q4 columns without BADGER_PACKED_Q4")
+      throw AdapterError.request
+    }
+    log("Flash hybrid Q4 experts mode=\(hybrid)")
+  }
+  if env["BADGER_CYCLE_MS"] != nil {
+    guard let cycleMS, (1...1000).contains(cycleMS), draftPath != nil,
+          env["BADGER_REQUIRE_AUTO_ROWS"] == "1", !fastVerification, !treeEnabled,
+          !gpuPlan, !tuneRows, !lookupEnabled, env["BADGER_CALIBRATE"] != "1",
+          env["BADGER_EXPERT_BUDGET"] != "1", env["BADGER_DRAFT_LOOKAHEAD"] != "1" else {
+      log("BADGER_CYCLE_MS requires 1–1000 ms, strict single-path DFlash2 and --verify-rows auto without other schedulers")
+      throw AdapterError.request
+    }
+  }
+  if env["BADGER_COLUMN_COST"] == "1" &&
+     ((!packed && env["BADGER_COLUMN_MOE"] != "1") || env["BADGER_REQUIRE_AUTO_ROWS"] == nil) {
+    log("BADGER_COLUMN_COST requires adaptive rows and column experts")
+    throw AdapterError.request
+  }
+  if (env["BADGER_WIDE_SHORTLIST"] == "1" || env["BADGER_ADAPTIVE_SHORTLIST"] == "1")
+      && env["BADGER_FLASH_SHORT"] != "1" {
+    log("BADGER_WIDE_SHORTLIST and BADGER_ADAPTIVE_SHORTLIST require --draft-shortlist")
+    throw AdapterError.request
+  }
+  if env["BADGER_DRAFT_QKV"] == "1" && draftPath == nil {
+    log("BADGER_DRAFT_QKV requires --dflash2")
+    throw AdapterError.request
+  }
+  if env["BADGER_PACKED_EXACT"] == "1" && !packed {
+    log("BADGER_PACKED_EXACT requires BADGER_PACKED_Q4=1")
+    throw AdapterError.request
+  }
+  if env["BADGER_COMPACT_THREE"] == "1" && env["BADGER_COMPACT_DELTA"] != "1" {
+    log("BADGER_COMPACT_THREE requires BADGER_COMPACT_DELTA=1")
+    throw AdapterError.request
+  }
+  if (packed || streamQ4) && (env["BADGER_FLASH_Q8_SLOTS"] != nil || (env["BADGER_EXPERTS"] ?? "grouped") != "grouped") {
+    log("BADGER_PACKED_Q4 and BADGER_STREAM_Q4 require resident grouped Q4 experts")
+    throw AdapterError.request
+  }
+  if (packed || env["BADGER_COLUMN_MOE"] == "1") &&
+     (draftPath == nil || fastVerification || env["BADGER_CHAIN_EXPERTS"] == "1" ||
+      env["BADGER_DENSITY"] == "1" ||
+      !["BADGER_FLASH_M5", "BADGER_FLASH_M5_HEADS", "BADGER_FLASH_M5_MOE"].contains(where: { env[$0] == "1" })) {
+    log("BADGER_COLUMN_MOE and BADGER_PACKED_Q4 require DFlash2 and M5 without fast, chain or density mode")
+    throw AdapterError.request
+  }
+  if gpuPlan || tuneRows {
+    guard draftPath != nil, !fastVerification, env["BADGER_REQUIRE_AUTO_ROWS"] == "1",
+          !treeEnabled || bestTree, !tuneRows || gpuPlan || bestTree,
+          env["BADGER_DRAFT_LOOKAHEAD"] != "1", env["BADGER_EXPERT_BUDGET"] != "1",
+          env["BADGER_CALIBRATE"] != "1" else {
+      log("GPU plans and row tuning require --verify-rows auto with strict DFlash2, no competing scheduler and BADGER_BEST_TREE for branching. Single-path tuning needs BADGER_GPU_PLAN.")
+      throw AdapterError.request
+    }
+  }
+  if env["BADGER_EXPERT_BUDGET"] == "1" &&
+     (draftPath == nil || env["BADGER_REQUIRE_AUTO_ROWS"] != "1" || treeEnabled ||
+      fastVerification || env["BADGER_DRAFT_LOOKAHEAD"] == "1" || env["BADGER_CALIBRATE"] == "1") {
+    log("BADGER_EXPERT_BUDGET requires strict single-path DFlash2 with --verify-rows auto and no lookahead or calibration")
+    throw AdapterError.request
+  }
+  if env["BADGER_DRAFT_LOOKAHEAD"] == "1" && !["1", "measured"].contains(env["BADGER_REQUIRE_AUTO_ROWS"] ?? "") {
+    log("BADGER_DRAFT_LOOKAHEAD requires adaptive DFlash2")
+    throw AdapterError.request
+  }
+  if env["BADGER_DENSITY"] == "1" &&
+     (draftPath == nil || fastVerification || env["BADGER_CHAIN_EXPERTS"] == "1" ||
+      !["BADGER_FLASH_M5", "BADGER_FLASH_M5_HEADS", "BADGER_FLASH_M5_MOE"].contains(where: { env[$0] == "1" })) {
+    log("BADGER_DENSITY requires strict M5 verification without chained experts")
+    throw AdapterError.request
+  }
+  if pruneTree && !treeEnabled {
+    log("BADGER_PRUNE_TREE requires BADGER_DFLASH_TREE=1")
     throw AdapterError.request
   }
   if !["0", "1", "isolated"].contains(treeDiagnostic) {
@@ -910,8 +1554,32 @@ private func serve(_ root: URL) throws {
   model.apply { $0.dtype == .bfloat16 ? $0.asType(.float16) : $0 }
   eval(model)
   Memory.clearCache()
+  let prepareStart = ProcessInfo.processInfo.systemUptime
   try model.prepare()
+  if tiledInputs {
+    let start = ProcessInfo.processInfo.systemUptime
+    let count = model.badgerPrepareInputs()
+    guard count == 48 else {
+      log("Flash tiled Q8 inputs unavailable for \(48 - count) layers")
+      throw AdapterError.checkpoint
+    }
+    log("Flash tiled Q8 inputs layers=\(count) seconds=\(ProcessInfo.processInfo.systemUptime - start)")
+  }
+  if packed || streamQ4 {
+    let seconds = ProcessInfo.processInfo.systemUptime - prepareStart
+    if streamQ4 {
+      log("Flash interleaved Q4 experts prepare=\(seconds)s peak=\(Memory.peakMemory)")
+    } else if fullK {
+      log("Flash full-K Q4 tensor experts prepare=\(seconds)s peak=\(Memory.peakMemory)")
+    } else {
+      log("Flash packed Q4 columns=64 exact=\(env["BADGER_PACKED_EXACT"] == "1") prepare=\(seconds)s peak=\(Memory.peakMemory)")
+    }
+  }
   if model.badgerSplitActive { log("Flash split Q8 target head active") }
+  if env["BADGER_TILED_HEAD"] == "1" {
+    guard model.badgerTiledActive else { throw AdapterError.checkpoint }
+    log("Flash tiled Q8 vocabulary head active")
+  }
   eval(model)
   Memory.clearCache()
   // Zero defers all work to the final logits read. A positive stride lets
@@ -932,7 +1600,8 @@ private func serve(_ root: URL) throws {
     model.enableDFlash2()
     dflash = try DFlash2(path)
     head = nil
-    log("Flash Next with DFlash2, seven proposals, full verification, active \(Memory.activeMemory)")
+    let verification = tailExperts == 10 ? "full verification" : "approximate verification"
+    log("Flash Next with DFlash2, seven proposals, \(verification), active \(Memory.activeMemory)")
   } else {
     dflash = nil
     let mtp = Qwen4ExpMTPDraftModel(config)
@@ -963,7 +1632,9 @@ private func serve(_ root: URL) throws {
     let mode = ProcessInfo.processInfo.environment["BADGER_REQUIRE_AUTO_ROWS"]
     let suffix = mode == "measured" ? " measured" : (mode == "1" ? " auto" : "")
     let flags = enabled.isEmpty ? "" : " kernels=" + enabled.joined(separator: ",")
-    emit("ready \(contextLimit) \(outputLimit)\(extra)" + (dflash == nil ? "" : " dflash2" + suffix) + flags)
+    let work = (trimDraft ? " trim" : "") + (tailExperts < 10 ? " tail=\(tailExperts)" : "")
+    let options = (tiledInputs ? " tiled-inputs" : "") + (confidenceRerank ? " rerank" : "")
+    emit("ready \(contextLimit) \(outputLimit)\(extra)" + (dflash == nil ? "" : " dflash2" + suffix) + work + options + flags)
   } else {
     emit("ready")
   }
@@ -971,9 +1642,17 @@ private func serve(_ root: URL) throws {
     if line == "cancel" { continue }
     let req = try JSONDecoder().decode(Command.self, from: Data(line.utf8))
     guard !req.prompt.isEmpty, req.count > 0, req.count <= outputLimit,
+      (!trimDraft && tailExperts == 10 && !confidenceRerank) || req.adaptiveRows == true,
       req.prompt.count <= contextLimit - req.count, (dflash == nil ? (0...6).contains(req.depth) : (2...7).contains(req.depth)),
       req.prompt.allSatisfy({ $0 >= 0 && $0 < model.vocabularySize })
     else { throw AdapterError.request }
+    if let reference = req.replay {
+      guard env["BADGER_REPLAY"] == "1", !prefix.enabled, dflash != nil,
+            req.adaptiveRows == true, req.stops.isEmpty, reference.count == req.count,
+            !gpuPlan, !lookupEnabled, !overlapEnabled, !treeCheck,
+            reference.allSatisfy({ $0 >= 0 && $0 < model.vocabularySize })
+      else { throw AdapterError.request }
+    }
     let params = GenerateParameters(maxTokens: req.count, temperature: 0)
     if req.depth <= 1 { prefix.reset() }
     if req.depth > 1 {
@@ -1012,6 +1691,15 @@ private func main() async throws {
   let env = ProcessInfo.processInfo.environment
   let tensorModes = ["BADGER_FLASH_M5", "BADGER_FLASH_M5_DRAFT", "BADGER_FLASH_M5_HEADS"]
     .filter { env[$0] == "1" }
+  if env["BADGER_TILED_HEAD"] == "1"
+      && !tensorModes.contains("BADGER_FLASH_M5_HEADS") && !tensorModes.contains("BADGER_FLASH_M5") {
+    log("BADGER_TILED_HEAD requires M5 heads or full mode")
+    throw AdapterError.request
+  }
+  if env["BADGER_TILED_HEAD"] == "1" && env["BADGER_SPLIT_HEAD"] == "1" {
+    log("BADGER_TILED_HEAD and BADGER_SPLIT_HEAD are mutually exclusive")
+    throw AdapterError.request
+  }
   if env["BADGER_FLASH_SHORT"] == "1" && tensorModes.isEmpty {
     log("Draft shortlist requires an M5 matmul mode")
     throw AdapterError.request

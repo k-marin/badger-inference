@@ -1,0 +1,275 @@
+{
+  "control": [
+    {
+      "task": "todo",
+      "reference_sha256": "67763c17f1a1ef5a3adc4ffc7b02d79127a7ce785ab39643b90c93a75d420705",
+      "cycles": 97,
+      "emitted_after_first": 383,
+      "rows": 473,
+      "target_mismatches": 0,
+      "rescued": 0,
+      "outcomes": {
+        "unselected_candidate": 40,
+        "cut_correct": 15,
+        "outside_top16": 6,
+        "cut_incorrect": 17,
+        "full_block": 18,
+        "end": 1
+      },
+      "miss_ranks": {
+        "3": 5,
+        "4": 6,
+        "7": 4,
+        "0": 6,
+        "15": 2,
+        "5": 3,
+        "2": 14,
+        "6": 1,
+        "10": 1,
+        "14": 1,
+        "8": 2,
+        "11": 1
+      },
+      "accepted": 287
+    },
+    {
+      "task": "swift",
+      "reference_sha256": "fd0d7b5faa58ba297bb86c67f261332465526275d0022150926bbabdebc9678f",
+      "cycles": 74,
+      "emitted_after_first": 383,
+      "rows": 480,
+      "target_mismatches": 0,
+      "rescued": 0,
+      "outcomes": {
+        "cut_incorrect": 14,
+        "unselected_candidate": 27,
+        "outside_top16": 4,
+        "cut_correct": 6,
+        "full_block": 22,
+        "end": 1
+      },
+      "miss_ranks": {
+        "2": 17,
+        "3": 8,
+        "0": 4,
+        "11": 1,
+        "4": 1
+      },
+      "accepted": 310
+    },
+    {
+      "task": "csv",
+      "reference_sha256": "72f734fc49e7c230027ea4193012c4db8f0aa0274678748ff96f8b77f5395baa",
+      "cycles": 92,
+      "emitted_after_first": 383,
+      "rows": 498,
+      "target_mismatches": 0,
+      "rescued": 0,
+      "outcomes": {
+        "outside_top16": 5,
+        "cut_incorrect": 20,
+        "unselected_candidate": 38,
+        "cut_correct": 14,
+        "full_block": 14,
+        "end": 1
+      },
+      "miss_ranks": {
+        "0": 5,
+        "2": 22,
+        "3": 4,
+        "5": 2,
+        "9": 1,
+        "8": 1,
+        "6": 3,
+        "15": 1,
+        "12": 1,
+        "7": 1,
+        "10": 1,
+        "4": 1
+      },
+      "accepted": 292
+    }
+  ],
+  "trim": [
+    {
+      "task": "todo",
+      "reference_sha256": "67763c17f1a1ef5a3adc4ffc7b02d79127a7ce785ab39643b90c93a75d420705",
+      "cycles": 94,
+      "emitted_after_first": 383,
+      "rows": 455,
+      "target_mismatches": 4,
+      "rescued": 0,
+      "outcomes": {
+        "unselected_candidate": 36,
+        "cut_correct": 11,
+        "outside_top16": 4,
+        "cut_incorrect": 21,
+        "full_block": 21,
+        "end": 1
+      },
+      "miss_ranks": {
+        "3": 3,
+        "4": 4,
+        "7": 1,
+        "0": 4,
+        "2": 13,
+        "14": 2,
+        "6": 4,
+        "5": 3,
+        "15": 2,
+        "10": 1,
+        "8": 2,
+        "11": 1
+      },
+      "accepted": 289
+    },
+    {
+      "task": "swift",
+      "reference_sha256": "fd0d7b5faa58ba297bb86c67f261332465526275d0022150926bbabdebc9678f",
+      "cycles": 75,
+      "emitted_after_first": 383,
+      "rows": 475,
+      "target_mismatches": 2,
+      "rescued": 0,
+      "outcomes": {
+        "cut_incorrect": 12,
+        "unselected_candidate": 29,
+        "outside_top16": 3,
+        "cut_correct": 8,
+        "full_block": 22,
+        "end": 1
+      },
+      "miss_ranks": {
+        "2": 18,
+        "3": 7,
+        "0": 3,
+        "11": 1,
+        "14": 1,
+        "4": 1,
+        "5": 1
+      },
+      "accepted": 308
+    },
+    {
+      "task": "csv",
+      "reference_sha256": "72f734fc49e7c230027ea4193012c4db8f0aa0274678748ff96f8b77f5395baa",
+      "cycles": 91,
+      "emitted_after_first": 383,
+      "rows": 496,
+      "target_mismatches": 0,
+      "rescued": 0,
+      "outcomes": {
+        "outside_top16": 3,
+        "cut_incorrect": 22,
+        "unselected_candidate": 39,
+        "cut_correct": 9,
+        "full_block": 17,
+        "end": 1
+      },
+      "miss_ranks": {
+        "0": 3,
+        "2": 23,
+        "3": 3,
+        "5": 2,
+        "8": 1,
+        "6": 3,
+        "15": 1,
+        "16": 1,
+        "12": 1,
+        "4": 3,
+        "10": 1
+      },
+      "accepted": 292
+    }
+  ],
+  "tail5": [
+    {
+      "task": "todo",
+      "reference_sha256": "67763c17f1a1ef5a3adc4ffc7b02d79127a7ce785ab39643b90c93a75d420705",
+      "cycles": 100,
+      "emitted_after_first": 383,
+      "rows": 470,
+      "target_mismatches": 16,
+      "rescued": 0,
+      "outcomes": {
+        "unselected_candidate": 40,
+        "cut_correct": 13,
+        "outside_top16": 8,
+        "cut_incorrect": 23,
+        "full_block": 15,
+        "end": 1
+      },
+      "miss_ranks": {
+        "3": 9,
+        "0": 8,
+        "2": 16,
+        "5": 4,
+        "10": 1,
+        "6": 1,
+        "4": 3,
+        "8": 2,
+        "15": 1,
+        "7": 2,
+        "11": 1
+      },
+      "accepted": 283
+    },
+    {
+      "task": "swift",
+      "reference_sha256": "fd0d7b5faa58ba297bb86c67f261332465526275d0022150926bbabdebc9678f",
+      "cycles": 77,
+      "emitted_after_first": 383,
+      "rows": 477,
+      "target_mismatches": 7,
+      "rescued": 0,
+      "outcomes": {
+        "cut_incorrect": 12,
+        "unselected_candidate": 28,
+        "outside_top16": 7,
+        "full_block": 25,
+        "cut_correct": 4,
+        "end": 1
+      },
+      "miss_ranks": {
+        "5": 2,
+        "4": 2,
+        "3": 10,
+        "2": 13,
+        "0": 7,
+        "9": 1
+      },
+      "accepted": 306
+    },
+    {
+      "task": "csv",
+      "reference_sha256": "72f734fc49e7c230027ea4193012c4db8f0aa0274678748ff96f8b77f5395baa",
+      "cycles": 94,
+      "emitted_after_first": 383,
+      "rows": 512,
+      "target_mismatches": 28,
+      "rescued": 0,
+      "outcomes": {
+        "outside_top16": 5,
+        "cut_incorrect": 16,
+        "unselected_candidate": 46,
+        "cut_correct": 8,
+        "full_block": 18,
+        "end": 1
+      },
+      "miss_ranks": {
+        "0": 5,
+        "4": 6,
+        "6": 1,
+        "3": 4,
+        "2": 24,
+        "7": 3,
+        "5": 2,
+        "9": 2,
+        "10": 2,
+        "15": 1,
+        "8": 1
+      },
+      "accepted": 289
+    }
+  ]
+}

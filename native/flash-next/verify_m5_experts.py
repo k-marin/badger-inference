@@ -39,7 +39,7 @@ chain = kernel(
 )
 
 
-def check(chained=False):
+def check(chained=False, hybrid=0):
     rng = np.random.default_rng(602)
     mx.random.seed(815)
     d, i, k, g = 2560, 640, 10, 4
@@ -55,37 +55,41 @@ def check(chained=False):
     sg, su = [weights(i, d, 8, 128) for _ in range(2)]
     sd, scalar = weights(d, i, 8, 128), weights(1, d, 8, 64)
 
-    for s in range(2, 17 if chained else 9):
+    counts = set()
+    for s in range(2, 17 if chained or hybrid else 9):
         logits = np.full((s, 512), -100, dtype=np.float32)
         for t in range(s):
             ids = rng.choice(k if s in (2, 8, 16) else bank, k, replace=False)
+            if hybrid and 0 not in ids:
+                ids[0] = 0  # One guaranteed expert at every density S.
             logits[t, ids] = np.arange(k)
         ids, scores, order = route(
             inputs=[mx.array(logits)],
-            template=[("S", s), ("K", k), ("PAIR", 0), ("MOE", 2 if chained else 1)],
+            template=[("S", s), ("K", k), ("PAIR", 0), ("MOE", 2 if chained or hybrid else 1)],
             grid=(32 * s, 1, 1),
             threadgroup=(32 * s, 1, 1),
-            output_shapes=[(s, k), (s, k), (s * k + 1, 3 if chained else 2)],
+            output_shapes=[(s, k), (s, k), (s * k + 1, 3 if chained or hybrid else 2)],
             output_dtypes=[mx.uint32, mx.float32, mx.uint32],
         )
         expected = {}
         for t, row in enumerate(ids.tolist()):
             for rank, expert in enumerate(row):
                 expected[expert] = expected.get(expert, 0) | ((rank + 1) << (4 * t))
-        if chained:
+        if chained or hybrid:
             count, y, z = order[0].tolist()
             assert (count, y, z) == (1+len(expected), 1, 1)
             slots = sorted((e, lo | hi << 32) for e, lo, hi in order[1:count].tolist())
         else:
             slots = [(e, mask) for e, mask in order.tolist() if mask]
         assert sorted(expected.items()) == slots
+        counts.update(sum(bool(mask >> (4*t) & 15) for t in range(s)) for _, mask in slots)
 
         def project(x, a, b, shared, other, first):
             n = i if first else d
             groups = (s * k + 1) * (n // (16 if first else 32)) + ((s + 3) // 4 if first else 0)
             return experts(
                 inputs=[x, order, *a, *b, *shared, *other, *scalar],
-                template=[("D", d), ("I", i), ("K", k), ("S", s), ("GS", 64), ("UP", int(first))],
+                template=[("D", d), ("I", i), ("K", k), ("S", s), ("GS", 64), ("UP", int(first)), ("HYBRID", int(hybrid))],
                 grid=(groups * 128, 1, 1),
                 threadgroup=(128, 1, 1),
                 output_shapes=[(s, k + 1, n), (s,)],
@@ -122,13 +126,18 @@ def check(chained=False):
 
         for t in range(s):
             rank = t % k
-            e = int(ids[t, rank].item())
-            for slot in (rank, k):
+            for slot in (range(k + 1) if hybrid else (rank, k)):
+                e = int(ids[t, slot].item()) if slot < k else 0
 
                 def mat(v, w, shared, n):
                     if slot == k:
                         return ref(v, shared, 8, 128)
-                    return ref(v, [p[e * n : (e + 1) * n] for p in w], 4, 64)
+                    weights = [p[e * n : (e + 1) * n] for p in w]
+                    # The sparse SIMD path applies scale and bias in FP32.
+                    # Tensor tiles round dequantized weights to half first.
+                    if hybrid == 1 and sum(bool(expected[e] >> (4*t) & 15) for t in range(s)) <= 3:
+                        weights[1:] = [a.astype(mx.float32) for a in weights[1:]]
+                    return ref(v, weights, 4, 64)
 
                 a = mat(x[t], gate, sg, i)
                 b = mat(x[t], up, su, i)
@@ -153,8 +162,15 @@ def check(chained=False):
         print(f"Passed {s} rows with {len(slots)} unique experts and {s * k} routes", flush=True)
 
 
+    if hybrid:
+        assert counts == set(range(1, 17))
+        print("Validated route densities", sorted(counts))
+
+
 if __name__ == "__main__":
     if not __debug__ or not mx.metal.is_available():
         raise SystemExit("Requires Apple GPU family 10 and assertions")
     check()
     check(chained=True)
+    check(hybrid=1)
+    check(hybrid=2)

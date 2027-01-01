@@ -7,17 +7,18 @@ mkdir -p "$out"
 project=$(mktemp -d "$out/project.XXXXXXXX")
 cp ../Package.swift ../Package.resolved ../build "$project/"
 mkdir -p "$project/Sources/BadgerSwift"
-cp main.swift DFlash2.swift PrefixDisk.swift Rows.swift "$project/Sources/BadgerSwift/"
+cp main.swift DFlash2.swift PrefixDisk.swift Rows.swift TreeCost.swift "$project/Sources/BadgerSwift/"
 patch="$PWD/flash.patch"
 direct="$PWD/direct.patch"
 indirect="$PWD/indirect.patch"
+trace="$PWD/trace.patch"
 encoder="$PWD/BadgerVerification.cpp"
 cd "$project"
 xcodebuild -resolvePackageDependencies -scheme BadgerSwift -derivedDataPath "$PWD/.build-xcode"
 repo="$PWD/.build-xcode/SourcePackages/checkouts/mlx-swift-lm"
 git -C "$repo" apply --check "$patch"
 chmod u+w "$repo"/Libraries/MLXLLM/Models/Qwen4Exp{,MTP}.swift \
-  "$repo"/Libraries/MLXLMCommon/{KVCache,Models/Qwen4Exp,Models/Qwen4ExpKernels}.swift
+  "$repo"/Libraries/MLXLMCommon/{KVCache,SwitchLayers,Models/Qwen4Exp,Models/Qwen4ExpKernels}.swift
 git -C "$repo" apply "$patch"
 mlx="$PWD/.build-xcode/SourcePackages/checkouts/mlx-swift"
 git -C "$mlx" apply --check "$direct"
@@ -26,6 +27,8 @@ git -C "$mlx" apply "$direct"
 core="$mlx/Source/Cmlx/mlx"
 chmod u+w "$core/mlx/backend/metal/device.h"
 git -C "$core" apply "$indirect"
+chmod u+w "$core"/mlx/backend/metal/{device,eval,custom_kernel}.cpp
+git -C "$core" apply "$trace"
 cp "$encoder" "$mlx/Source/Cmlx/"
 ./build
 release="$PWD/.build-xcode/Build/Products/Release"

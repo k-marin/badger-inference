@@ -25,6 +25,222 @@ Add `--verify-rows auto` to use adaptive Swift verification. A Metal kernel scor
 
 For an experimental request-local scheduler, use `--verify-rows measured` with Swift DFlash2. It starts from the same timing estimates as `auto`, then fits round duration against width and adjusts confidence with observed matches up to the first rejection. Timing noise can change the selected width and generated output across runs. With Splash, use its own `--verify-rows auto` for measured costs.
 
+### Profiling GPU stages on Flash Next Q4
+
+Rebuild the worker with `./native/flash-next/build` and set `MODEL` to the Flash Next Q4 checkpoint. These tools run a 64-token Python completion twice with the same token IDs and the prefix cache disabled. The first request warms up the worker. Choose unused trace paths because the profiler preserves existing files.
+
+```sh
+draft="$HOME/.cache/badger-inference/flash-next-dflash2"
+tools=native/flash-next/tools
+traces=$(mktemp -d)
+for mode in stages timeline
+do
+    python3 "$tools/profile_worker.py" "$MODEL" "$draft" "$mode" "$traces/$mode.log" >"$traces/$mode.ids"
+    python3 "$tools/summarize_gpu.py" "$traces/$mode.log"
+done
+cmp "$traces/stages.ids" "$traces/timeline.ids"
+```
+
+The same modes are available through `BADGER_GPU_TRACE` on the native worker. Output goes to standard error. The profiler uses Metal command-buffer GPU start and end timestamps. It does not require Instruments or administrator access.
+
+* `stages` commits after each MLX primitive that dispatched work. Labels identify named custom kernels and common MLX operations. The reported intervals include all dispatches in the primitive. This mode bypasses direct command grouping and persistent scratch so that router, gate/up and down timings remain separate. It retains the selected expert arithmetic. Compare throughput with tracing off.
+* `timeline` retains ordinary command batching. `covered_ms` counts overlapping GPU intervals once. `before_submit_ms` is the uncovered time before the next buffer was submitted. `after_submit_ms` is uncovered time between submission and GPU start. These gaps can include CPU work, synchronization and other clients' GPU activity. They cannot prove device-wide idle time. `tail_ms` covers the final gap until the worker reads the winners.
+
+The summary uses the last decode, from the first draft start to the end of the last verification. The draft and verification boundaries use host timestamps, so disable draft overlap for phase attribution. For the same replay with persistent bindings, prefix the timeline command with `BADGER_PERSISTENT=1`. Compare the emitted IDs before interpreting timings.
+
+### Reducing expert work during verification
+
+To reproduce the [expert count comparison](RESULTS.md#reducing-expert-work-during-verification), rebuild the worker and add one or both environment variables to the [vector Q4 command](#vector-q4-and-draft-candidate-selection). Leave them unset for the original policy.
+
+* `BADGER_TRIM_DRAFT=1` adjusts the number of proposals using the draft confidence at each position. It allows a single proposal on low-confidence starts. It stops before a proposed stop token or the last required prediction. The preceding row already predicts that token, and the target decides whether to stop. With only one output left after prefill or a previous cycle, it skips the draft entirely. This setting keeps all ten routed experts unless you also set a smaller count. Changing block widths can change greedy output.
+* **Approximate** `BADGER_TAIL_EXPERTS=5` keeps the ten highest-scoring routed experts on the first input of each cycle and uses the best five on every subsequent input. Valid counts are 1–10, with 10 as the default. The router omits the other projections, then the combine kernel renormalizes the retained scores. Prompt prefill and the shared Q8 expert are unchanged. The target still checks every proposal. Accepted rows can change both the output and subsequent cache state. Use the default for full-model verification.
+
+Both options require single-path DFlash2 with `--verify-rows auto`. Leave tree, lookahead, overlap, lookup, fast verification and other row schedulers off. Reducing the expert count also requires resident hybrid Q4 columns without packing or interleaving. Add `BADGER_PROFILE=1` to log verification rows, unused proposals and routed selections across the 48 layers. The count excludes the shared expert. For GPU dispatch counts, see the [route profiler](#interleaved-q4-expert-weights).
+
+Run the [kernel check](verify_tail.py) with a Metal-enabled MLX Python and the patched source. It compares retained values against the full projection with the same ranks masked out. The [controller check](check_depth.py) only needs Swift and Python.
+
+```sh
+python3 native/flash-next/check_depth.py
+python3 native/flash-next/verify_tail.py --kernels "$KERNELS" --tails 1 2 3 4 5 6 7 8 9
+```
+
+### Interleaved Q4 expert weights
+
+To test the [interleaved layout](RESULTS.md#interleaved-q4-expert-weights), add `BADGER_STREAM_Q4=1` to the [vector Q4 command](#vector-q4-and-draft-candidate-selection) after rebuilding. It requires strict resident Q4 columns with `BADGER_HYBRID_MOE` set to 1, 2 or 3. Keep `BADGER_PACKED_Q4`, `BADGER_PACKED_EXACT` and `BADGER_FULLK_MOE` off. The vector and ranked draft flags are optional. Unset `BADGER_STREAM_Q4` to restore the previous layout.
+
+At startup the worker interleaves Q4 weights, scales and biases in memory. It leaves the checkpoint untouched. Both gate and up use the same table. The down projection has a separate table. The combine kernel applies the same routing probabilities to four consecutive features per thread. The worker preserves the original FP32 accumulation order and uses the existing Q8 shared expert. Short prompts read the tables directly. Large sorted prefills temporarily restore the standard weight layout one layer at a time.
+
+Use a Metal-enabled MLX Python and set `KERNELS` to the patched `Qwen4ExpKernels.swift`. The check covers the inverse mapping, prompt gathers and grouped projections with 1–16 rows. The timed sweep rotates the selected experts across a 512-expert bank.
+
+```sh
+MLX_MAX_MB_PER_BUFFER=128 MLX_MAX_OPS_PER_BUFFER=16 \
+  python3 native/flash-next/verify_fullk.py --kernels "$KERNELS" --stream --bench --trials 39
+```
+
+For a separate diagnostic run, add `BADGER_PROFILE=1 BADGER_PROFILE_ROUTES=1` to either hybrid command and capture standard error. Use direct Metal with persistent bindings, GPU plans and stage tracing disabled. The worker reads the private route table after GPU completion and logs one line of counts per layer. It records no expert IDs. Keep this diagnostic off during timing.
+
+`python3 native/flash-next/tools/summarize_gpu.py --routes worker.log` totals all multi-row records in the supplied log, including multi-row prompt work and warmups. Trim the log to the requests of interest first. The output reports distinct routed experts, issued groups and group sizes. The `cap4` count estimates how many groups a four-row cap would issue. These counts describe scheduling and cannot measure physical memory reads.
+
+### Vector Q4 and draft candidate selection
+
+Rebuild the Flash Next worker with `./native/flash-next/build`. The [M5 comparison](RESULTS.md#vector-q4-and-draft-candidate-selection) used the following configuration for vectorized expert weights and ranked draft tokens.
+
+```sh
+draft="$HOME/.cache/badger-inference/flash-next-dflash2"
+BADGER_VECTOR_Q4=1 BADGER_DRAFT_TOPK=1 \
+BADGER_HYBRID_MOE=1 BADGER_FUSED_RESIDUAL=1 \
+BADGER_TILED_HEAD=1 BADGER_WIDE_SHORTLIST=1 \
+BADGER_DIRECT_METAL=1 BADGER_COLUMN_MOE=1 BADGER_COMPACT_DELTA=1 BADGER_COMPACT_THREE=1 \
+  ./badger serve flash-next --dflash2 "$draft" --verify-rows auto \
+    --paired-experts --m5-matmul heads --draft-q8 --draft-shortlist
+```
+
+* `BADGER_VECTOR_Q4=1` requires hybrid experts. Aligned loads bring in four activations at once. For one or two routed rows the kernel scales those values by powers of two. For three it shifts the weight nibbles once and reuses the decoded values. Accumulation stays in FP32.
+* `BADGER_DRAFT_TOPK=1` uses the M5 tiled vocabulary head with automatic DFlash2 rows. It preserves FP32 scores in the draft, keeps the top 16 per 512 logits and merges sorted lists on the GPU. Equal scores prefer the lower token ID. The target retains its original precision and full vocabulary. Draft rankings and verification widths can change.
+* To test the [tree planner](TreeCost.swift), add `BADGER_COST_TREE=1 BADGER_RANK_TREE=1`. Its estimate of acceptance uses a shared slope on the log odds of a draft candidate and a separate bias for each position. Every 32 reached parents it updates those coefficients from target-confirmed choices in this request. Siblings share the probability remaining after the primary choice. This uses the existing eight-row ceiling unless explicitly overridden.
+* To test the experimental M5 tensor kernel, remove both `BADGER_HYBRID_MOE=1` and `BADGER_VECTOR_Q4=1` and add `BADGER_PACKED_Q4=1 BADGER_FULLK_MOE=1`. Leave `BADGER_PACKED_EXACT` disabled. Each SIMD group computes a complete projection tile along the input dimension and shares weights across tokens that chose the same expert. The worker repacks weights in memory at startup. Short prompts gather from the table directly, while large sorted prompt batches restore the original weight layout one layer at a time. The kernel rounds dequantized weights to FP16 before FP32 accumulation and can change greedy output.
+
+Use Metal-enabled MLX Python and the patched `Qwen4ExpKernels.swift` file to reproduce the isolated checks. The selector check reads the Swift source directly.
+
+```sh
+python3 native/flash-next/verify_draft_topk.py
+python3 native/flash-next/verify_hybrid.py --kernels "$KERNELS" --vector
+python3 native/flash-next/verify_hybrid.py --kernels "$KERNELS" --compare-vector --bench --trials 39
+python3 native/flash-next/verify_fullk.py --kernels "$KERNELS" --bench --trials 19
+```
+
+### Hybrid experts, recurrent fusion and measured tree scheduling
+
+Rebuild with `./native/flash-next/build`. The [comparison](RESULTS.md#hybrid-experts-and-measured-trees) uses the existing M5 throughput configuration with two optional kernels.
+
+```sh
+draft="$HOME/.cache/badger-inference/flash-next-dflash2"
+BADGER_HYBRID_MOE=1 BADGER_FUSED_RESIDUAL=1 \
+BADGER_PROFILE=1 BADGER_TILED_HEAD=1 BADGER_WIDE_SHORTLIST=1 \
+BADGER_DIRECT_METAL=1 BADGER_COLUMN_MOE=1 BADGER_COMPACT_DELTA=1 BADGER_COMPACT_THREE=1 \
+  ./badger serve flash-next --dflash2 "$draft" --verify-rows auto \
+    --paired-experts --m5-matmul heads --draft-q8 --draft-shortlist
+```
+
+* `BADGER_HYBRID_MOE=1` uses ordinary resident Q4 columns. Each GPU workgroup shares expert reads among the rows routed to that expert. The cap is two rows through width five and three thereafter. Singletons and remainders use smaller groups. Modes `2` and `3` pin the cap for all widths. Mode `0` keeps the original kernel. Do not combine hybrid routing with packed columns.
+* `BADGER_FUSED_RESIDUAL=1` computes FP32 sums of each eight rounded activation values in the recurrent update. The Q8 output projection uses those sums and injects into the four residual streams directly. The new projection covers three to eight rows and extends to two in cycle latency mode. Unsupported shapes use the existing paths.
+* Add `BADGER_COST_TREE=1` to the command to enable the [adaptive planner](TreeCost.swift). The launcher selects shared caches and best-first candidate scoring. The planner compares straight prefixes with up to three alternative paths. It estimates useful tokens per millisecond for each legal allocation of rows to those paths. The default ceiling is eight rows. Set `BADGER_DFLASH_TREE_ROWS` from 4 to 16 to change it. The planner can select fewer rows.
+* Timing starts with the measured M5 curve and adapts to synchronized cycles through cache commit and emission. It ignores first-use compilation for each width and path type. Only aggregate timings carry over between requests. Confidence feedback is request-local and includes the confirmed token beyond the final proposal. Greedy output may vary with verification shape. Use automatic rows, strict verification and no competing scheduler, lookup, pruning or draft lookahead.
+
+To calibrate on another machine, set `KERNELS` to the patched `MLXLMCommon/Models/Qwen4ExpKernels.swift` from the isolated build. Run with an MLX Python environment and no other GPU workload.
+
+```sh
+python3 native/flash-next/verify_hybrid.py --kernels "$KERNELS" --bench --trials 19 --csv /tmp/flash-hybrid.csv
+python3 native/flash-next/verify_fused_residual.py --kernels "$KERNELS" --bench
+```
+
+The suggested policy has the lowest sum of isolated medians across the tested shapes. Compare live requests before enabling it for a workload.
+
+### Replay a saved coding completion
+
+With your server running, save a raw capture using `python3 native/flash-next/bench.py /tmp/flash-capture 1`. Stop the server before loading a second model. Set `MODEL` to the Q4 checkpoint directory and `draft` to the DFlash2 directory. The replay tool loads the tokenizer from the checkpoint and verifies that the saved text round-trips. Use the same file and repeat index for both policies.
+
+```sh
+replay=native/flash-next/tools/replay_prefix.py
+python3 "$replay" "$MODEL" "$draft" /tmp/flash-capture.json --task all --output /tmp/straight.json
+BADGER_HYBRID_MOE=1 BADGER_FUSED_RESIDUAL=1 BADGER_COST_TREE=1 \
+BADGER_DFLASH_TREE=1 BADGER_BEST_TREE=1 BADGER_SHARED_BRANCH=1 \
+  python3 "$replay" "$MODEL" "$draft" /tmp/flash-capture.json --task all --output /tmp/tree.json
+```
+
+The raw worker requires the three tree flags explicitly. Compare `reference_sha256` per task. The diagnostic follows supplied tokens and records disagreement with the actual verifier. Rank 1 is the preferred candidate, 2–16 are alternatives, 0 indicates a top-16 miss and −1 a shortlist miss. `cut_correct` counts rounds where the planner stopped immediately before a correct top candidate. The saved diagnostics omit token IDs and text. They cannot establish generation throughput. Use live HTTP measurements for speed.
+
+### M5 vocabulary tiling and cycle latency
+
+Rebuild with `./native/flash-next/build`. For the [cycle comparison](RESULTS.md#flash-next-q4-cycle-time), the throughput configuration on the M5 Max was
+
+```sh
+BADGER_PROFILE=1 BADGER_TILED_HEAD=1 BADGER_WIDE_SHORTLIST=1 \
+BADGER_DIRECT_METAL=1 BADGER_COLUMN_MOE=1 BADGER_COMPACT_DELTA=1 \
+  ./badger serve flash-next --dflash2 "$HOME/.cache/badger-inference/flash-next-dflash2" \
+    --verify-rows auto --paired-experts --m5-matmul heads --draft-q8 --draft-shortlist
+```
+
+* `BADGER_TILED_HEAD=1` packs the Q8 vocabulary matrix once into 32-row by 64-channel tiles shared by the target and draft. The extra table occupies 644 MiB. Budget for it when selecting the resident model size. This mode requires M5 heads or full tensor multiplication and is incompatible with `BADGER_SPLIT_HEAD`.
+* To favor shorter gaps between bursts of tokens, prefix this command with `BADGER_CYCLE_MS=21`. The request starts at up to three verification rows. After each round the worker uses elapsed time through cache rollback and emission to adjust the next cap by at most one row. The controller respects the draft confidence limit, always verifies at least the anchor and one proposal, and resets for each request. It has no effect on the configured expert count. The ordinary M5 and compact kernels extend to two rows in this configuration.
+* The target is a soft average in milliseconds from 1 to 1000. A busy device can exceed it even at minimum width. Smaller blocks usually lower tokens per second and may change greedy output through different matrix reduction orders. Use strict single-path DFlash2 with automatic rows. Disable prompt lookup, tree mode, lookahead, calibration, expert budgeting, GPU plans and row tuning.
+
+Run `python3 native/flash-next/verify_tiled_head.py --bench` with Metal-capable MLX Python on M5 to check the full vocabulary, fixed and adaptive shortlists against the original M5 kernel. The check reads the kernel source from `flash.patch`.
+
+### Compact checkpoints, packed Q4 and draft coverage
+
+Rebuild with `./native/flash-next/build`. This command uses compact recurrent checkpoints starting at three rows and keeps the original Q4 weight layout. The [coding measurements](RESULTS.md#compact-checkpoints-and-packed-expert-weights) compare each change with the same prompts.
+
+```sh
+BADGER_PROFILE=1 BADGER_DIRECT_METAL=1 BADGER_COLUMN_MOE=1 \
+BADGER_COMPACT_DELTA=1 BADGER_COMPACT_THREE=1 \
+  ./badger serve flash-next --dflash2 "$HOME/.cache/badger-inference/flash-next-dflash2" \
+  --verify-rows auto --paired-experts --m5-matmul heads --draft-q8 --draft-shortlist
+```
+
+For the [latest comparison with Splash](RESULTS.md#aligned-column-reads-on-flash-next-q4), also set `BADGER_WIDE_SHORTLIST=1`. The column kernel reads sixteen Q4 weights per aligned load. The wider list can change output text and stays optional.
+
+The following experimental environment variables accept `0` or `1`. They default to off except for the three-row threshold under the conditions below.
+
+* `BADGER_COMPACT_THREE` needs `BADGER_COMPACT_DELTA=1`. At three rows the recurrent kernel records compact updates and replays the accepted prefix on a partial rejection. The Badger launcher enables this automatically with compact checkpoints, ordinary column experts, paired M5 heads and single-path automatic verification on Q4. Set `BADGER_COMPACT_THREE=0` to restore the four-row threshold. Tree mode already uses compact checkpoints. The separate `--compact-agent` option affects tool prompts and agent interactions. It is on by default for Flash Next.
+* `BADGER_WIDE_SHORTLIST` expands the draft head from 65,536 to 95,744 leading token IDs. Both fixed lists also include the final 288 IDs. The target still scores all 248,320 IDs.
+* `BADGER_ADAPTIVE_SHORTLIST` tracks the most recent 64 committed tokens, including the anchor and prompt tail. It expands the draft prefix from 65,536 to 95,744, 148,288 or the full vocabulary when those IDs occur. Combine with `BADGER_WIDE_SHORTLIST` to start at 95,744. Partial adaptive projections include the last 320 IDs. Both switches require `--draft-shortlist`. A different proposal or verification width can change greedy text through rounding.
+* `BADGER_ROUTER_REUSE` shares router weights across up to four tokens for the FP16 512-by-2,560 router. `BADGER_DRAFT_QKV` joins the five DFlash2 layers' Q, K and V projections. Committed features read only the K and V rows. Both BF16 and Q8 drafts are supported.
+* `BADGER_COLUMN_COST` starts the adaptive column scheduler at 25.5 ms plus 1.84 ms per proposed row. This is an M5 Max estimate. Measured scheduling can still learn from new timings.
+* `BADGER_PACKED_Q4` implies column-parallel experts. It requires strict DFlash2, resident grouped Flash Next Q4 weights and the same M5 settings as `BADGER_COLUMN_MOE`. The worker rearranges each routed projection in memory at startup without changing the checkpoint on disk. Each tile holds 64 output columns. Short prefills read the packed representation directly. At 2,048 routes or more, the worker temporarily restores row-major weights one layer at a time for the sorted MLX matrix kernel. The parallel reduction changes rounding.
+* `BADGER_PACKED_EXACT` requires `BADGER_PACKED_Q4=1`. It keeps the original per-lane reduction order for comparison. The name refers to those reductions. Test coverage does not establish identical output on every prompt.
+
+Run `verify_packed.py --kernels PATH` and `verify_router_reuse.py --kernels PATH` with MLX Python on Metal. Use the patched `MLXLMCommon/Models/Qwen4ExpKernels.swift` in the isolated build as `PATH`. Add `--bench` for isolated timings. `verify_m5.py` checks the draft head against full projections. `check_depth.py` covers vocabulary boundaries, expiry and scheduling without loading the model. The GPU trace summary reports median host draft, verify and total cycle times by row count, including in timeline mode.
+
+### Column-parallel experts and planned verification
+
+Rebuild the Q4 worker after pulling the patches. The following command tests the column-parallel kernel with single-path DFlash2 on an M5 Max.
+
+```sh
+BADGER_PROFILE=1 BADGER_COMPACT_DELTA=1 BADGER_COMPACT_THREE=0 BADGER_DIRECT_METAL=1 BADGER_COLUMN_MOE=1 \
+  ./badger serve flash-next --dflash2 "$HOME/.cache/badger-inference/flash-next-dflash2" \
+  --verify-rows auto --paired-experts --m5-matmul heads --draft-q8 --draft-shortlist
+```
+
+All five switches below default to off. See the [coding results](RESULTS.md#column-parallel-experts-and-planned-verification). Every experiment uses strict verification with all ten routed experts. Changing the verification shape can affect floating-point rounding and the resulting text.
+
+* `BADGER_COLUMN_MOE=1` uses two indirect projections. The GPU records the active experts, original routing slots and dispatch dimensions. Each expert gets 80 column tiles in both passes. Singletons use a specialized loop and repeated routes share Q4 loads in pairs. The gate/up pass writes activations to the plan's scratch buffer. The down pass consumes those activations before combining in the original score order. This needs M5 heads, moe or full mode. Disable chained experts and density. Check for `Badger column-parallel experts active` in the worker log. For an isolated exactness check, run `python3 native/flash-next/verify_columns.py --kernels /path/to/patched/Qwen4ExpKernels.swift --bench` with MLX.
+* `BADGER_BEST_TREE=1` needs `BADGER_DFLASH_TREE=1`. Metal scores the four most likely successors for each possible predecessor from the top 16 at seven draft positions. Swift ranks reachable edges together, so a sibling can replace a weak tail token. The tree supports a primary path and three alternative continuations branching from the primary. It learns from siblings only when their parent was reached. By default it compares expected yield across widths up to eight rows including the anchor. Set `BADGER_DFLASH_TREE_ROWS=4` through `16` for a fixed ceiling. Disable pruning and lookahead.
+* `BADGER_SHARED_BRANCH=1` needs tree verification. Forks read the same committed cache. Packed attention shares complete sparse blocks, while each suffix previews only its own partial blocks. The worker commits the selected path's KV, sparse keys, n-gram history and recurrent checkpoints. The serial attention fallback still builds private copies when required.
+* `BADGER_GPU_PLAN=1` prepares verification traces and direct Metal pipelines once on copies of the initial prompt cache. This adds first-request latency. The worker reuses scratch on the owning MLX encoder. Short n-gram lookups run as CPU stream operations with dependencies on the GPU token history. Single-path verification uses the requested maximum depth unless tuning is enabled. It submits the draft before constructing the target graph, passes GPU candidate IDs directly to the target and reads them back with the target winners. Tree planning still reads the scored candidates on the host before packing branches. Use `BADGER_DFLASH_OVERLAP=1` to queue the next draft early.
+* `BADGER_TUNE_ROWS=1` selects a width before each cycle from four through eight rows (bounded by the configured cap) and the explicit tree ceiling when larger. It scores recent useful tokens per millisecond, excludes first use, bounds timing outliers and revisits alternatives every 16 cycles. Aggregates stay with this worker. Single-path tuning requires GPU plans. Tree tuning uses the best-first selector. Timing-dependent widths can change across requests. Profile entries give width, visit count, smoothed tokens and smoothed milliseconds.
+
+Use `--verify-rows auto` for plans and tuning. Disable `BADGER_EXPERT_BUDGET`, `BADGER_DRAFT_LOOKAHEAD` and `BADGER_CALIBRATE`. For a tree with either switch, enable the best-first selector. For the combined experiment, prefix the example above with the following flags.
+
+```sh
+BADGER_DFLASH_TREE=1 BADGER_DFLASH_OVERLAP=1 BADGER_BEST_TREE=1 \
+BADGER_SHARED_BRANCH=1 BADGER_GPU_PLAN=1 BADGER_TUNE_ROWS=1
+```
+
+Run `python3 native/flash-next/check_depth.py` for deterministic scheduling tests. For model checks set `BADGER_TEST_M5=1`, `BADGER_TEST_FLASH_Q4` to the model directory, `BADGER_TEST_DFLASH2` to the draft directory and `BADGER_DFLASH_FUSED=1`, then run `python3 -m unittest discover -s tests -p test_dflash2.py`.
+
+### Limiting speculative expert work
+
+For the M5 Max Q4 worker, prefix the [single-path command](#persistent-verification-and-draft-lookahead) with `BADGER_DIRECT_METAL=1 BADGER_EXPERT_BUDGET=1`. This experiment reduces unused expert rows. Leave the budget off for throughput. See the [timings](RESULTS.md#limiting-speculative-expert-work).
+
+The controller starts with the usual adaptive depth. It drops trailing proposals when the probability of reaching them falls below the expected number of tokens that the same time could buy in later cycles. It estimates that rate from recent accepted prefixes and the existing modeled costs, resetting with each request. It keeps at least two proposals when available, honors shorter output limits and verifies every selected row with all ten experts. Changing batch widths may affect floating-point rounding and generated text.
+
+Use strict DFlash2 with `--verify-rows auto`. Disable tree verification, draft lookahead and calibration. With `BADGER_PROFILE=1`, the worker logs total verification rows including anchors and how many proposals did not survive verification. Run `python3 native/flash-next/check_depth.py` for the controller tests.
+
+### Persistent verification and draft lookahead
+
+Use the following as the single-path control. Prefix the command with the switches below for individual runs. All three default to off. See the [measurements](RESULTS.md#gpu-stages-and-verification).
+
+```sh
+BADGER_COMPACT_DELTA=1 BADGER_PROFILE=1 ./badger serve flash-next \
+  --dflash2 "$HOME/.cache/badger-inference/flash-next-dflash2" \
+  --verify-rows auto --paired-experts --m5-matmul heads --draft-q8 --draft-shortlist
+```
+
+* `BADGER_PERSISTENT=1` enables direct Metal verification and reserves a private scratch buffer per compiled plan on first use. The owning MLX encoder reuses it across calls. Other encoders use fresh scratch. The plan keeps the pipeline states, binding layout and offsets. Each dispatch binds current arrays in one Metal call and retains MLX hazard tracking. Command buffers are still submitted per evaluation. The persistent scratch increases resident memory.
+* `BADGER_DENSITY=1` uses five dispatches for the router, selection, two projections and combine. The GPU compacts routes for each distinct expert. On a single path, one to three routed tokens share SIMD weight loads. Four through eight use one live eight-row fragment of the M5 matrix tile. Nine through sixteen use both fragments. Shared Q8 experts and all packed branch experts always use matrix arithmetic to prevent sibling-dependent rounding. The worker requires strict DFlash2 and M5 heads, moe or full. Disable chained experts. Generated text can change.
+* `BADGER_DRAFT_LOOKAHEAD=1` scores up to three alternative continuations from the DFlash2 selector. It chooses the path with the largest estimated emitted tokens per millisecond, keeps the displaced primary as a possible branch and discards alternatives conditioned on an obsolete prefix. It requires adaptive rows. The target still verifies all submitted tokens. Profile output reports how often the primary changed.
+
 ### Experimental branching and overlap
 
 After rebuilding the native Q4 worker, enable either switch independently. Both default to off. See the [cycle comparison and GPU trace](RESULTS.md#fused-tree-verification).
@@ -36,13 +252,34 @@ BADGER_DFLASH_TREE=1 BADGER_DFLASH_OVERLAP=1 BADGER_COMPACT_DELTA=1 BADGER_PROFI
 ```
 
 - `BADGER_DFLASH_TREE=1` requires `auto` or `measured`. The selector ranks runner-up paths from the first three draft positions. It scores each continuation using its own predecessor and reserves a row only after its parent has one. The default probability thresholds are 0.25 for opening a branch and 0.16 for extending it. Up to 16 unique rows include the anchor, the main path and up to three suffixes. Each path has at most seven proposals. The measured scheduler excludes fork rounds from its linear width fit.
-- For a width experiment, add `BADGER_DFLASH_TREE_ROWS=16` (range 4–16). This keeps the calibrated depth but caps it to reserve at least one alternative row. When the best alternative has estimated probability of at least 0.05, the worker fills the remaining budget in descending probability order. Stop IDs, insufficient continuations and the remaining output length can leave rows unused. Omit this override for the more selective adaptive policy. Wider verification can change generated text.
+- Add `BADGER_PRUNE_TREE=1` to compare each candidate tree with the single path by expected emitted tokens per millisecond. The optional `BADGER_DFLASH_TREE_ROWS` value is then a ceiling, with no space reserved for alternatives. The scheduler can skip branching, or continue a promising alternative beyond the primary depth up to the request limit and seven proposals. The model still verifies every selected row with all ten experts. Different batch shapes can change greedy output. See the [pruning comparison](RESULTS.md#tree-pruning).
+- For a width experiment without pruning, add `BADGER_DFLASH_TREE_ROWS=16` (range 4–16). This keeps the calibrated depth but caps it to reserve at least one alternative row. When the best alternative has estimated probability of at least 0.05, the worker fills the remaining budget in descending probability order. Stop IDs, insufficient continuations and the remaining output length can leave rows unused. Omit this override for the more selective adaptive policy. Wider verification can change generated text.
 - One recurrent Metal dispatch per linear layer walks the packed tree. It saves full state at branch points and leaves, and compact updates for partial rollback. One attention dispatch per attention layer reads the shared KV prefix and only the query’s ancestors. Sparse attention uses each path’s selected key blocks. Cache updates, sparse block selection and the n-gram embedding remain path-specific. M5 vocabulary projection tiles cover all 16 rows. The eight-row M5 expert format falls back to grouped expert execution for larger trees.
 - `BADGER_DFLASH_OVERLAP=1` starts draft cache projections on a separate MLX stream when the fifth target tap is available. Only selected rows receive positions and enter the draft cache. The next proposal can run while the host commits target state and streams output. Fixed width also lets the host construct the target graph before reading proposal IDs. Adaptive width still waits for confidence. Lookup hits skip neural drafting.
 - `BADGER_PROFILE=1` reports forks, sibling selections, accepted tokens on sibling suffixes (`rescued`), early launches and peak tree width. Rescued tokens are local to a fork. A serial decoder may recover them on its next round. With overlap, host phase timings include shifted work and waits. Use total streaming time per round for comparisons.
 - `BADGER_TREE_CHECK=1` reruns every path separately from the same cache and fails on a differing target winner. Changing matrix widths can change close decisions. `BADGER_TREE_CHECK=isolated` preserves the width, replaces every off-path token and requires the path’s target winners and all five feature taps to match exactly. Both diagnostics add a target pass per path. Leave them off for timing.
 
 The [tree kernel check](verify_tree.py) reads the patched `Qwen4ExpKernels.swift` file from the MLX Swift LM checkout. Run it with an MLX-enabled Python on the Mac. It checks independent recurrent paths and checkpoints, plus FP32 reference attention before, across and beyond the 2,048-token sparse threshold. `python3 native/flash-next/check_depth.py` tests the actual Swift selection policy without model weights.
+
+### Experimental M5 verification
+
+Rebuild with `./native/flash-next/build`. The following Flash Next Q4 command enables the combined experiment. For the single-path control, keep only `BADGER_PROFILE` and `BADGER_COMPACT_DELTA` and the same command arguments.
+
+```sh
+BADGER_PROFILE=1 BADGER_COMPACT_DELTA=1 BADGER_DFLASH_TREE=1 \
+  BADGER_DFLASH_TREE_ROWS=16 BADGER_DFLASH_OVERLAP=1 BADGER_GROUP_FORK=1 \
+  BADGER_CHAIN_EXPERTS=1 BADGER_SPLIT_HEAD=1 BADGER_DEFER_PATH=1 \
+  BADGER_CALIBRATE=1 ./badger serve flash-next \
+  --dflash2 "$HOME/.cache/badger-inference/flash-next-dflash2" \
+  --verify-rows auto --paired-experts --m5-matmul heads --draft-q8 --draft-shortlist
+```
+
+The four switches below default to off. See the [measurements](RESULTS.md) before enabling them.
+
+* `BADGER_CHAIN_EXPERTS` enables direct Metal encoding. The GPU compacts the selected experts and writes the indirect grid size. One threadgroup per active expert runs both M5 matrix projections for up to 16 rows, keeping the intermediate activations in threadgroup memory. This limits parallelism and can change generated text. Check for `Badger indirect expert dispatch active` in the log.
+* `BADGER_SPLIT_HEAD` screens greedy Q8 target logits with five high bits. It recomputes full scores for every tile that could win for any row according to the error bounds. The packed copy adds about 636 MB and dense refinement can cost more than one full projection.
+* `BADGER_DEFER_PATH` delays dense KV updates and recurrent checkpoint assembly until branch selection. Other branch state still uses separate caches.
+* `BADGER_CALIBRATE` adjusts automatic primary depth using observed block times and acceptance by confidence and depth. The first timing at each width is excluded. Measurements expire when the worker exits. Branch selection still uses the existing policy.
 
 ### Direct Metal verification
 
@@ -129,6 +366,7 @@ Run `python3 native/flash-next/verify_int8.py` with MLX and NumPy to compare qua
 The following switches are independent and off by default. Add either or both to the [compact checkpoint command](#recurrent-checkpoints) or the [tree command](#experimental-branching-and-overlap).
 
 - With `--paired-experts`, `BADGER_MOE_REUSE=1` lets four tokens share the same Q8 gate and up weights for the always-active expert in blocks of eight to sixteen rows. The router finds each Q4 partner while ranking the routes. Unsorted calls, smaller blocks and the alternative contiguous layout keep their original paths.
+- `BADGER_FUSE_RECURRENT=1` combines the 6,144-to-2,560 Q8 recurrent output projection and the update of four residual streams during checkpoint and tree verification. It preserves the FP16 rounding step before the residual multiply and leaves normalization unchanged. This is opt-in for FP16 rows with affine group-64 weights, from three rows through the configured projection limit. INT8 and M5 matrix projection paths retain their separate update. To reproduce the [comparison](RESULTS.md#recurrent-projection-and-residual-update), add `BADGER_DIRECT_METAL=1` to the [single-path command](#persistent-verification-and-draft-lookahead), then toggle recurrent fusion. Check both gate layouts with `python3 native/flash-next/verify_recurrent_inject.py --kernels /path/to/patched/Qwen4ExpKernels.swift --bench` in an MLX environment.
 - `BADGER_FUSE_MIX=1` folds the scaled SiLU into the FP16 store of the Q8 hyperconnection down projection. The up projection reads the first 320 columns directly. Any four injection columns remain unmodified. The original grouped RMS normalization stays in place. The optimization applies to eligible three-to-eight-row blocks, extending to sixteen in tree mode.
 
 To check the embedded Metal kernels, point `KERNELS` at the patched `MLXLMCommon/Models/Qwen4ExpKernels.swift` in the build checkout and run the following commands with MLX on Metal.
@@ -429,6 +667,28 @@ Use the commands below for separate launches from the repository root. Stop the 
 BADGER_EXPERTS=original BADGER_PROFILE=1 ./badger serve flash-next --mtp-depth 4
 BADGER_EXPERTS=grouped BADGER_DRAFT_HEAD=shortlist BADGER_PROFILE=1 ./badger serve flash-next --mtp-depth 4
 ```
+
+### Profiling and tuning paired Q4 experts
+
+The [Metal profiler](tools/profile_experts.swift) runs the production gate/up and down kernel bodies with synthetic inputs. Set `KERNELS` to the patched `Qwen4ExpKernels.swift` in the Swift LM checkout. Run this from the repository root on a Mac with Metal.
+
+```sh
+swiftc -O native/flash-next/tools/profile_experts.swift -o /tmp/badger-profile-experts
+for rows in 4 6 8 16
+do
+    for mode in base balanced balanced base
+    do
+        /tmp/badger-profile-experts "$KERNELS" "$rows" "$mode"
+    done
+done
+```
+
+Each token routes to five common experts and five unique experts. A Metal command buffer runs eight different weight banks. The reported time per bank is the median over eleven command buffers after two warmups. The bandwidth figure counts the distinct weight, scale and bias bytes once per bank. This measures useful weight throughput. Hardware counters would be needed to measure physical memory traffic. The profiler excludes routing, attention and host scheduling.
+
+The `balanced` profile models both switches below. To measure each independently on the real Q4 worker, use the [single-path control](#experimental-m5-verification) with just one switch. Both default to off.
+
+* `BADGER_BALANCE_PAIRS=1` with `--paired-experts` divides paired Q4 gate and up rows between the leader and its otherwise idle follower. Each SIMD group computes a single output row for both destinations. Unpaired groups still compute two rows. Explicit contiguous routing or four-token reuse takes precedence.
+* `BADGER_NARROW_DOWN=1` assigns four output features per down-projection threadgroup at widths 2–8, doubling the group count. Other widths retain eight features per group. This affects the fused down path. The separate M5 expert kernels use their own layouts.
 
 ### Check the Metal router
 
