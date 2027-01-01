@@ -158,6 +158,9 @@ class Attention(nn.Module):
         self.rope = nn.RoPE(self.hd, traditional=False, base=th) if th else None
 
     def __call__(self, x, mask, cache=None):
+        fork = None
+        if isinstance(mask, tuple):
+            mask, fork = mask
         B, L, _ = x.shape
         q = self.q_proj(x).reshape(B, L, self.nh, self.hd).transpose(0, 2, 1, 3)
         k = self.k_proj(x).reshape(B, L, self.nkv, self.hd).transpose(0, 2, 1, 3)
@@ -166,8 +169,12 @@ class Attention(nn.Module):
         k = self.qk_norm(k)
         off = cache.offset if cache is not None else 0
         if self.rope is not None:
-            q = self.rope(q, offset=off)
-            k = self.rope(k, offset=off)
+            def rotate(a):
+                if fork is None:
+                    return self.rope(a, offset=off)
+                return mx.concatenate([self.rope(a[:, :, :fork], offset=off),
+                                       self.rope(a[:, :, fork:], offset=off + 1)], axis=2)
+            q, k = rotate(q), rotate(k)
         if cache is not None:
             k, v = cache.update_and_fetch(k, v)
         if self.window and off >= self.window:
@@ -217,8 +224,11 @@ class MoE(nn.Module):
         elif idx.size <= 56 and getattr(op, "slots", None) and op.store.pipeline:
             mx.async_eval(idx)
         h = self.pre_expert_norm(self.pre_expert_proj(x))
+        if ahead is not None and op.slots.ahead.early:
+            # Use a second private slab while this layer's reads are still pending.
+            op.slots.ahead.submit(target, np.asarray(scores).reshape(-1))
         y = self.post_expert_norm(self.switch_mlp(h, idx))
-        if ahead is not None:
+        if ahead is not None and not op.slots.ahead.early:
             op.slots.ahead.submit(target, np.asarray(scores).reshape(-1))
         y = (y.astype(mx.float32) * tw[..., None]).sum(axis=-2).astype(h.dtype)
         return self.post_expert_proj(y)
@@ -318,6 +328,19 @@ def _mask(L, off, window):
     return ok & (q - k < window) if window else ok
 
 
+def branch_mask(length, off, window, fork):
+    """Both suffixes see the prefix and anchor, but never the sibling path."""
+    rows = mx.arange(length)[:, None]
+    cols = mx.arange(off + length)[None] - off
+    alt = rows >= fork
+    visible = (cols <= rows) & (~alt | (cols < 1) | (cols >= fork))
+    if window:
+        pos = mx.where(alt, rows - fork + 1, rows)
+        key = mx.where(cols >= fork, cols - fork + 1, cols)
+        visible = visible & (pos - key < window)
+    return visible
+
+
 class TextModel(nn.Module):
     def __init__(self, a):
         super().__init__()
@@ -327,7 +350,7 @@ class TextModel(nn.Module):
         self.layers = [Layer(a, i) for i in range(a.num_hidden_layers)]
         self.norm = ScaledNorm(a.hidden_size, a.rms_norm_eps)
 
-    def __call__(self, inputs, cache=None, input_embeddings=None):
+    def __call__(self, inputs, cache=None, input_embeddings=None, fork=None):
         h = (
             input_embeddings
             if input_embeddings is not None
@@ -355,8 +378,14 @@ class TextModel(nn.Module):
             if L > 1
             else None
         )
+        if fork is not None:
+            win = self.args.sliding_window
+            mfull = (branch_mask(L, off, None, fork), fork)
+            mloc = (branch_mask(L, min(off, win - 1), win, fork), fork)
         slots = getattr(getattr(self.layers[0].mlp, "switch_mlp", None), "slots", None)
-        ahead = slots.ahead if slots and L == 1 and h.shape[0] == 1 else None
+        ahead = slots.ahead if slots and h.shape[0] == 1 and (
+            L == 1 or (L <= 7 and slots.ahead and slots.ahead.width > 1)
+        ) else None
         try:
             for i, (lay, c) in enumerate(zip(self.layers, cache)):
                 following = self.layers[i+1] if ahead and i+1 < len(self.layers) else None
@@ -376,18 +405,20 @@ class Model(nn.Module):
         if not args.tie_word_embeddings:
             self.lm_head = nn.Linear(args.hidden_size, args.vocab_size, bias=False)
 
-    def __call__(self, inputs, cache=None, input_embeddings=None, verify=False):
+    def __call__(self, inputs, cache=None, input_embeddings=None, verify=False, fork=None):
+        if fork is not None and (not verify or not 1 < fork < inputs.shape[1] <= 7):
+            raise ValueError("Invalid Muse branch")
         page = getattr(self.layers[0].mlp, "switch_mlp", None)
         if verify and getattr(page, "slots", None):
             if inputs.shape[1] > 7:
                 raise ValueError("Verification block is too wide")
             page.store.verifying = True
             try:
-                h = self.model(inputs, cache, input_embeddings)
+                h = self.model(inputs, cache, input_embeddings, fork=fork)
             finally:
                 page.store.verifying = False
         else:
-            h = self.model(inputs, cache, input_embeddings)
+            h = self.model(inputs, cache, input_embeddings, fork=fork)
         if not verify:
             h = h[:, -1:, :]
         lg = (

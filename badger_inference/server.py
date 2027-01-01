@@ -325,7 +325,8 @@ class Prefix:
 prefix = Prefix()
 
 
-def generate(ids, limit, recipients=("user",), tools=None, lookup=0, pattern=0, file_path="", mtp_depth=None, bundle=(), agent=False):
+def generate(ids, limit, recipients=("user",), tools=None, lookup=0, pattern=0,
+             file_path="", mtp_depth=None, bundle=(), agent=False, verify_rows=None):
     if store.family == "inkling_mm_model":
         yield from model.generate(ids, limit, tools or {}, recipients, meter)
         return
@@ -353,6 +354,9 @@ def generate(ids, limit, recipients=("user",), tools=None, lookup=0, pattern=0, 
     # Detect Flash Next XML even in chats with no tools. Never leak a
     # fabricated workspace operation as a successful text response.
     native = store.family == "qwen4_exp" or (store.family == "qwen3_next" and bool(tools))
+    file_tools = {name for name, _, _ in protocol.creation_schemas(tools)} if (
+        store.family == "deepseek_v41" and agent and tools
+    ) else set()
     required = native and recipients == ("required",)
     pending = required
     reasoning = store.family == "qwen4_exp" and getattr(store, "reasoning_effort", None) and not required
@@ -384,7 +388,8 @@ def generate(ids, limit, recipients=("user",), tools=None, lookup=0, pattern=0, 
                 from .adapters.deepseek_dspark import Draft
 
                 scores, taps = prefix.start(ids, capture=True)
-                neural = Draft(mx, model, taps, len(prefix.ids), mtp_depth)
+                measured = getattr(store, "measured_rows", False) and verify_rows != "auto"
+                neural = Draft(mx, model, taps, len(prefix.ids), mtp_depth, measured=measured)
                 neural.predict = getattr(ahead, "begin", None)
                 store.budget.phase = "generating"
             else:
@@ -429,12 +434,20 @@ def generate(ids, limit, recipients=("user",), tools=None, lookup=0, pattern=0, 
                 scores = prefix.feed(tokens(lead))
             if tools:
                 log("Muse recipient", target)
-            if getattr(store, "draft", 0) and target == "user":
+            if getattr(store, "draft", 0) and (
+                target == "user" or os.getenv("BADGER_MUSE_TOOL_DRAFT", "1") == "1"
+            ):
+                from .muse_draft import frame_proposals
                 from .muse_draft import tokens as draft_tokens
 
+                frames = None
+                if (target != "user" and not file_path and tools and
+                        os.getenv("BADGER_MUSE_FRAMES") == "1"):
+                    frames = frame_proposals(tools[target]["parameters"], tokens)
                 store.tracking = track
                 stream = draft_tokens(
-                    model, prefix, scores, stops, limit, store.draft, log if profile else None
+                    model, prefix, scores, stops, limit, store.draft, log if profile else None,
+                    neural=getattr(store, "glimmer", None), frames=frames,
                 )
         # V4 chat prompts already close thinking. Feeding either delimiter
         # back into the model can restart a preamble indefinitely.
@@ -500,11 +513,7 @@ def generate(ids, limit, recipients=("user",), tools=None, lookup=0, pattern=0, 
                 if pending and not tools:
                     raise qwen.InvalidCall("No functions available")
                 if pending and qwen.CLOSE in call:
-                    try:
-                        parsed = qwen.parse(call.split(qwen.CLOSE, 1)[0], tools)
-                    except ValueError as exc:
-                        raise qwen.InvalidCall(str(exc)) from exc
-                    yield parsed
+                    yield qwen.parse(call.split(qwen.CLOSE, 1)[0], tools)
                     return
                 text = visible
             if file_path:
@@ -528,6 +537,15 @@ def generate(ids, limit, recipients=("user",), tools=None, lookup=0, pattern=0, 
             elif not text.endswith("\ufffd") and text.startswith(emitted):
                 yield text[len(emitted) :]
                 emitted = text
+                # Only constrain the outer delimiter. The model must supply the entire
+                # invocation, and dsml.response still validates it before dispatch.
+                if file_tools:
+                    suffix = dsml.file_boundary(text, file_tools)
+                    if suffix:
+                        end = tokens(suffix)
+                        if len(end) <= limit - step - 1:
+                            forced = end[::-1]
+                            file_tools.clear()
                 if bundle and "```" in text[-8:]:
                     from .adapters.deepseek_text import complete
 
@@ -560,10 +578,10 @@ def generate(ids, limit, recipients=("user",), tools=None, lookup=0, pattern=0, 
             log(f"{label} profile | first {first[0]-started:.3f}s | {n} after first "
                 f"in {dt:.4f}s | {n/dt if dt else 0:.2f} t/s | {reads} reads | {hits} hits")
             if costs and n > 0:
-                bank, route, *phases = costs
+                bank, route_time, *phases = costs
                 log(f"V4.1 experts | {reads/n:.2f} misses/token | "
                     f"{1000*bank/n:.2f} ms/token in bank | "
-                    f"{1000*(route-bank)/n:.2f} ms/token in route outside bank")
+                    f"{1000*(route_time-bank)/n:.2f} ms/token in route outside bank")
                 if phases:
                     reserve, fence, launch, read, groups, rows = phases
                     log(f"V4.1 split | {rows} rows in {groups} groups | ms/token "
@@ -645,12 +663,13 @@ def chat_response(body, ids, limit, recipients, tools, compact=False):
         yield from generate(ids, limit, recipients, tools)
         return
     if store.family == "deepseek_v41":
-        pieces = generate(ids, limit, lookup=body.get("badger_lookup", 0),
-                          mtp_depth=body.get("badger_mtp_depth"))
+        pieces = generate(ids, limit, tools=tools, agent=compact and recipients == ("auto",),
+                          lookup=body.get("badger_lookup", 0),
+                          mtp_depth=body.get("badger_mtp_depth"), verify_rows=body.get("badger_verify_rows"))
         try:
             yield from dsml.response(
                 pieces, tools, required=recipients == ("required",),
-                parallel=body.get("parallel_tool_calls") is not False,
+                parallel=body.get("parallel_tool_calls") is not False, limit=limit, log=log,
             )
         finally:
             pieces.close()
@@ -663,10 +682,9 @@ def chat_response(body, ids, limit, recipients, tools, compact=False):
         recipients = ["create"]
         log("Muse explicit file list, requesting next file")
     # A client retry would replay the same greedy output. Retry locally with
-    # explicit tool guidance. Flash thinking may emit a status sentence
-    # before an invalid XML call. Never replay a dispatched tool.
-    retry_after_status = (store.family == "qwen4_exp" and bool(tools)
-                          and bool(getattr(store, "reasoning_effort", None)))
+    # explicit tool guidance. Flash can stream progress before the XML
+    # even with thinking off. Only a dispatched tool may have side effects.
+    retry_after_status = store.family == "qwen4_exp" and bool(tools)
     dispatched = False
     sent = False
     guarded = compact and bool(tools) and store.family in qwen.FAMILIES and recipients == ("auto",)
@@ -713,8 +731,9 @@ def chat_response(body, ids, limit, recipients, tools, compact=False):
                 raise
             withheld = isinstance(exc, (qwen.RepeatedCall, qwen.PrematureCheck))
             if not attempt and not dispatched and (not sent or retry_after_status or withheld):
-                revised, recipients, tools = prepare(body, compact, retry=exc if withheld else True)
+                revised, recipients, tools = prepare(body, compact, retry=exc)
                 if len(revised) <= INPUT:
+                    log("Retrying undelivered tool call once")
                     ids = revised
                     if sent:
                         yield "\n\n"
@@ -730,6 +749,10 @@ def chat_response(body, ids, limit, recipients, tools, compact=False):
                     "\n\nNo tools were available. No command ran and no file was changed. "
                     "Ask for the code in chat or start a new Agent chat with tools enabled."
                 )
+                return
+            if isinstance(exc, qwen.InvalidArguments):
+                yield (f"\n\nThe arguments for `{exc.tool}` failed validation. "
+                       "That call was not sent to the editor.")
                 return
             yield (
                 "\n\nI couldn't produce a valid call for the tools available in this chat. "
@@ -782,7 +805,7 @@ def prepare(body, compact=False, *, retry=False):
             effort=getattr(store, "reasoning_effort", None),
         )
     if store.family == "muse_spark":
-        text, recipients, tools = protocol.prompt(body)
+        text, recipients, tools = protocol.prompt(body, compact=compact)
         return [200000] + tokens(text), recipients, tools
     if body.get("tools") and body.get("tool_choice") != "none":
         if store.family == "deepseek_v4":
@@ -942,12 +965,18 @@ class Handler(BaseHTTPRequestHandler):
             body = json.loads(self.rfile.read(size))
             if body["model"] != NAME:
                 raise ValueError("Unknown model")
+            if "badger_verify_rows" in body and store.family != "deepseek_v41":
+                raise ValueError("badger_verify_rows requires DeepSeek V4.1")
             lookup = body.setdefault("badger_lookup", self.server.lookup)
             if store.family == "deepseek_v41":
                 ceiling = getattr(store, "mtp_depth", 0)
                 depth = body.get("badger_mtp_depth", ceiling)
                 if type(depth) is not int or not 0 <= depth <= ceiling:
                     raise ValueError(f"DeepSeek badger_mtp_depth must be 0..{ceiling}")
+                if "badger_verify_rows" in body and body["badger_verify_rows"] != "auto":
+                    if (body["badger_verify_rows"] != "measured" or not depth
+                            or not getattr(store, "measured_rows", False)):
+                        raise ValueError("Measured rows need --verify-rows measured and active DSpark")
                 if type(lookup) is not int or not 0 <= lookup <= self.server.lookup:
                     raise ValueError(f"DeepSeek badger_lookup must be 0..{self.server.lookup}")
             elif type(lookup) is not int or not 0 <= lookup <= 256 or (lookup and worker is None):
@@ -1133,6 +1162,10 @@ def start(
                     raise ValueError("Flash Next needs a dedicated thinking terminator")
                 log("Flash Next thinking enabled", store.reasoning_effort)
     if prompt is None:
+        ready_file = os.getenv("BADGER_MANAGER_READY")
+        if ready_file:
+            p = dict(p, port=0)
+            key = os.environ.pop("BADGER_MANAGER_KEY")
         auth = ("Bearer " + key).encode()
         concurrency = getattr(store, "concurrency", 1)
         batched = concurrency > 1 or plan.mode == "flash-mlx"
@@ -1160,6 +1193,8 @@ def start(
     elif store.family == "deepseek_v41":
         from .adapters import deepseek_v41
 
+        if getattr(store, "measured_rows", False):
+            log("V4.1 DSpark measured verification enabled")
         store.cache_system = os.getenv(
             "BADGER_DEEPSEEK_SYSTEM_CACHE", "1" if compact else "0"
         ) == "1"
@@ -1234,7 +1269,13 @@ def start(
 
         print(register(alias, p, store.adapter.tools, family=store.family))
     meter = SpeedMeter(alias)
-    log(f"Badger ready: http://127.0.0.1:{p['port']}/v1   model={alias}")
+    if ready_file:
+        from pathlib import Path
+
+        from .config import save
+
+        save(Path(ready_file), dict(port=server.server_port, model=alias, pid=os.getpid()))
+    log(f"Badger ready: http://127.0.0.1:{server.server_port}/v1   model={alias}")
     try:
         if batched:
             server.run_batches(store.scheduler)

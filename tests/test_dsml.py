@@ -1,6 +1,7 @@
 """Exercise V4.1 editor framing without loading a checkpoint or executing any tool."""
 
 import json
+import os
 import sys
 import unittest
 from types import SimpleNamespace
@@ -74,15 +75,26 @@ class TestDSML(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "Unmatched"):
             dsml.prepare(self.chat, self.body)
 
+    @patch.dict("os.environ", BADGER_DEEPSEEK_WEB="0")
     def test_compact_keeps_schema_and_client_instructions(self):
         self.body["messages"].insert(0, dict(role="system", content="Keep every file"))
         _, _, tools = dsml.prepare(self.chat, self.body, compact=True)
         messages = self.chat.apply_chat_template.call_args.args[0]
         self.assertIn("readable code", messages[2]["content"])
+        self.assertIn("one complete file per response", messages[2]["content"])
         self.assertEqual([messages[1], messages[3]], self.body["messages"])
         self.assertEqual(tools["create"]["parameters"], TOOL["parameters"])
         dsml.prepare(self.chat, self.body)
         self.assertNotIn("readable code", self.chat.apply_chat_template.call_args.args[0][0]["content"])
+
+    def test_file_boundary_needs_a_complete_first_invocation(self):
+        first = "Creating.\n\n" + dsml.OPEN + "\n" + BLOCK
+        self.assertEqual(dsml.file_boundary(first, TOOLS), "\n" + dsml.CLOSE)
+        self.assertEqual(dsml.file_boundary(first + "\n", TOOLS), dsml.CLOSE)
+        for text in (first[:-1], first.replace('name="create"', 'name="view"'),
+                     "```xml\n" + first, first + "\n" + BLOCK, first + "\n<",
+                     first.replace("</｜DSML｜ parameter>", "")):
+            self.assertEqual(dsml.file_boundary(text, TOOLS), "")
 
     def test_system_boundary(self):
         prefix = [3] * 4096
@@ -133,6 +145,14 @@ class TestDSML(unittest.TestCase):
         with self.assertRaises(dsml.InvalidCall):
             list(dsml.response([BLOCK, None], TOOLS, required=True))
 
+    def test_output_limit_is_distinct_from_invalid_syntax(self):
+        log = Mock()
+        text = "".join(dsml.response([dsml.OPEN, BLOCK[:-20], None], TOOLS, limit=12288, log=log))
+        self.assertIn("output limit of 12,288 tokens", text)
+        self.assertIn("No call", text)
+        self.assertNotIn(ARGS["path"], text + str(log.call_args))
+        self.assertNotIn("output limit", "".join(dsml.response([dsml.OPEN, BLOCK[:-20]], TOOLS)))
+
     def test_parser_contract(self):
         # Isolate the vendor import, which normally also initializes the GPU.
         parser = Mock(return_value=[CALL])
@@ -160,6 +180,60 @@ class TestDSML(unittest.TestCase):
                 dsml.parse(BLOCK, TOOLS, parallel=False)
             first, second = dsml.parse(BLOCK, TOOLS)
             self.assertNotEqual(first["id"], second["id"])
+
+
+class FileDecoding(unittest.TestCase):
+    def setUp(self):
+        try:
+            from badger_inference import server
+        except ModuleNotFoundError as exc:
+            if exc.name not in ("mlx", "mlx_lm"):
+                raise
+            self.skipTest("requires MLX runtime")
+        self.server = server
+        store = SimpleNamespace(family="deepseek_v41", reads=0, hits=0,
+                                budget=SimpleNamespace(mode="resident", tick=Mock(), live=True))
+        worker = Mock()
+        worker.proc.pid = os.getpid()
+        self.consumed = []
+        self.first = "Creating.\n\n" + dsml.OPEN + "\n" + BLOCK
+
+        def stream(*args, **kwargs):
+            for char in self.first + "\n" + BLOCK + "\n" + dsml.CLOSE:
+                self.consumed.append(char)
+                yield ord(char)
+
+        worker.tokens.side_effect = stream
+        tok = Mock()
+        tok.decode.side_effect = lambda ids, **kw: "".join(map(chr, ids))
+        tok.encode.side_effect = lambda text, **kw: SimpleNamespace(ids=list(map(ord, text)))
+        self.parser = Mock(return_value=[CALL])
+        module = SimpleNamespace(parse_tool_call=self.parser)
+        self.enterContext(patch.dict(sys.modules, {"omlx.patches.deepseek_v41.tool_parser": module}))
+        self.enterContext(patch.multiple(server, store=store, worker=worker, tok=tok, meter=None,
+                                         stops={0}, log=Mock(), create=True))
+
+    def decode(self, compact=True, limit=1024):
+        return list(self.server.chat_response({}, [1], limit, ("auto",), TOOLS, compact))
+
+    def test_compact_finishes_first_file_before_sampling_second(self):
+        output = self.decode(limit=len(self.first + "\n" + dsml.CLOSE))
+        self.assertEqual("".join(self.consumed), self.first)
+        self.assertEqual(self.parser.call_args.args[0].strip(), BLOCK)
+        self.assertEqual("".join(output[:-1]), "Creating.\n\n")
+        self.assertEqual(json.loads(output[-1]["function"]["arguments"]), ARGS)
+
+    def test_no_dispatch_on_invalid_arguments_or_short_budget(self):
+        self.assertIn("output limit", "".join(self.decode(limit=len(self.first) + 1)))
+        self.parser.assert_not_called()
+        self.parser.return_value = [dict(CALL, arguments="{}")]
+        self.assertIn("Invalid tool request", "".join(self.decode()))
+
+    def test_standard_keeps_parallel_calls(self):
+        self.parser.return_value = [CALL, CALL]
+        output = self.decode(compact=False)
+        self.assertEqual(self.parser.call_args.args[0].strip(), BLOCK + "\n" + BLOCK)
+        self.assertEqual(sum(isinstance(x, dict) for x in output), 2)
 
 
 @patch.dict("os.environ", BADGER_DEEPSEEK_WEB="1", BADGER_DEEPSEEK_VERIFY_GUIDE="1")

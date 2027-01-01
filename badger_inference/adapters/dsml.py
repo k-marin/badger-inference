@@ -8,12 +8,17 @@ from . import protocol
 
 OPEN = "<｜DSML｜ calls>"
 CLOSE = "</｜DSML｜ calls>"
+_INVOKE_END = "</｜DSML｜ invoke>"
 # Tags copied from a shell transcript are never executable instructions.
 _UNSUPPORTED = ("<bash>", "<tool_call>", "<function=", "<｜DSML｜ invoke")
 _FRAME = re.compile(r"(?m)^[ \t]*(" + "|".join(map(re.escape, (OPEN, *_UNSUPPORTED))) + ")")
 
 
 class InvalidCall(ValueError):
+    pass
+
+
+class TruncatedCall(InvalidCall):
     pass
 
 
@@ -149,15 +154,15 @@ def prepare(chat, body, *, compact=False):
             first = next((i for i, msg in enumerate(messages) if msg["role"] != "system"),
                          len(messages))
             hint = protocol.COMPACT_GUIDANCE
-            if "create" in tools:
-                hint += " For authorized new files at known paths, use create with absolute paths."
-            if focused:
+            if any(protocol.creation_schemas(tools)):
                 hint += (
-                    " Keep requested files separate. Call exactly ONE create per response."
-                    " End the DSML calls block immediately after that file. Wait for the editor"
-                    " result before continuing. Avoid repeating successful writes."
-                    " Check actual results against independent expected values when verifying."
+                    " For authorized new files, use the file creation tool with an absolute path."
+                    " Create one complete file per response. Close the DSML calls block immediately"
+                    " after that file. Wait for the editor result, then continue with the remaining"
+                    " files. Do not repeat successful writes."
                 )
+            if focused:
+                hint += " Check actual results against independent expected values when verifying."
             messages.insert(first, dict(role="system", content=hint))
     elif any(m["role"] == "system" for m in messages):
         guide = (
@@ -187,6 +192,21 @@ def split(text):
     return text, None
 
 
+def file_boundary(text, names):
+    """Constrain the next decoder tokens only after a complete first file invocation."""
+    if not text.endswith((_INVOKE_END, _INVOKE_END + "\n")):
+        return ""
+    _, block = split(text)
+    if not block or not any(block.lstrip().startswith(f'<｜DSML｜ invoke name="{name}">\n')
+                            for name in names):
+        return ""
+    if block.count("<｜DSML｜ invoke") != 1 or block.count(_INVOKE_END) != 1:
+        return ""
+    if not block.rstrip().endswith("</｜DSML｜ parameter>\n" + _INVOKE_END):
+        return ""
+    return CLOSE if text.endswith("\n") else "\n" + CLOSE
+
+
 def parse(block, tools, *, parallel=True):
     """Validate the entire native block before exposing even the first call."""
     if not tools:
@@ -209,7 +229,7 @@ def parse(block, tools, *, parallel=True):
         raise InvalidCall("Invalid DeepSeek function or arguments") from exc
 
 
-def response(pieces, tools, *, required=False, parallel=True):
+def response(pieces, tools, *, required=False, parallel=True, limit=None, log=None):
     """Turn streamed text deltas into text or validated OpenAI calls."""
     pending = "" if required else None
     buffered = ""
@@ -218,7 +238,7 @@ def response(pieces, tools, *, required=False, parallel=True):
         for piece in pieces:
             if piece is None:
                 if pending is not None:
-                    raise InvalidCall("Truncated DSML")
+                    raise TruncatedCall("Output limit reached inside a tool request")
                 yield None
                 return
             if pending is None:
@@ -241,10 +261,16 @@ def response(pieces, tools, *, required=False, parallel=True):
             raise InvalidCall("Incomplete DSML")
         if sent < len(buffered):
             yield buffered[sent:]
-    except InvalidCall:
+    except InvalidCall as error:
+        if log:
+            log("Rejected DeepSeek tool response", str(error))
         if required:
             raise
-        if tools:
+        if tools and isinstance(error, TruncatedCall):
+            cap = f" of {limit:,} tokens" if limit is not None else ""
+            yield (f"\n\nDeepSeek reached the output limit{cap} before finishing the tool request. "
+                   "No call from this response was sent to the editor. Try a smaller file or edit.")
+        elif tools:
             yield "\n\nInvalid tool request. The editor did not run that call."
         else:
             yield "\n\nNo tools were available. Use Agent mode to make workspace changes."

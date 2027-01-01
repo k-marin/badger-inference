@@ -56,6 +56,8 @@ def report(alias):
                     ),
                 )
                 print("Mode", info.get("mode", "hybrid"))
+                if info.get("preset"):
+                    print("Preset", info["preset"])
                 if info.get("mode") == "flash-ssd":
                     print(f"Flash Next MLX | {info['slots']}/512 slots per layer | "
                           f"ANE lookahead {info['gap']} | draft {info['draft']} | "

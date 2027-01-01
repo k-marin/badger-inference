@@ -14,6 +14,7 @@ _CODE_SLOTS = (
     69, 84, 71, 100, 93, 82, 83, 108, 95, 116,
     109, 123, 116, 117, 129, 123, 144, 170, 162, 169,
 )
+MAX_FIT_ROWS = 8
 
 
 def capacities(average):
@@ -28,7 +29,7 @@ def fit_average(average, row_bytes, active, budget):
     step = row_bytes * 40
     if active <= 0 or step <= 0 or budget <= active:
         return average
-    return average + min(8, max(0, 128 - average), (budget - active) // step)
+    return average + min(MAX_FIT_ROWS, max(0, 128 - average), (budget - active) // step)
 
 
 @contextmanager
@@ -102,16 +103,17 @@ def tune(mx, model, budget=0):
     average = banks[0].capacity
     # A resident draft head costs about eleven rows per bank at 110 GB.
     lower = 90 if getattr(getattr(model, "_config", None), "preserve_mtp", False) else 96
-    eligible = lower <= average <= 128
-    if eligible and os.getenv("BADGER_DEEPSEEK_BALANCE", "0") == "1":
+    balance = os.getenv("BADGER_DEEPSEEK_BALANCE", "0") == "1"
+    # The vendor estimate can fall just below the supported range even
+    # when the measured allocation leaves room for a balanced layout.
+    if balance and lower - MAX_FIT_ROWS <= average <= 128:
         mx.synchronize()
         if budget and os.getenv("BADGER_DEEPSEEK_FIT", "0") == "1":
-            # The vendor's initial estimate includes a proportional allowance.
-            # Recheck the measured footprint with the full reserve still held.
             average = fit_average(average, banks[0].expert_bytes, mx.get_active_memory(), budget)
-        for bank, size in sorted(zip(banks, capacities(average)),
-                                 key=lambda pair: pair[1] - average):
-            if size != average:
+    eligible = lower <= average <= 128
+    if eligible and balance:
+        for bank, size in sorted(zip(banks, capacities(average)), key=lambda pair: pair[1]):
+            if size != bank.capacity:
                 bank._resize(size)
     if os.getenv("BADGER_DEEPSEEK_HOT", "1") == "1":
         retain = os.getenv("BADGER_DEEPSEEK_RETAIN", "1" if eligible else "0") == "1"
@@ -248,6 +250,11 @@ def keep_expansion(mx, store, length):
     if (sum(b.capacity for b in banks) <= sum(initial)
             or mx.get_active_memory() + reserve > limit):
         return False
+    # A short follow-up can arrive before the first 32 verification groups.
+    # Reuse capacity even for partially filled banks. protect_decode still
+    # decides independently whether each bank has useful scores to preserve.
+    if length <= 128:
+        return all(not b._ahead for b in banks)
     return all(b._badger_verified >= 32 and b._uses and not b._ahead
                and len(b.slot_of) >= n - 1 for b, n in zip(banks, initial))
 

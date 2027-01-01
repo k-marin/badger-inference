@@ -1,6 +1,7 @@
 """Shared expert paging for stacked, affine MLX SwitchGLU weights."""
 
 import importlib
+import os
 import sys
 import time
 from collections import OrderedDict
@@ -228,7 +229,11 @@ class Page:
 
     def __call__(self, x, idx):
         op, local = self.prepare(idx)
-        if self.paired and idx.shape == (1, 1, 8) and x.shape == (1, 1, 4096):
+        if (self.paired and getattr(self.store, "muse_m5", False)
+                and getattr(self.store, "verifying", False) and 2 <= idx.shape[1] <= 7):
+            from .adapters.muse_metal import grouped
+            y = grouped(op, x, local)
+        elif self.paired and idx.shape == (1, 1, 8) and x.shape == (1, 1, 4096):
             from .adapters.muse_metal import project
             up, gate = project(op, x, local)
             y = op.down_proj(op.activation(up, gate), local).squeeze(-2)
@@ -275,9 +280,16 @@ def metal_rows(store, *, probe=False):
     if store.reader and probe and hasattr(store, "policy"):
         tune_io(store, store.reader, log)
     if store.reader and policy.prefetch:
-        store.ahead = Lookahead(pool, store.reader)
+        width = int(os.getenv("BADGER_MUSE_PREFETCH_ROWS", "1")) if store.family == "muse_spark" else 1
+        store.ahead = Lookahead(pool, store.reader, width)
     store.gather = policy.gather
     store.paired = policy.paired
+    if store.paired and os.getenv("BADGER_MUSE_M5") == "1":
+        if ("M5" not in mx.device_info()["device_name"] or
+                not all(store.quant(p + "down_proj") == dict(group_size=64, bits=2)
+                        for p in store.prefixes)):
+            raise ValueError("Grouped Muse tensors require M5 and uniform affine Q2")
+        store.muse_m5 = True
     store.pipeline = policy.pipeline
     store.adaptive = policy.adaptive
     store.frequent = policy.frequency
@@ -415,6 +427,11 @@ def load(store, alias, plan, live):
         mx.set_wired_limit(limit)
         log(f"Metal row cache, wired limit {limit / 1e9:.2f} GB")
     count, _, _, row = next(iter(store.layouts.values()))
+    if store.family == "muse_spark" and os.getenv("BADGER_MUSE_GLIMMER"):
+        from .muse_neural import load as load_glimmer
+        if not store.draft or gb < 80:
+            raise ValueError("Glimmer needs Muse drafting and at least an 80 GB target")
+        store.glimmer = load_glimmer(os.environ["BADGER_MUSE_GLIMMER"], store.root, log)
     store.budget = Budget(alias, gb, row, count, store.base, live)
     store.budget.metal_rows = store.metal_rows
     store.budget.top_k = store.top_k

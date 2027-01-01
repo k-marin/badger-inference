@@ -262,6 +262,96 @@ let initialHit = estimate(5100,0)
 for _ in 0..<32 { learnedOdds.observe(lattice, winners: [999,112,113][...]) }
 precondition(learnedOdds.labels == 64 && estimate(5100,0) < initialHit)
 precondition(FlashTreeFeedback(ranked: true).probability(5100, depth: 0, alt: false, prior: 0) == initialHit)
+// Compact selector layout: a near tie at the first token with a strong
+// independent continuation. The target decides which suffix can commit.
+do {
+    var v = [Int32](repeating: 0, count: 71)
+    v[0] = 42
+    for i in 0..<7 {
+        v[1+i] = Int32(10+i)
+        v[8+i] = 9990
+        v[15+i] = Int32(20+i)
+        v[22+i] = 5
+        v[29+i] = Int32(30+i)
+        v[50+i] = 9900
+    }
+    var planner = FlashAdaptiveFork(), costs = FlashTreeCosts()
+    func choose(_ left: Int = 8, _ stops: [Int] = []) -> (block: [Int32], fork: FlashFork?) {
+        planner.plan(v, block: Array(v.prefix(left)), limit: 7, remaining: left, stops: stops,
+                     schedule: DFlash2.Schedule(), costs: costs)
+    }
+    precondition(choose().fork == nil && choose().block.count == 8)
+    v[8] = 5100
+    v[22] = 4800
+    let pick = choose()
+    precondition(pick.fork?.common == 1 && pick.fork!.suffix.prefix(3) == [20,31,32])
+    precondition(pick.fork!.selected([20], block: pick.block))
+    precondition(!pick.fork!.selected([10], block: pick.block))
+    precondition(choose(8, [20]).fork == nil)
+    precondition(choose(8, [32]).fork?.suffix.contains(32) != true)
+    for left in 1...8 {
+        let result = choose(left)
+        precondition(result.block.count <= left)
+        if let fork = result.fork {
+            precondition(fork.common < result.block.count && fork.common + fork.suffix.count <= left)
+            precondition(result.block.count + fork.suffix.count <= 12)
+        }
+    }
+    let changed = planner.plan(v, block: [42,99], limit: 7, remaining: 8, stops: [],
+                               schedule: DFlash2.Schedule(), costs: costs)
+    precondition(changed.fork == nil && changed.block == [42,99])
+    for _ in 0..<30 {
+        for n in 3...12 { costs.record(rows: n, fork: true, ms: 75) }
+    }
+    precondition(choose().fork == nil)
+    costs = FlashTreeCosts()
+    planner.observe(v, verified: [10,12,13,14], stops: [])
+    planner.observe(v, verified: [10,11,12], stops: [11])
+    precondition(planner.labels == 3 && planner.misses == 1)
+    for _ in 0..<120 { planner.observe(v, verified: [99,31,32], stops: []) }
+    precondition(planner.labels == 123 && planner.misses == 121 && choose().fork == nil)
+    planner = FlashAdaptiveFork()
+    planner.observe(v, verified: [20,31,32], stops: [])
+    planner.observe(v, verified: [20,31,32], stops: [], fork: pick.fork)
+    planner.observe(v, verified: [20,31,32], stops: [20], fork: pick.fork)
+    precondition(planner.labels == 2 && planner.misses == 2)
+    precondition(planner.runnerHits == 2 && planner.covered == 1)
+    planner = FlashAdaptiveFork()
+    v[8] = 9990
+    v[22] = 5
+    v[11] = 5000
+    v[25] = 4900
+    v[43...45] = [36,35,34]
+    v[64...66] = [9990,9990,9990]
+    let late = choose()
+    precondition(late.fork?.common == 4 && late.fork!.suffix.prefix(3) == [23,34,35])
+    precondition(late.fork!.selected([10,11,12,23], block: late.block))
+    precondition(!late.fork!.selected([10,11,88,23], block: late.block))
+    let protected = planner.plan(v, block: Array(v.prefix(8)), limit: 7, remaining: 8, stops: [],
+                                 schedule: DFlash2.Schedule(), costs: costs, protect: true)
+    precondition(protected.block.count == 8)
+    // An expensive wide tree should not suppress a cheap narrow one.
+    costs = FlashTreeCosts(separateWide: true)
+    let small = costs.cost(rows: 7, fork: true), large = costs.cost(rows: 12, fork: true)
+    for _ in 0..<30 { costs.record(rows: 12, fork: true, ms: 75) }
+    precondition(costs.cost(rows: 7, fork: true) == small)
+    precondition(costs.cost(rows: 12, fork: true) > large)
+    costs = FlashTreeCosts()
+    for i in 0..<21 { v[29+i] = Int32(100+i); v[50+i] = 9900 }
+    v[8...14] = [6500,2500,2500,2500,2500,2500,2500]
+    v[22...28] = [3400,0,0,0,0,0,0]
+    precondition(choose(5).fork == nil)
+    planner = FlashAdaptiveFork(compactFallback: true)
+    let odd = choose(5)
+    precondition(odd.fork?.common == 1 && odd.block.count + odd.fork!.suffix.count == 7)
+    planner = FlashAdaptiveFork(compactFallback: true)
+    v[8...14] = [9990,9990,6500,8500,8500,8500,8500]
+    v[22...28] = [0,0,3400,0,0,0,0]
+    let trade = choose()
+    precondition(planner.displaced == 2 && trade.block.count == 6)
+    precondition(trade.fork?.suffix == [22,117])
+    print("Adaptive verification: timing, confidence, early and late splits, stop and history bounds passed")
+}
 var prices = FlashTreeCosts()
 func priced(_ width: Int, _ limit: Int = 7, _ stops: [Int] = []) -> FlashBestTree {
     FlashBestTree.measured(lattice, limit: limit, budget: width, stops: stops,

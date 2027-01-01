@@ -242,6 +242,34 @@ class DFlash2Tests(unittest.TestCase):
                 launch.return_value.stdout.readline.return_value = banner.format(" tiled-inputs rerank blend")
                 SwiftWorker(store, "flash-next", plan, 1)
                 self.assertEqual(launch.call_args.kwargs["env"]["BADGER_BLEND_LOOKUP"], "1")
+                with patch.object(store, "flash_kernels", kernels + ("BADGER_FLASH_PAIR",)), \
+                     patch.dict(os.environ, BADGER_ADAPTIVE_FORK="1", BADGER_COMPACT_DELTA="1",
+                                BADGER_DIRECT_METAL="1"):
+                    paired = banner + ",BADGER_FLASH_PAIR"
+                    launch.return_value.stdout.readline.return_value = paired.format(" tiled-inputs rerank blend")
+                    with self.assertRaisesRegex(ValueError, "unconfirmed"):
+                        SwiftWorker(store, "flash-next", plan, 1)
+                    launch.return_value.stdout.readline.return_value = paired.format(
+                        " tiled-inputs rerank blend adaptive-fork")
+                    SwiftWorker(store, "flash-next", plan, 1)
+                    self.assertEqual(launch.call_args.kwargs["env"]["BADGER_ADAPTIVE_FORK"], "1")
+                    with patch.dict(os.environ, BADGER_COMPACT_FORK="1"):
+                        with self.assertRaisesRegex(ValueError, "unconfirmed"):
+                            SwiftWorker(store, "flash-next", plan, 1)
+                        launch.return_value.stdout.readline.return_value = paired.format(
+                            " tiled-inputs rerank blend adaptive-fork compact-fork")
+                        SwiftWorker(store, "flash-next", plan, 1)
+                        self.assertEqual(launch.call_args.kwargs["env"]["BADGER_COMPACT_FORK"], "1")
+                        with patch.dict(os.environ, BADGER_ADAPTIVE_FORK="0"), self.assertRaisesRegex(
+                            ValueError, "BADGER_COMPACT_FORK requires BADGER_ADAPTIVE_FORK"
+                        ):
+                            SwiftWorker(store, "flash-next", plan, 1)
+                    for key, value in [("BADGER_ADAPTIVE_FORK", "2"), ("BADGER_COMPACT_DELTA", "0"),
+                                       ("BADGER_DIRECT_METAL", "0"), ("BADGER_TILED_INPUTS", "0")]:
+                        with self.subTest(key=key), patch.dict(os.environ, {key: value}), self.assertRaisesRegex(
+                            ValueError, "BADGER_ADAPTIVE_FORK"
+                        ):
+                            SwiftWorker(store, "flash-next", plan, 1)
                 for key in ("BADGER_DRAFT_TOPK", "BADGER_TRIM_DRAFT", "BADGER_DFLASH_LOOKUP", "BADGER_FLASH_COPY"):
                     with patch.dict(os.environ, {key: "0"}), self.assertRaisesRegex(ValueError, "BADGER_BLEND_LOOKUP"):
                         SwiftWorker(store, "flash-next", plan, 1)
@@ -348,12 +376,15 @@ class DFlash2MetalTests(unittest.TestCase):
                      cycle_ms=None, tiled=False, hybrid=0, fused_residual=False, cost_tree=False,
                      paired=False, vector=False, topk=False, ranked=False, full_k=False, stream_q4=False,
                      trim_draft=False, tail_experts=10, tiled_inputs=False, confidence_rerank=False,
-                     agent_resume=False, blocked_qsa=False, draft_kv=False, history_rows=None, blend_lookup=False):
+                     agent_resume=False, blocked_qsa=False, draft_kv=False, history_rows=None, blend_lookup=False,
+                     adaptive_fork=False, isolate_fork=False, compact_fork=False):
             env = dict(os.environ, BADGER_PREFIX_CACHE="1", BADGER_FLASH_DISK_PREFIX="0",
                        BADGER_FLASH_FAST="0", MLX_MAX_MB_PER_BUFFER="128",
                        MLX_MAX_OPS_PER_BUFFER="16")
             env.update(BADGER_PROFILE="1", BADGER_DFLASH_TREE=str(int(tree)),
-                       BADGER_TREE_CHECK="isolated" if rows else str(int(tree)),
+                       BADGER_TREE_CHECK="isolated" if rows or isolate_fork else str(int(tree)),
+                       BADGER_ADAPTIVE_FORK=str(int(adaptive_fork)),
+                       BADGER_COMPACT_FORK=str(int(compact_fork)),
                        BADGER_DFLASH_OVERLAP=str(int(overlap)))
             env.update(BADGER_CHAIN_EXPERTS=str(int(chain)), BADGER_SPLIT_HEAD=str(int(split)),
                        BADGER_DEFER_PATH=str(int(defer_path)), BADGER_CALIBRATE="0")
@@ -472,9 +503,19 @@ class DFlash2MetalTests(unittest.TestCase):
                         anchor = follow + resumed[:-1]
                         for variant, limit in [(18, 4), (19, 152), (20, 3)]:
                             results.append(turn(anchor + [16, 17, variant] + sequence, limit))
-                if history_rows:
+                if history_rows or adaptive_fork:
                     from tokenizers import Tokenizer
                     tokenizer = Tokenizer.from_file(str(Path(os.environ["BADGER_TEST_FLASH_Q4"]) / "tokenizer.json"))
+                if adaptive_fork:
+                    # Generate fresh code so repeated history matches cannot bypass the draft.
+                    coding = tokenizer.encode(
+                        "<|im_start|>user\nWrite a Python CLI that reads sales records from CSV, "
+                        "validates dates and amounts, groups revenue by month and region and writes "
+                        "a sorted JSON report. Include error handling and unittest coverage. "
+                        "Return only the code.<|im_end|>\n<|im_start|>assistant\n<think>\n\n</think>\n\n"
+                    ).ids
+                    turn(coding, 512)  # Keep the paired prefix checks adjacent in results.
+                if history_rows:
                     repeated = "".join(f"def convert_{i:02}(data):\n    total = sum(item * {i+1} for item in data)\n"
                                    "    return total / max(1, len(data))\n\n" for i in range(40))
                     source = tokenizer.encode(
@@ -526,9 +567,25 @@ class DFlash2MetalTests(unittest.TestCase):
                     if cycle_ms == 1:
                         self.assertRegex(detail, r"Flash depth counts \[0, [1-9]")
                     self.assertEqual("Flash best tree rounds=" in detail, best)
-                    self.assertEqual("Flash shared branch commits=" in detail, shared)
-                    if tree:
-                        self.assertRegex(detail, r"forks=[1-9]")
+                    self.assertEqual("Flash shared branch commits=" in detail, shared or adaptive_fork)
+                    if tree or adaptive_fork:
+                        self.assertRegex(detail, r"Flash forks=[1-9]")
+                    if adaptive_fork:
+                        self.assertRegex(detail, r"Flash shared branch commits=[1-9]")
+                        self.assertRegex(detail, r"Flash adaptive fork labels=[1-9]")
+                        peaks = [int(x) for x in re.findall(r"maxTreeRows=(\d+)", detail)]
+                        self.assertTrue(peaks and max(peaks) >= 3)
+                        allowed = {0, 4, 6, 8, 10, 12}
+                        if compact_fork:
+                            allowed.update({3, 5, 7})
+                        self.assertTrue(set(peaks) <= allowed)
+                        coverage = re.findall(r"misses=(\d+) runnerHits=(\d+) covered=(\d+)", detail)
+                        self.assertTrue(coverage)
+                        for misses, hits, covered in coverage:
+                            self.assertLessEqual(int(covered), int(hits))
+                            self.assertLessEqual(int(hits), int(misses))
+                        timed = re.search(r"Flash adaptive fork .*width/visits/ms .*tree\d+/\d+/", detail)
+                        self.assertEqual(timed is None, isolate_fork)
                     if prune or best:
                         peaks = [int(x) for x in re.findall(r"maxTreeRows=(\d+)", detail)]
                         self.assertTrue(0 < max(peaks) <= rows)
@@ -612,6 +669,21 @@ class DFlash2MetalTests(unittest.TestCase):
         self.assertEqual(control, generate(7, **options, history_rows=16))
         blended = generate(7, **options, history_rows=16, blend_lookup=True)
         self.assertEqual(control[-2], blended[-2])  # Exact 160-token continuation.
+
+    @unittest.skipUnless(os.getenv("BADGER_TEST_M5"), "requires M5")
+    def test_adaptive_fork(self):
+        generate = self._worker()
+        common = dict(auto=True, tensor="BADGER_FLASH_M5_HEADS", direct=True, columns=True,
+                      paired=True, compact_three=True, wide_shortlist=True, tiled=True, hybrid=1,
+                      fused_residual=True, vector=True, topk=True, trim_draft=True, tiled_inputs=True,
+                      blocked_qsa=True, draft_kv=True, adaptive_fork=True)
+        # Exercise timing with all experts, then isolate the two paths in the agent configuration.
+        for options in (dict(long_prompt=True), dict(confidence_rerank=True, agent_resume=True,
+                       tail_experts=5, history_rows=16, blend_lookup=True, compact_fork=True, isolate_fork=True)):
+            results = generate(7, **common, **options)
+            self.assertEqual(results[0][:2], results[6])
+            self.assertEqual(results[0][:1], results[7])
+            self.assertEqual(results[3], results[5])
 
     @unittest.skipUnless(os.getenv("BADGER_TEST_M5"), "requires M5")
     def test_tiled_input_verification(self):

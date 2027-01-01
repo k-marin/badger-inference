@@ -5,7 +5,7 @@ import struct
 import sys
 from pathlib import Path
 
-from . import splash
+from . import flash_presets, splash
 from .adapters import flash_next
 from .checkpoint import Store
 from .config import (
@@ -21,7 +21,7 @@ from .config import (
 from .listing import show, unknown
 from .vscode import register, token
 
-COMPACT_FAMILIES = ("qwen4_exp", "qwen3_next", "deepseek_v41")
+COMPACT_FAMILIES = ("qwen4_exp", "qwen3_next", "deepseek_v41", "muse_spark")
 
 
 def _compact_agent(args, family):
@@ -29,7 +29,7 @@ def _compact_agent(args, family):
         return False
     supported = family in COMPACT_FAMILIES
     if args.compact_agent and not supported:
-        raise ValueError("--compact-agent requires Flash Next, Qwen3-Next or DeepSeek V4.1")
+        raise ValueError("--compact-agent requires Flash Next, Qwen3-Next, Muse Spark or DeepSeek V4.1")
     return supported if args.compact_agent is None else args.compact_agent
 
 
@@ -38,6 +38,8 @@ def parser():
         prog="badger", description="Local MLX expert offloading for Apple Silicon"
     )
     sub = p.add_subparsers(dest="command", required=True)
+    manager = sub.add_parser("manager", help="load a single model on demand across profile ports")
+    manager.add_argument("--idle-minutes", type=int, default=30, help="0 disables idle unload")
     sub.add_parser("init", help="initialize local profiles from examples")
     ls = sub.add_parser("list", help="discover checkpoint directories")
     ls.add_argument("--root", type=Path, help="scan only this model library")
@@ -49,6 +51,7 @@ def parser():
     trials.add_argument("model", metavar="ALIAS")
     trials.add_argument("--trial", choices=("all", "draft", "routes", "shared", "ssd"), default="all")
     sub.add_parser("profiles", help="list configured endpoints")
+    sub.add_parser("presets", help="list Flash Next Q4 speed presets without loading a model")
     sub.add_parser("inspect", help="read model headers without loading MLX").add_argument(
         "model"
     )
@@ -87,6 +90,9 @@ def parser():
         if cmd in ("serve", "run", "plan"):
             q.add_argument("--ane-prefetch", type=int, choices=(0, 4, 5, 6, 7, 8),
                            help="Flash Next SSD paging with ANE lookahead in layers (0 for demand only)")
+            q.add_argument("--preset", choices=flash_presets.PRESETS,
+                           help="Flash Next Q4 speed preset. Normal uses MTP, fast uses M5 DFlash2, "
+                                "fastest reduces later experts to five and can change output")
             splash.arguments(q, cmd == "serve")
             q.add_argument("--m5-matmul", choices=("draft", "heads", "full"),
                            help="Metal 4 tensor matmul for draft, both vocabulary heads or also wide verification")
@@ -101,7 +107,7 @@ def parser():
             q.add_argument("--wide-verify", action="store_true",
                            help="pack Swift DFlash2 recurrent projections through eight rows")
             q.add_argument("--verify-rows", choices=("auto", "all", "measured"),
-                           help="adaptive or full width, or measured costs for Swift DFlash2")
+                           help="adaptive or full width, or measured costs for Swift DFlash2 or DeepSeek V4.1 DSpark")
             q.add_argument("--dflash2", type=Path, metavar="DIR",
                            help="use local incoai/Qwen3.8-Flash-Next-DFlash2 with Swift Q4")
             q.add_argument("--ane-draft", action="store_true",
@@ -134,7 +140,7 @@ def parser():
                 "--compact-agent",
                 action=argparse.BooleanOptionalAction,
                 default=None,
-                help="reduce narration and redundant tool calls (on by default for Flash Next, Qwen3-Next and DeepSeek V4.1 tool chats)",
+                help="reduce narration and redundant tool calls (on by default for Flash Next, Qwen3-Next, Muse Spark and DeepSeek V4.1 tool chats)",
             )
             q.add_argument(
                 "--pattern",
@@ -218,11 +224,22 @@ def context(s, p):
 def main():
     args = parser().parse_args()
     cmd = args.command
+    if cmd == "presets":
+        for name, description in flash_presets.PRESETS.items():
+            print(f"--preset {name:8}  {description}")
+        print(f"\nFast and fastest look for DFlash2 in {flash_next.DEFAULT_DFLASH2}")
+        print("Use --dflash2 DIR to choose another local draft directory.")
+        print("\n./badger serve flash-next --preset fastest --vscode")
+        return
     if cmd == "list":
         return show(args.root, args.configured, args.by_size)
     if cmd == "inspect":
         return inspect(resolve(args.model))
     data = profiles()
+    if cmd == "manager":
+        from .manager import serve
+
+        return serve(data, args.idle_minutes)
     if cmd == "init":
         if not PROFILES.exists():
             save(PROFILES, data)
@@ -333,6 +350,9 @@ def main():
             ram = args.ram_gb if args.ram_gb is not None else p["ram_gb"]
             validate_profiles({alias: dict(p, ram_gb=ram)})
             requested = args.mode or p.get("mode", "auto")
+            flash_presets.configure(args, s)
+            if args.preset:
+                print(flash_presets.describe(args.preset), file=sys.stderr)
             splash.configure(args, s, p.get("ple_ram_shards", 0))
             if args.draft_shortlist and not args.m5_matmul:
                 raise ValueError("--draft-shortlist requires --m5-matmul draft, heads or full")
@@ -354,7 +374,11 @@ def main():
             if kernels and (args.splash_runtime or args.dflash2 is None):
                 raise ValueError("Experimental verification kernels require native Swift --dflash2 DIR")
             if args.verify_rows and args.dflash2 is None:
-                raise ValueError("--verify-rows requires --dflash2 or --splash")
+                if s.family != "deepseek_v41" or not args.mtp_depth:
+                    raise ValueError("--verify-rows requires --dflash2, --splash or DeepSeek V4.1 with --mtp-depth")
+                if args.verify_rows == "all":
+                    raise ValueError("DeepSeek V4.1 supports --verify-rows auto or measured")
+                s.measured_rows = args.verify_rows == "measured"
             if s.family == "deepseek_v41":
                 if getattr(args, "estimate_q4", False) or getattr(args, "probe_io", False):
                     raise ValueError("V4.1 already uses MXFP4 experts with the oMLX reader")

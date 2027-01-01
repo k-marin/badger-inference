@@ -2,6 +2,8 @@
 
 Run commands from the Badger checkout. `--mode auto` chooses where the model fits. Add `--optimize auto` to select the implementation. These flags are per launch. The saved RAM target and the model files stay unchanged.
 
+For Flash Next Q4, use [`--preset normal`, `fast` or `fastest`](flash-presets.md) to choose the draft, verification policy and GPU kernels together. Run `./badger presets` to see the choices without loading weights.
+
 ## Start with a known model
 
 ```sh

@@ -11,7 +11,7 @@ class CompactAgentTests(unittest.TestCase):
         self.cli = parser()
 
     def test_supported_servers(self):
-        for family in ("qwen4_exp", "qwen3_next", "deepseek_v41"):
+        for family in ("qwen4_exp", "qwen3_next", "deepseek_v41", "muse_spark"):
             for flags, expected in [
                 ([], True),
                 (["--vscode"], True),
@@ -25,10 +25,10 @@ class CompactAgentTests(unittest.TestCase):
     def test_unsupported_server(self):
         for flags in ([], ["--no-compact-agent"]):
             args = self.cli.parse_args(["serve", "model", *flags])
-            self.assertFalse(_compact_agent(args, "muse_spark"))
+            self.assertFalse(_compact_agent(args, "deepseek_v4"))
         args = self.cli.parse_args(["serve", "model", "--compact-agent"])
         with self.assertRaisesRegex(ValueError, "--compact-agent requires"):
-            _compact_agent(args, "muse_spark")
+            _compact_agent(args, "deepseek_v4")
 
     def test_non_server_commands(self):
         for argv in (["plan", "model"], ["run", "model", "hello"]):

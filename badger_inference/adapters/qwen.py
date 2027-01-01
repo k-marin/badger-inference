@@ -16,6 +16,32 @@ class InvalidCall(ValueError):
     pass
 
 
+class InvalidArguments(InvalidCall):
+    """Retain the tool and declared missing keys, never the proposed values."""
+
+    def __init__(self, tool, schema, args):
+        super().__init__("Invalid arguments for " + tool)
+        self.tool = tool
+        self.missing = [key for key in schema.get("required", []) if key not in args]
+        self.extra = (schema.get("additionalProperties") is False
+                      and not schema.get("patternProperties")
+                      and bool(args.keys() - schema.get("properties", {}).keys()))
+
+    def feedback(self, schema):
+        fields = {
+            key: spec.get("type", "see schema") if isinstance(spec, dict) else "see schema"
+            for key, spec in schema.get("properties", {}).items()
+        }
+        hint = f"The proposed arguments for {self.tool} failed validation. "
+        if self.missing:
+            hint += "Missing required keys: " + protocol.dump(self.missing) + ". "
+        if self.extra:
+            hint += "Remove undeclared parameters. "
+        if fields:
+            hint += "Declared fields and types: " + protocol.dump(fields) + ". "
+        return protocol.clean(hint)
+
+
 class RepeatedCall(InvalidCall):
     """A repeated denied call or redundant verification caught before client dispatch."""
 
@@ -79,7 +105,7 @@ def prepare(chat, body, *, retry=False, compact=False, flash=False, effort=None)
                 " <parameter=...> block. Required names by function: "
                 + protocol.clean(protocol.dump(required))
             )
-        if thinking and tools:
+        if thinking or (flash and tools.keys() & {"create", "create_file", "write"}):
             guide += (
                 " For file writes, send one file per function call. Put the path first"
                 " and the complete raw file text in a separate parameter. Close each"
@@ -104,13 +130,17 @@ def prepare(chat, body, *, retry=False, compact=False, flash=False, effort=None)
             # Keep the leading template and all previous tool results identical.
             # Flash only permits a single system turn. Label the adapter's own
             # feedback separately and never replay rejected model arguments.
+            detail = ""
+            if isinstance(retry, InvalidArguments) and retry.tool in tools:
+                detail = retry.feedback(tools[retry.tool]["parameters"])
+                required = {retry.tool: required.get(retry.tool, [])}
             messages.append(dict(
                 role="user",
                 content=(
                     "Badger tool validation feedback: the last proposed call was invalid"
-                    " and did not run. Follow the original request and permissions."
+                    " and did not run. " + detail + "Follow the original request and permissions."
                     " Use the results already provided. Do not repeat successful calls."
-                    " If work remains, use the exact XML schema, one parameter block"
+                    " If work remains, skip narration and use the exact XML schema, one parameter block"
                     " per argument. Required keys: " + protocol.clean(protocol.dump(required))
                     + ". If the work is complete, summarize confirmed results instead."
                 ),
@@ -221,7 +251,7 @@ def parse(text, tools):
     while rest:
         param = re.match(r"<parameter=([^>\n]+)>(.*?)</parameter>", rest, re.S)
         if not param or param[1] in args:
-            raise ValueError("Invalid or duplicate Qwen parameter")
+            raise InvalidCall("Invalid or duplicate Qwen parameter")
         k = param[1]
         value = param[2].removeprefix("\n").removesuffix("\n")
         spec = schema.get("properties", {}).get(k, {})
@@ -232,7 +262,10 @@ def parse(text, tools):
                 pass
         args[k] = value
         rest = rest[param.end() :].strip()
-    return protocol.validated(n, args, schema)
+    try:
+        return protocol.validated(n, args, schema)
+    except ValueError as exc:
+        raise InvalidArguments(n, schema, args) from exc
 
 
 def split(text):

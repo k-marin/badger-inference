@@ -1,6 +1,7 @@
 """Verified V4.1 speculation from prompt matches or the optional DSpark head."""
 
 from collections import defaultdict, deque
+from time import perf_counter
 
 
 WIDTH = 5
@@ -68,6 +69,7 @@ def tokens(mx, model, prefix, scores, source, limit, depth, stops, log, *, neura
     history = []
     root = mx.argmax(scores).item()
     proposed = accepted = retry_at = 0
+    schedule = getattr(neural, "schedule", None)
     try:
         while len(history) < limit and root not in stops:
             history.append(root)
@@ -82,6 +84,8 @@ def tokens(mx, model, prefix, scores, source, limit, depth, stops, log, *, neura
                 continue
             prefix.heartbeat()
             lookup = bool(draft)
+            if schedule is not None and not lookup:
+                started = perf_counter()
             if neural is not None:
                 neural.append()
                 if not lookup:
@@ -95,6 +99,8 @@ def tokens(mx, model, prefix, scores, source, limit, depth, stops, log, *, neura
                 if count < len(draft) // 2:
                     retry_at = len(history) + count + 16
             else:
+                if schedule is not None:
+                    schedule.observe(len(draft), count, root, perf_counter() - started)
                 neural.proposed += len(draft)
                 neural.accepted += count
             for token in draft[:count]:
@@ -106,3 +112,7 @@ def tokens(mx, model, prefix, scores, source, limit, depth, stops, log, *, neura
         if neural is not None:
             log(f"V4.1 DSpark | {neural.accepted}/{neural.proposed} draft tokens accepted "
                 f"in {neural.blocks} blocks")
+        if schedule is not None and schedule.unit is not None:
+            log("V4.1 DSpark rows/blocks/estimated ms | " + " ".join(
+                f"{i+1}/{n}/{1000*schedule.cost(i):.1f}" for i, n in enumerate(schedule.visits)
+                if n))

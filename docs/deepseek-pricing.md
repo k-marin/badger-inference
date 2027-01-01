@@ -19,7 +19,7 @@ Use one complete task per log. Record the time immediately before clicking Send,
 * The launch overrides apply to this process only. The 123 GB request is a planning ceiling. MLX admission also considers available memory. At 18,800,640 bytes per expert and 40 banks the 96 GB decode goal rounds down to 5,080 rows or 95.507 GB. Growth keeps 6.75 GB free within the admitted budget. Lower available memory limits expansion. Wide prefill can reclaim borrowed rows. An allocated slot count does not measure physical residency. The 202.76 GB Engram table stays SSD mapped.
 * Route age 5, recent eviction pressure and suffix matching use the [prediction policy](deepseek-prediction.md). Automatic speculative reads pause for 512 prediction opportunities after fewer than half of a window of at least 128 resolved rows were useful. Expert selection remains with the target router.
 * BADGER_DIRECT_ROWS=1 submits up to 32 independent positional reads directly to the dispatch group. Larger groups keep the existing worker. Both paths join before reusing buffers, including on errors. The fused Metal projection can overlap the reads. Do not remove the required synchronization before a live slot is overwritten.
-* BADGER_DEEPSEEK_WEB=1 enables the compact web guidance for explicit HTML, CSS and JS creation requests in compact mode. When create, view and bash are available it filters schemas, preserves instructions and prior calls, and encourages data-driven rendering and independent calculation checks. Disable for tasks requiring other integrations. This is a change to model context even when the user text stays identical.
+* BADGER_DEEPSEEK_WEB=1 adds guidance on workspace inspection and independent checks for explicit HTML, CSS and JS creation requests in compact mode. Both settings preserve tool schemas and use the [compact file creation behavior](deepseek-glm.md#compact-agent-mode).
 * To isolate the engine, set BADGER_DEEPSEEK_WEB=0. To isolate the web guidance, start the baseline launcher with BADGER_DEEPSEEK_WEB=1. Use BADGER_DIRECT_ROWS=0 to compare the old scheduler. Each comparison needs the same cache state and an empty workspace.
 
 ## Acceptance checks
@@ -32,7 +32,7 @@ Inspect the generated files without modifying them. Confirm exactly three linked
 
 The first experimental version asked the model to batch independent writes. At 88.74 GB of expert allocation it exhausted the full 12,288-token call after 639.76 s and created **zero files**. Never count this trial as a successful task. The 19.51 t/s long decode, 19.69 misses/token, 30.166 ms/token of demand reads, 1.098 ms/token of submission and 0.174 ms/token of fences compare to 18.51, 21.34, 31.818, 1.248 and 0.185 respectively on the baseline. It used 1,075 of 1,794 predictions, up from 342 of 1,623. System GPU utilization during 289 mid-generation samples averaged 59.91%. Output and cache histories differ, so these figures cannot establish causation.
 
-The revised launcher requests one complete file per response. This is guidance. The server continues to validate the whole native tool frame and never executes partial calls. The user prompt and 12,288-token allowance remain unchanged.
+The December 26 launcher asked for one complete file per response through guidance alone. The server validated the whole native tool frame before returning any calls. The user prompt and 12,288-token allowance remained unchanged.
 
 | Measurement | Baseline | One-file guidance |
 |---|---:|---:|

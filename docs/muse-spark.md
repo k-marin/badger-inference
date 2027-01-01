@@ -2,7 +2,55 @@
 
 Badger serves a local text model to a single client at a time. It discovers local checkpoints, validates their layouts, plans memory, formats chat and tool calls and streams results over authenticated loopback HTTP. The same endpoint works with VS Code. A compatible small model can stay resident. Large MoE models can keep the base network in memory and fetch the routed experts on demand. Flash Next and Qwen3-Coder-Next have separate Swift workers. Muse uses Python MLX and Metal.
 
-## Latest measurements
+## VS Code speed profile
+
+The [model manager](vscode.md#automatic-model-switching) uses the saved 110 GB Muse target on this Mac. Select **muse-spark (Badger)** and send a message. When reproducing this configuration, merge the following entry into `~/.config/badger-inference/manager.json` and restart the manager. Build the optional reader with `./native/muse/build` first.
+
+```json
+{
+  "muse-spark": {
+    "args": ["--optimize", "auto", "--compact-agent", "--muse-draft", "6"],
+    "env": {
+      "BADGER_PROFILE": "1",
+      "BADGER_MUSE_ASYNC": "1",
+      "BADGER_DIRECT_ROWS": "1",
+      "BADGER_MUSE_PREFETCH_ROWS": "2",
+      "BADGER_MUSE_TREE": "1",
+      "BADGER_MUSE_FRAMES": "1"
+    }
+  }
+}
+```
+
+The draft proposes up to six tokens from the prompt or generated history. When two continuations disagree, the verifier can give an alternate path part of that same budget. Both paths share an anchor, with separate position indices and causal masks. Spark commits only the winning prefix. The router retains eight experts per token on every path. Batched verification and different prompts can change wording.
+
+Compact Agent mode keeps tool schemas and shortens the instructions around them. Tool calls can now use drafting, including file contents. Frame proposals use parameter names from the editor schema. Spark must accept each proposal and the complete arguments must pass validation before dispatch. Set `BADGER_MUSE_TOOL_DRAFT=0` for text-only drafting or `--muse-draft 0` to disable it. Use `--no-compact-agent` to recover the original prompt style.
+
+The native reader ranks predicted experts across verification rows and stages them in private buffers. It reduces the speculative width when fewer than 75% of additional reads are useful over 64 predictions. Short reads fall back to normal demand loading. At most four rows can be requested per layer. The active profile uses two.
+
+### Optional experiments
+
+- `BADGER_MUSE_M5=1` uses Apple M5 cooperative tensors for the three grouped Q2 projections. Each expert tile is shared by the rows selecting that expert. FP16 conversion and accumulation order can affect output.
+- `BADGER_MUSE_GLIMMER=/local/checkpoint` loads a compatible local Muse Glimmer BF16 text tower, quantizes it to Q4 in memory and proposes up to four tokens when lookup has no candidates. Only a bounded recent context is used. Incompatible special IDs disable neural proposals for that context. This uses the GPU and consumes memory otherwise available to Spark's experts.
+- `BADGER_MUSE_EARLY=1` allows two layers of pending reads with the native asynchronous reader. `BADGER_MUSE_ADAPT_DRAFT=0` disables width adjustment.
+
+## January 1, 2027 comparison on the M5 Max
+
+Single passes through the local manager using non-streamed requests with temperature zero. Both engines received the same user text and one forced `create(path, file_text)` schema for the file tasks. The client inspected the returned arguments in memory and never dispatched a write. Different tokenizers and tool templates mean that wall time matters alongside decode rate. These measurements exclude VS Code UI, permissions and large workspace headers.
+
+| Request | Original Spark | Selected Spark | DeepSeek V4.1 Flash |
+|---|---:|---:|---:|
+| First exact-copy call after short coding prompt | 35.79 s | 30.77 s | 27.15 s |
+| Immediate exact-copy repeat | 15.35 s | 8.29 s | 3.58 s |
+| Cold launch plus new clamp function | — | 40.62 s | 39.19 s |
+| New function after model startup, including prompt | — | 36.55 s | 28.48 s |
+| New function decode | — | 4.52 t/s | 14.54 t/s |
+
+The copy task reproduced the same two-function Python source including its final newline. Original Spark used the 110 GB profile without drafting. The selected profile accepted 71 of 77 proposals on each copy. Decode rose from 5.43 to 7.40 t/s on the first call and 6.33 to 11.80 on the repeat. On a separate 60-token capped median-function prompt, original Spark measured 4.52 t/s, selected Spark 4.30 and DeepSeek 12.01. That probe measured throughput only. Both completed clamp functions each passed 1,377 integer cases, including reversed bounds. The new Spark function needed 4,724 demand misses after the first token, about 1.14 GB of logical expert payload per subsequent token. Cache state and memory pressure varied.
+
+Before compact instruction shortening and frame proposals, the two-row reader with adaptive branches took 33.60 s and 9.66 s on the copy pair. Adding M5 grouped projection gave 33.75 s and 10.03 s. Earlier scheduling gave 34.68 s and 10.13 s. The Glimmer proposal experiment, after two text probes, gave 35.00 s and 11.29 s. Its packed weights used 15.68 GB. The higher acceptance did not compensate for the loss of expert cache on this run. All three options remain off in the selected profile. Small timing differences need repeat measurements.
+
+## Earlier measurements
 
 The [latest Muse results](../native/muse/PAGING.md) cover overlapping reads with long prompts, retaining frequently used experts and measuring a fresh chat separately from its follow-up. They include per-request data and commands to check all 62 layers.
 

@@ -45,7 +45,7 @@ The edit client changes the target multiplier on every request. It requires an e
 | `BADGER_MUSE_OVERLAP` | 1 with native reads | Stage the next layer’s selected rows for prompt batches of 6,144 tokens or more when memory allows. |
 | `BADGER_MUSE_FREQUENCY` | 1 | Favor frequently used experts. With drafting and history, choose among four recent routing traces. |
 | `BADGER_MUSE_HISTORY` | 1 with drafting | Use previous routing patterns to prioritize row retention. |
-| `--muse-draft N` | 0 | Propose up to six tokens from earlier matching token sequences. The full Muse target verifies them causally in one block. Only text routed to the user uses drafts. |
+| `--muse-draft N` | 0 | Propose up to six tokens from earlier matching token sequences. The full Muse target verifies them causally in one block. Drafts also cover validated editor calls unless `BADGER_MUSE_TOOL_DRAFT=0`. See the [VS Code profile](../../docs/muse-spark.md#vs-code-speed-profile). |
 | `BADGER_METAL_ROWS=0` | opt out | Return to the NumPy pager. Leave drafting off for the original control. |
 
 Use a zero value to disable an individual environment switch at startup. Do not replace an in-use library in place. The build script moves the new file into place atomically. Restart Badger to pick it up.

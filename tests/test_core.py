@@ -46,6 +46,38 @@ class Core(unittest.TestCase):
             vscode.register("demo", self.profile, True, remove=True, path=path)
             self.assertEqual(json.loads(path.read_text()), [other])
 
+    def test_vscode_group_migration(self):
+        path = self.root / "picker.json"
+        other = {"name": "Other", "models": []}
+        with patch.object(vscode, "HOME", self.root):
+            vscode.register("one", self.profile, True, path=path)
+            first = json.loads(path.read_text())[0]
+            key = vscode.token("one")
+            legacy = dict(first, name="Badger / one", apiKey=key)
+            config.save(path, [other, legacy])
+            second = dict(self.profile, port=18101)
+            vscode.register("two", second, False, path=path)
+            unchanged, group = json.loads(path.read_text())
+            self.assertEqual(unchanged, other)
+            self.assertEqual(group["name"], "Badger")
+            one, two = group["models"]
+            self.assertEqual(one, legacy["models"][0])
+            self.assertNotEqual(one["requestHeaders"], two["requestHeaders"])
+            self.assertNotEqual(group["apiKey"], key)
+            self.assertNotEqual(one["url"], two["url"])
+            vscode.register("two", second, True, path=path)
+            self.assertEqual(len(json.loads(path.read_text())[1]["models"]), 2)
+            vscode.register("two", second, True, remove=True, path=path)
+            self.assertEqual(json.loads(path.read_text())[1]["models"], [one])
+
+    def test_vscode_unrelated_provider_collision(self):
+        path = self.root / "picker.json"
+        config.save(path, [{"name": "Badger", "vendor": "other"}])
+        original = path.read_bytes()
+        with self.assertRaisesRegex(ValueError, "different configuration"):
+            vscode.register("demo", self.profile, True, path=path)
+        self.assertEqual(original, path.read_bytes())
+
     def make_shard(self):
         config.save(
             self.root / "config.json",

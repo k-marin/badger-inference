@@ -4,6 +4,8 @@ import json
 import os
 from pathlib import Path
 
+from .adapters.flash_next import DEFAULT_DFLASH2
+
 RELEASE = "0f6074d4fb75d46f692ba410fe993916ae7b6cec"
 
 
@@ -96,7 +98,7 @@ def configure(args, store, shards):
             raise ValueError("Splash options require --splash-runtime DIR")
         return
     if args.dflash2 is None:
-        args.dflash2 = Path("~/.cache/badger-inference/flash-next-dflash2")
+        args.dflash2 = DEFAULT_DFLASH2
     if (getattr(args, "swift", False) or shards
             or getattr(args, "estimate_q4", False) or getattr(args, "probe_io", False)):
         raise ValueError("Splash needs zero PLE preload and no --swift or estimates")

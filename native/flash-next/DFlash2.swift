@@ -596,25 +596,25 @@ final class DFlash2 {
       uint lane = thread_index_in_simdgroup;
       uint candidate = simdgroup_index_in_threadgroup;
       threadgroup float adjusted[16];
-      threadgroup int previous, runner[3];
-      threadgroup float sibling[3][16];
+      threadgroup int previous, runner[RUNNERS];
+      threadgroup float sibling[RUNNERS][16];
       if (!candidate && !lane) {
         previous = first[0];
-        if (TREE) for (int j = 29; j < 71; ++j) result[j] = 0;
+        if (TREE && RUNNERS == 3) for (int j = 29; j < 71; ++j) result[j] = 0;
         result[0] = first[0];
       }
       for (int i = 0; i < 7; ++i) {
         threadgroup_barrier(mem_flags::mem_threadgroup);
         int id = ids[16*i + candidate];
-        float acc = 0, alt[3] = {0,0,0};
+        float acc = 0, alt[RUNNERS] = {};
         for (int j = lane; j < 256; j += 32) {
           float pair = float(after[id*256+j]) * float(projection[i*256+j]);
           acc += pair * float(before[previous*256+j]);
-          if (TREE) for (int b = 0; b < min(i, 3); ++b)
+          if (TREE) for (int b = 0; b < min(i, int(RUNNERS)); ++b)
             alt[b] += pair * float(before[runner[b]*256+j]);
         }
         float edge = simd_sum(acc);
-        if (TREE) for (int b = 0; b < min(i, 3); ++b) {
+        if (TREE) for (int b = 0; b < min(i, int(RUNNERS)); ++b) {
           float other = simd_sum(alt[b]);
           if (!lane) sibling[b][candidate] = float(scores[16*i+candidate]) + other;
         }
@@ -634,20 +634,23 @@ final class DFlash2 {
           if (TREE) {
             float second = simd_max(lane == winner ? -INFINITY : v);
             uint pick = simd_min(lane != winner && v == second ? lane : 16u);
-            for (int b = 0; b < min(i, 3); ++b) {
+            for (int b = 0; b < min(i, int(RUNNERS)); ++b) {
               float u = lane < 16 ? sibling[b][lane] : -INFINITY;
               float top = simd_max(u);
               uint next = simd_min(u == top ? lane : 16u);
               float sum = simd_sum(fast::exp(u - top));
               if (!lane) {
                 runner[b] = ids[16*i + min(next, 15u)];
-                result[29+7*b+i] = runner[b];
-                result[50+7*b+i] = isfinite(sum) ? int(10000.0f/max(sum,1.0f)) : 0;
+                // The unused triangle of the first three rows holds all
+                // six late successors. Keep the 71-word transfer unchanged.
+                int slot = b < 3 ? 7*b+i : 7*(5-b)+(6-i);
+                result[29+slot] = runner[b];
+                result[50+slot] = isfinite(sum) ? int(10000.0f/max(sum,1.0f)) : 0;
               }
             }
             if (!lane) {
               int id2 = ids[16*i + min(pick, 15u)];
-              if (i < 3) runner[i] = id2;
+              if (i < RUNNERS) runner[i] = id2;
               result[15+i] = id2;
               result[22+i] = isfinite(mass) ? int(10000.0f * fast::exp(second-best) / max(mass, 1.0f)) : 0;
             }
@@ -811,7 +814,8 @@ final class DFlash2 {
       }
       return Self.selectPath([hint ?? first, ids, scores, projection,
           weights[selector + "predecessor_codebook"]!, weights[selector + "successor_codebook"]!],
-        template: [("TREE", tree ? 1 : 0), ("HISTORY", hint == nil ? 0 : 1)],
+        template: [("TREE", tree ? 1 : 0), ("HISTORY", hint == nil ? 0 : 1),
+                   ("RUNNERS", adaptiveFork ? 6 : 3)],
         grid: (512, 1, 1), threadGroup: (512, 1, 1),
         outputShapes: [[(tree ? 71 : 15) + (hint == nil ? 0 : 7)]], outputDTypes: [.int32])[0]
     }

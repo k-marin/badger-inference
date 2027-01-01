@@ -76,18 +76,39 @@ def check():
     # agreement must always describe raw shortlist rank.
     edges = [mx.array(rng.standard_normal((n, 256))).astype(mx.bfloat16) for n in (7, 112, 112)]
     hints = [0, 17, 47, 99, 64, 95, -1]
-    for tree, size in ((0, 15), (1, 71)):
+    for tree, size, runners in ((0, 15, 3), (1, 71, 3), (1, 71, 6)):
         def run(history):
             first = mx.array([1] + (hints if history else []), dtype=mx.int32)
             return np.array(path(inputs=[first, ids, scores, *edges],
-                                 template=[("TREE", tree), ("HISTORY", history)],
+                                 template=[("TREE", tree), ("HISTORY", history), ("RUNNERS", runners)],
                                  grid=(512, 1, 1), threadgroup=(512, 1, 1),
                                  output_shapes=[(size + 7 * history,)], output_dtypes=[mx.int32])[0])
 
         base, hinted = run(0), run(1)
         np.testing.assert_array_equal(base, hinted[:size])
         np.testing.assert_array_equal(hinted[size:], [0, 1, 1, 2, 0, 1, 2])
-    print("History ranks matched and preserved both neural paths")
+        if runners == 3:
+            compact = base
+    np.testing.assert_array_equal(compact[:29], base[:29])
+    projection, before, after = [np.array(x.astype(mx.float32)) for x in edges]
+    # Check the entire alternate path with its own preceding token. Using
+    # the primary predecessor at any later position would change the result.
+    slots = set()
+    for b in range(6):
+        previous = base[15+b]
+        for i in range(b+1, 7):
+            slot = 7*b+i if b < 3 else 7*(5-b)+(6-i)
+            slots.add(slot)
+            if b < 3:
+                assert base[29+slot] == compact[29+slot] and base[50+slot] == compact[50+slot]
+            products = after[16*i:16*(i+1)] * projection[i] * before[previous]
+            logits = products.sum(axis=1) - np.arange(16)
+            previous = 16*i + np.argmax(logits)
+            assert previous == base[29+slot], (b, i, previous, base[29+slot])
+            score = int(10000 / np.exp(logits-logits.max()).sum())
+            assert abs(base[50+slot] - score) <= 1, (b, i, score, base[50+slot])
+    assert slots == set(range(21))
+    print("History ranks and all 21 conditional successors matched")
 
 
 if __name__ == "__main__":

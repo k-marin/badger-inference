@@ -176,9 +176,15 @@ class Overlap(TestCase):
             for n in (0, 2305, 20000):
                 self.assertFalse(cache.keep_expansion(mx, store, n))
             bank._badger_verified = 1
+            self.assertTrue(cache.keep_expansion(mx, store, 128))
+            self.assertFalse(cache.keep_expansion(mx, store, 129))
+            bank._ahead = {3: 1}
+            self.assertFalse(cache.keep_expansion(mx, store, 36))
+            bank._ahead.clear()
             self.assertFalse(cache.keep_expansion(mx, store, 2076))
             bank._badger_verified = 50
             mx.get_active_memory.return_value = 104*10**9
+            self.assertFalse(cache.keep_expansion(mx, store, 36))
             self.assertFalse(cache.keep_expansion(mx, store, 2076))
 
     def test_cache_copy_handles_missing_empty_and_scalar_states(self):

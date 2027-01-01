@@ -52,6 +52,26 @@ class Traffic(unittest.TestCase):
         self.assertEqual(max(totals), 4280)
         self.assertEqual(totals[-1], 4280)
 
+    def test_measured_fit_can_reach_the_dspark_floor(self):
+        model = NS(_config=NS(preserve_mtp=True))
+        mx = Mock()
+        mx.get_active_memory.return_value = 83_750_000_000
+        row = 18_800_640
+        for budget, expected in ((86_000_000_000, 86), (87_000_000_000, 90), (90_000_000_000, 94)):
+            banks = [NS(capacity=86, expert_bytes=row, plan=NS(count=384),
+                        slot_of={}, _ahead={}) for _ in range(40)]
+            for bank in banks:
+                bank._resize = lambda n, b=bank: setattr(b, "capacity", n)
+            model.layers = [NS(ffn=NS(experts=NS(slots=b))) for b in banks]
+            with patch.dict("os.environ", BADGER_DEEPSEEK_BALANCE="1",
+                            BADGER_DEEPSEEK_FIT="1", BADGER_DEEPSEEK_HOT="1",
+                            BADGER_DEEPSEEK_RETAIN="1", BADGER_DEEPSEEK_KEEP_DECODE="1"):
+                cache.tune(mx, model, budget)
+            layout = cache.capacities(expected) if expected >= 90 else [86] * 40
+            self.assertEqual([b.capacity for b in banks], layout)
+            self.assertEqual(all(hasattr(b, "_badger_verified") for b in banks), expected >= 90)
+            self.assertLessEqual(mx.get_active_memory() + row * (sum(layout) - 40 * 86), budget)
+
     def test_sample_counts_nested_calls_once(self):
         bank = NS(misses=0, hits=0)
 

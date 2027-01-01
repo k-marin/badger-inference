@@ -11,6 +11,38 @@ from badger_inference.adapters import deepseek_v41 as v41
 
 
 class Speculation(unittest.TestCase):
+    def test_measured_respects_stops_room_and_bad_confidence(self):
+        s = ds.VerificationSchedule()
+        ids = [2, 3, 4, 5, 6]
+        self.assertEqual(s.select(ids, [1.] * 5, 6, set()), ids)
+        self.assertEqual(s.select(ids, [1.] * 5, 3, set()), ids[:2])
+        self.assertEqual(s.select(ids, [1.] * 5, 6, {3}), [2])
+        self.assertEqual(s.select(ids, [1., float("nan"), 1., 1., 1.], 6, set()), [2])
+        self.assertEqual(s.select(ids, [1.] * 5, 1, set()), [])
+        self.assertEqual(s.select(ids, [.1] * 5, 6, set()), [])
+
+    def test_measured_labels_only_reached_positions_including_bonus(self):
+        s = ds.VerificationSchedule()
+        self.assertEqual(s.select([1, 2, 3], [.99, .1, .2], 4, set()), [1])
+        s.observe(1, 1, 2, .2)
+        self.assertEqual(s.labels, {(0, 9): (1, 1), (1, 1): (1, 1)})
+        self.assertEqual(s.pending, [])
+        s.select([1, 2, 3], [.99] * 3, 4, set())
+        s.observe(3, 0, 4, .3)
+        self.assertEqual(s.labels, {(0, 9): (1, 2), (1, 1): (1, 1)})
+        self.assertEqual(ds.VerificationSchedule().labels, {})
+
+    def test_measured_avoids_a_costly_shape_and_ignores_compilation(self):
+        s = ds.VerificationSchedule()
+        self.assertEqual(s.select([1, 2], [1., 1.], 3, set()), [1, 2])
+        s.observe(2, 2, 3, 12.)
+        self.assertIsNone(s.unit)
+        for _ in range(14):
+            for n, latency in ((1, .14), (2, .33)):
+                s.select([1, 2][:n], [1.] * n, 3, set())
+                s.observe(n, n, 3, latency)
+        self.assertEqual(s.select([1, 2], [1., 1.], 3, set()), [1])
+
     def test_cut_probability_stop_and_room(self):
         self.assertEqual(ds.clip([1, 2, 3], [.8, .8, .8], 3, set()), [1, 2])
         self.assertEqual(ds.clip([1, 2], [.95, 1], 3, {2}), [1])
@@ -74,7 +106,7 @@ class Speculation(unittest.TestCase):
         with self.assertRaises(RuntimeError):
             draft.commit(np.zeros((1, 3, 1)), 22078, 2)
 
-    def run_stream(self, lookup, failed=False):
+    def run_stream(self, lookup, failed=False, measured=False):
         # Target predicts 1, 2, ... through EOS 16. Some drafts are deliberately wrong.
         eye = np.eye(21)
         self.prefix = NS(ids=[], kv=[], heartbeat=Mock(), reset=Mock())
@@ -93,9 +125,13 @@ class Speculation(unittest.TestCase):
 
         forward.mtp_partial_rollback = rollback
         draft = NS(append=Mock(), proposed=0, accepted=0, blocks=0)
+        if measured:
+            draft.schedule = ds.VerificationSchedule()
 
         def propose(root, room, stops):
             seq = {1: [2, 3, 19, 20], 4: [], 5: [18]}.get(root, [root+1])
+            if measured:
+                return draft.schedule.select(seq, [1.] * len(seq), room, stops)
             return [t for t in seq[:room] if t not in stops]
 
         def commit(rows, offset, n):
@@ -114,6 +150,13 @@ class Speculation(unittest.TestCase):
         draft = self.run_stream(15)
         self.assertEqual(self.rollbacks, [(2, 4), (10, 10)])
         self.assertEqual(draft.accepted, 2)
+
+    def test_measured_lookup_rejection_and_zero_draft(self):
+        draft = self.run_stream(15, measured=True)
+        self.assertEqual(self.rollbacks, [(2, 4), (10, 10)])
+        self.assertEqual(draft.schedule.visits, [1, 0, 0, 0, 1, 0])
+        self.assertEqual(draft.schedule.labels[(2, 9)], (0, 1))
+        self.assertNotIn((3, 9), draft.schedule.labels)
 
     def test_rejection_and_low_confidence(self):
         self.run_stream(0)

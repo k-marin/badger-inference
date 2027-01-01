@@ -10,13 +10,15 @@ from pathlib import Path
 from tokenizers import Tokenizer
 
 
-def stream(alias, profile, key, tok, prompt, limit, *, lookup=None, dspark=None):
+def stream(alias, profile, key, tok, prompt, limit, *, lookup=None, dspark=None, rows=None):
     body = dict(model=alias, stream=True, max_tokens=limit, temperature=0,
                 messages=[dict(role="user", content=prompt)])
     if lookup is not None:
         body["badger_lookup"] = lookup
     if dspark is not None:
         body["badger_mtp_depth"] = dspark
+    if rows is not None:
+        body["badger_verify_rows"] = rows
     client = http.client.HTTPConnection("127.0.0.1", profile["port"], timeout=1800)
     chunks = []
     reason = None
@@ -63,8 +65,11 @@ def main():
     parser.add_argument("--prompt", action="append", help="repeat for a rotation of tasks")
     parser.add_argument("--tokens", type=int, default=28)
     parser.add_argument("--repeats", type=int, default=1)
-    parser.add_argument("--compare-dspark", type=int, choices=range(1, 6), metavar="DEPTH",
-                        help="compare greedy and DSpark 1..5 on one V4.1 server with lookup off")
+    pair = parser.add_mutually_exclusive_group()
+    pair.add_argument("--compare-dspark", type=int, choices=range(1, 6), metavar="DEPTH",
+                      help="compare greedy and DSpark 1..5 on one V4.1 server with lookup off")
+    pair.add_argument("--compare-rows", action="store_true",
+                      help="compare auto and measured on V4.1 served with --verify-rows measured")
     parser.add_argument("--show", action="store_true", help="also print model text")
     args = parser.parse_args()
     if min(args.tokens, args.repeats) < 1:
@@ -77,28 +82,31 @@ def main():
         "Write a Swift function that returns the sum of two Int arguments. Return only the code.",
         "Write a Swift function that reverses a string. Return only the code.",
     ]
-    if args.compare_dspark:
-        paired = {0: [], args.compare_dspark: []}
+    if args.compare_dspark or args.compare_rows:
+        field = "rows" if args.compare_rows else "depth"
+        modes = ("auto", "measured") if args.compare_rows else (0, args.compare_dspark)
+        paired = {mode: [] for mode in modes}
         for r in range(args.repeats):
             for n, prompt in enumerate(prompts, start=1):
-                order = (0, args.compare_dspark)
+                order = modes
                 if (r + n - 1) % 2:
                     order = order[::-1]
                 reference = None
-                for depth in order:
+                for mode in order:
+                    options = dict(rows=mode) if args.compare_rows else dict(dspark=mode)
                     text, row = stream(args.alias, profile, key, tok, prompt, args.tokens,
-                                       lookup=0, dspark=depth)
+                                       lookup=0, **options)
                     if reference is not None and (text, row["reason"]) != reference:
                         raise ValueError(f"Different responses for task {n} on repeat {r+1}")
                     reference = text, row["reason"]
-                    print(json.dumps(dict(repeat=r+1, task=n, depth=depth, **row)), flush=True)
+                    print(json.dumps({"repeat": r+1, "task": n, field: mode, **row}), flush=True)
                     if args.show:
                         print(text, flush=True)
                     if row["tps"] is not None:
-                        paired[depth].append(row["tps"])
-        for depth, rates in paired.items():
-            print(json.dumps(dict(depth=depth, measured=len(rates),
-                                  median=statistics.median(rates) if rates else None)))
+                        paired[mode].append(row["tps"])
+        for mode, rates in paired.items():
+            print(json.dumps({field: mode, "measured": len(rates),
+                              "median": statistics.median(rates) if rates else None}))
         return
     rows = []
     seen = {}

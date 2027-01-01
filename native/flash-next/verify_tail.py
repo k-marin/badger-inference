@@ -21,8 +21,12 @@ def check(kernels, tails):
 
     d, i, k, g, bank = 2560, 640, 10, 4, 48
     mx.random.seed(117)
-    columns = kernel("tail_columns", "x order gw gs gb uw us ub shw shs shb suw sus sub sgw sgs sgb",
-                     "result gates", "#define HYBRID 1\n#define VECTOR_Q4 1\n" + extract("badgerColumnSource"))
+    # Use the scalar-load kernel for the full reference so a lane or
+    # column mix-up in the vectorized 640-input tail cannot cancel out.
+    inputs = "x order gw gs gb uw us ub shw shs shb suw sus sub sgw sgs sgb"
+    source_q4 = "#define HYBRID 1\n" + extract("badgerColumnSource")
+    reference_columns = kernel("full_columns", inputs, "result gates", source_q4)
+    columns = kernel("tail_columns", inputs, "result gates", "#define VECTOR_Q4 1\n" + source_q4)
     routers, mergers = {}, {}
     for limit in [k, *tails]:
         define = "" if limit == k else f"#define BADGER_TAIL_K {limit}\n"
@@ -34,6 +38,9 @@ def check(kernels, tails):
     def rand(n):
         return mx.random.uniform(-1, 1, (n,), dtype=mx.float16)
 
+    def group_size(width):
+        return 2 if width < 6 else 3
+
     def weights(n, bits, size):
         words = mx.random.randint(0, 256, (n * bits // 8,), dtype=mx.uint8).view(mx.uint32)
         return [words, rand(n // size) * (.02 if bits == 4 else .001), rand(n // size) * .01]
@@ -43,12 +50,21 @@ def check(kernels, tails):
     down = down + down + shared + shared
     mx.eval(*up, *down, *scalar)
     checked, blocks = 0, 0
+    # Packed rows are [anchor, primary suffix, sibling suffix]. Include a
+    # pair, a triple and a triple beyond the eight-row linear decode limit.
+    sibling_starts = {4: 3, 8: 4, 12: 7}
     for s in range(1, 17):
         x, hyper, inject = rand(s*d), rand(s*g*d), rand(s*g)
-        cap = 2 if s < 6 else 3
+        cap = group_size(s)
         for pool in (bank, k):
             values = mx.random.uniform(-3, 3, (s, pool))
             values[:, 0] = 4
+            split = sibling_starts.get(s) if pool == bank else None
+            if split is not None:
+                # Only the final primary row and first sibling rows pick
+                # expert 1. Its entire group survives the reduced tail mask.
+                values[:, 1] = -4
+                values[split-1:split+cap-1, 1] = 5
             values = mx.pad(values, ((0, 0), (0, 512-pool)), constant_values=-100)
 
             def route(limit, mode):
@@ -82,10 +98,22 @@ def check(kernels, tails):
                     assert 1 <= n <= cap, (s, pool, limit, expert, n)
                     actual.append((expert, [(packed >> (8*t)) & 255 for t in range(n)]))
                 assert sorted(actual) == sorted(expected), (s, pool, limit, "destinations")
+                if split is not None:
+                    cross = [row*(k+1) for row in range(split-1, split+cap-1)]
+                    assert (1, cross) in actual, (s, limit, "cross-branch group")
+                    # Count the groups needed if the same retained rows were
+                    # dispatched separately, without duplicating the anchor.
+                    separate = 0
+                    a, b = group_size(split), group_size(s-split)
+                    for dest in slots.values():
+                        left = sum(slot < split*(k+1) for slot in dest)
+                        separate += (left+a-1)//a + (len(dest)-left+b-1)//b
+                    assert len(actual) < separate, (s, limit, len(actual), separate)
 
                 def run(data, first):
                     threads = 128 if first else 256
-                    return columns(
+                    projection = reference_columns if limit == k else columns
+                    return projection(
                         inputs=[data, order, *(up if first else down), *scalar],
                         template=[("D", d), ("I", i), ("K", k), ("S", s), ("GS", 64), ("UP", int(first))],
                         grid=(80*threads, live, 1), threadgroup=(threads, 1, 1),

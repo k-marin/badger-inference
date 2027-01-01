@@ -175,6 +175,10 @@ model=mlx-community-DeepSeek-V4.1-Flash-1214-oQ4e-ngram-mtp
 
 Compact mode is on by default for DeepSeek V4.1. It asks for brief narration and fewer redundant tool calls without setting length, styling or file-count targets. Explicit requirements take precedence. It preserves the user's message, editor instructions, tool definitions, output limit and tool validation. Use `--no-compact-agent` for the ordinary generation style.
 
+For multiple new files, compact mode asks DeepSeek to create one complete file per response and wait for the editor result before continuing. With automatic tool selection, when the first invocation is a recognized `create` or `create_file` call, Badger closes the outer DSML block as soon as the model finishes that invocation. This works with `BADGER_DEEPSEEK_WEB=0`. Each file gets a fresh response budget. The editor still receives only validated calls and controls whether to run them.
+
+If a tool request reaches the output limit before the block closes, Badger reports the limit and withholds the whole unfinished block. Check the editor's previous results before retrying. For a file too large for one response, ask for a smaller initial file followed by focused edits.
+
 With compact mode enabled the server also caches a complete prefix of up to 12,288 system tokens in RAM. The prefix matters because workspace paths and changing context can invalidate the later tokens. The log must show `restored system prefix` before counting a new chat as a system-cache hit. To control this independently, set `BADGER_DEEPSEEK_SYSTEM_CACHE=0` or `1`. This requires automatic prefill and prefix reuse. Disabling the extra snapshot can be faster for one cold request. Use `BADGER_DEEPSEEK_METAL=0` to keep the standard decoder with the automatic scheduler.
 
 For repeated requests in one workspace, try `BADGER_DEEPSEEK_SYSTEM_TOKENS=20000`. Set this to a size below the exact common token count in your logs. It always stops before that user's text and never exceeds the configured cap (4,096–22,528). A single changed token invalidates the entire snapshot. Prefer the default 12,288 when switching projects. Add `BADGER_PROFILE=1` to report first-token latency and generated tokens/s separately for each call.
@@ -358,6 +362,33 @@ Start a new VS Code Agent chat with this Badger model. Check startup for `V4.1 D
 - Lower `badger_mtp_depth` or `badger_lookup` independently in a chat completions request. Set both to zero for greedy comparison on the same server. This keeps the loaded weights and expert capacity fixed. For a full memory comparison restart without the head.
 - Badger tries matches from the current prompt first. Otherwise the head proposes up to five tokens. Verification stops extending the proposal when its cumulative confidence drops below 0.55. The full target verifies every retained candidate. A rejection keeps the matching prefix, restores the target cache and continues from the target's next prediction. Tool calls still pass through the same DSML parser.
 - At the 110 GB target, a measured startup reserved 8.05 GB for DSpark and allocated 72.19 GB for 3,840 expert slots, ranging from 57 to 153 per layer. Without DSpark the previous run had 80.47 GB of expert slots. Total startup MLX allocation with the head was 91.27 GB. Available memory at launch affects admission. With the head, the tested balancing policy accepts an average of 90–128 slots per layer.
+
+#### Measured DSpark verification
+
+For DeepSeek V4.1, `--verify-rows measured` chooses zero to five DSpark candidates using the estimated number of accepted tokens per second. Each request learns how long different widths take and how often candidates at each position and confidence level match. A rejected prefix gives no evidence about its later tokens. Prompt lookup has its own verification rules and does not train these estimates. All six routed experts stay active and DeepSeek still verifies every candidate.
+
+The following launch keeps the editor's tool list intact and uses in-memory prefix reuse. It requires the V4.1 Q4 profile above. Omit `--verify-rows measured` to use the previous confidence threshold policy.
+
+```sh
+BADGER_DEEPSEEK_WEB=0 BADGER_DEEPSEEK_VERIFY_GUIDE=0 BADGER_DEEPSEEK_DISK=0 \
+BADGER_DEEPSEEK_EARLY_TOKENS=0 BADGER_DEEPSEEK_SYSTEM_TOKENS=20000 \
+./examples/serve_deepseek_vscode.zsh --ram-gb 110 --verify-rows measured --vscode
+```
+
+Use [the streaming benchmark](../examples/benchmark_stream.py) with `--compare-rows` to alternate the two policies on that server. It turns off lookup, requires identical text and finish reasons for each pair and reports visible decode separately from time to first token. For manual API comparisons set `badger_verify_rows` to `auto` to turn off measured scheduling for a request. Compare with `--compare-dspark 5` to measure against greedy decoding instead.
+
+The editor profile measures actual model memory before deciding whether the budget supports balanced expert banks. It can fit up to eight more slots per layer within the same reserve. Follow-up prompts of up to 128 tokens can keep expanded banks before all layers finish warming up, provided the memory and outstanding-read checks pass.
+
+**M5 Max measurements, January 1, 2027.** [Sixteen local API runs](deepseek-verify-rows.csv) compared these policies on the same 102 GB server with both cache fixes and DSpark depth five. Python and Swift ran to 128 tokens each, then TypeScript and Rust to 192 each. Each prompt ran twice per policy with order reversed on the second pair. Python and Swift had already run on the server for a greedy comparison. Each pair produced identical text and finish reasons. These are capped generation tests, with no editor tools or application grading.
+
+| Policy | Draft tokens accepted | Expert cache misses | Pooled decode | Total time for 8 requests |
+|---|---:|---:|---:|---:|
+| Adaptive threshold | 1,000 / 1,130 | 21,534 | 21.60 t/s | 64.98 s |
+| Measured | 988 / 1,065 | 19,693 | 22.58 t/s | 64.02 s |
+
+Measured verification checked fewer proposals and took six more blocks overall. Pooled throughput rose 4.5% across 1,272 tokens after the first per policy, with a 1.5% reduction in total elapsed time. Rust alone slowed from 20.68 to 20.21 t/s. Cache state and request order affected the results. The second request was faster in every pair. These timings do not establish a speedup for an entire VS Code task.
+
+**VS Code Agent check.** The 110 GB command above ran a text-only Python function request twice in separate chats, with 27 available tools, 22,429 input tokens and 100 generated tokens each time. The first response took 64.0 seconds, including 57.05 seconds to first token, at 14.20 t/s during decode. The second took 36.5 seconds, including 29.47 seconds to first token, at 14.07 t/s. Both used measured scheduling. The second restored 20,000 tokens in 8.32 seconds. Expert cache management and reads took about 50 ms per generated token in both runs. No tools ran.
 
 #### Paired generation tests on the M5 Max
 

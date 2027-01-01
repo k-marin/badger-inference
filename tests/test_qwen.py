@@ -52,6 +52,19 @@ class TestQwen(unittest.TestCase):
             with self.assertRaises(ValueError):
                 qwen.parse(invalid, self.tools)
 
+    def test_flash_retry_reports_declared_type_without_rejected_values(self):
+        chat = Mock()
+        chat.apply_chat_template.return_value = [1]
+        body = dict(messages=[dict(role="user", content="Read the note")],
+                    tools=[dict(type="function", function=self.tools["view"])])
+        with self.assertRaises(qwen.InvalidArguments) as rejected:
+            qwen.parse(self.xml.replace("12", "PRIVATE_VALUE"), self.tools)
+        qwen.prepare(chat, body, flash=True, retry=rejected.exception)
+        feedback = chat.apply_chat_template.call_args.args[0][-1]["content"]
+        self.assertIn('"line":"integer"', feedback)
+        self.assertNotIn("Missing required keys", feedback)
+        self.assertNotIn("PRIVATE_VALUE", feedback)
+
     def test_split(self):
         self.assertEqual(qwen.split("Read\n<tool_"), ("Read\n", None))
         self.assertEqual(qwen.split("Read\n<tool_call>" + self.xml), ("Read\n", self.xml))

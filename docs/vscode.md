@@ -1,5 +1,32 @@
 # Visual Studio Code and local API
 
+## Automatic model switching
+
+With the manager running, choose a model under **Badger** in a fresh VS Code chat and send a message. The first authenticated chat or token-count request starts the selected server. Opening the picker, listing models and polling health leave the current model in memory. A cold start can take tens of seconds. Streaming clients receive a comment every five seconds while waiting.
+
+The manager owns the existing profile ports on loopback. It serializes requests, finishes the active response before switching and unloads its previous child before starting another. A switch discards the previous in-memory prompt cache. After 30 idle minutes it frees the model while continuing to listen. It does not unload other applications. Use `./badger status ALIAS` for the loaded model. The manager's `/ready` endpoint reports listener readiness and a separate `loaded` flag.
+
+To run in the foreground, stop standalone Badger servers first, register the desired aliases with `./badger vscode ALIAS`, then run:
+
+```sh
+./badger manager --idle-minutes 30
+```
+
+Use zero minutes to keep the last model loaded. Stop the manager before using the standalone launch commands below. Restart it after adding a profile or changing ports or launch options. If installed as a macOS login agent, use these commands to stop it and start it again:
+
+```sh
+launchctl bootout gui/$(id -u)/local.badger.manager
+launchctl bootstrap gui/$(id -u) ~/Library/LaunchAgents/local.badger.manager.plist
+```
+
+By default the manager runs `./badger serve ALIAS` with the saved profile. Optional `~/.config/badger-inference/manager.json` settings are keyed by alias. Merge overrides with any existing settings. For example, `{"flash-next":{"args":["--preset","fast"]}}` enables the full-expert DFlash2 preset. Each entry also accepts an `env` object with string-valued `BADGER_` options. Only the DeepSeek V4.1 Flash 1214 alias supports `"deepseek_vscode": true` to use the tuned VS Code launcher. Keep the editor's advertised token limits in sync with launch overrides. Never supply `--vscode` to a managed child because it uses a private port.
+
+## Flash Next Q4
+
+After [setting up the local draft](flash-presets.md#setup), launch the M5 configuration with `./badger serve flash-next --preset fastest --vscode`. It uses approximate verification with five experts on later rows. Choose `--preset fast` for ten experts throughout, or `--preset normal` to use the built-in draft.
+
+Wait for **Badger ready** and open a new Agent chat with **flash-next (Badger)**. The three presets share one VS Code entry. Check the active preset with `./badger status flash-next`. To switch, stop the current server and start the next preset. See [launch commands and measured trade-offs](flash-presets.md).
+
 ## Register a model
 
 ```sh
@@ -7,7 +34,7 @@ cd ~/dev/badger-inference
 ./badger serve muse-spark --vscode
 ```
 
-The server binds to 127.0.0.1, loads the base weights, and registers a **Badger / muse-spark** custom endpoint. Each ID gets one group. In VS Code Chat, choose **muse-spark (Badger)**. Start a fresh chat after switching models. If necessary use ⌘⇧P and **Developer: Reload Window**. The picker entry persists while the server is offline. Start the same server again before sending a request.
+The server binds to 127.0.0.1, loads the base weights, and adds the model to the shared **Badger** provider. Registration also consolidates older per-model Badger groups. In VS Code Chat, choose **muse-spark (Badger)**. Start a fresh chat after switching models. If necessary use ⌘⇧P and **Developer: Reload Window**. The picker entry persists while the server is offline. Start the same server again before sending a request when using standalone mode.
 
 Use `./badger serve qwen-coder --vscode` for Qwen. Select **qwen-coder (Badger)** in Ask or Agent. Qwen3-Coder-Next, [Flash Next](../native/flash-next/README.md), Muse and [DeepSeek V4.1 Flash 1214](deepseek-glm.md#deepseek-v41-flash-1214) support functions. For Agent mode, retain manual permissions and start with a read-only instruction such as “List the workspace root with the directory tool. Make no changes.” VS Code provides tool definitions, executes approved calls, and passes results back. The server has no commands to access the workspace itself. Check all proposed edits and shell commands.
 
@@ -21,9 +48,9 @@ For V4.1, restart the server with `--vscode` after upgrading from the text-only 
 ./badger vscode muse-spark --remove
 ```
 
-Registration edits the stable macOS VS Code file `~/Library/Application Support/Code/User/chatLanguageModels.json`. It requires a JSON array. Comments or trailing commas cause a parse error before a write. A private copy of the old file goes in `~/.config/badger-inference/backups`. The writer verifies the replacement, updates the one Badger group and leaves other groups intact. Re-registering replaces manual changes inside that group. To remove just the Badger entry, use the remove command. Restoring an entire backup would also undo unrelated later edits.
+Registration edits the stable macOS VS Code file `~/Library/Application Support/Code/User/chatLanguageModels.json`. It requires a JSON array. Comments or trailing commas cause a parse error before a write. A private copy of the old file goes in `~/.config/badger-inference/backups`. The writer verifies the replacement, updates the one Badger group and leaves other groups intact. Re-registering updates only the selected model and preserves the other entries. To remove just the Badger entry, use the remove command. Restoring an entire backup would also undo unrelated later edits.
 
-Each profile has a random local key in `~/.config/badger-inference/ID.key`. VS Code receives a copy in the provider settings and a dedicated X-Badger-Key header. Protect the settings file and backups. Avoid committing or sharing those files. Badger does not reuse the oMLX API key. Do not expose the loopback service on a public network.
+Each profile has a random local key in `~/.config/badger-inference/ID.key`. VS Code stores each key in that model’s `X-Badger-Key` request header. The shared provider uses a placeholder for its API key. Protect the settings file and backups. Avoid committing or sharing those files. Badger does not reuse the oMLX API key. Do not expose the loopback service on a public network.
 
 ## Token speed in Agent chat
 

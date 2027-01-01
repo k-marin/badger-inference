@@ -88,7 +88,7 @@ private final class FlashPrefix {
   private(set) var sharedEnd = 0
   private var points = [Slot: Point]()
   var tuner = FlashTuner()
-  var treeCosts = FlashTreeCosts()
+  var treeCosts = FlashTreeCosts(separateWide: compactFork)
   private(set) var target = [KVCache]()
   func adopt(_ selected: [KVCache]) { target = selected }
   private(set) var draft = [KVCache]()
@@ -888,7 +888,9 @@ struct FlashBestTree {
   }
 }
 
-private let sharedBranch = ProcessInfo.processInfo.environment["BADGER_SHARED_BRANCH"] == "1"
+let adaptiveFork = ProcessInfo.processInfo.environment["BADGER_ADAPTIVE_FORK"] == "1"
+private let compactFork = ProcessInfo.processInfo.environment["BADGER_COMPACT_FORK"] == "1"
+private let sharedBranch = adaptiveFork || ProcessInfo.processInfo.environment["BADGER_SHARED_BRANCH"] == "1"
 private let gpuPlan = ProcessInfo.processInfo.environment["BADGER_GPU_PLAN"] == "1"
 private let tuneRows = ProcessInfo.processInfo.environment["BADGER_TUNE_ROWS"] == "1"
 private let cycleMS = ProcessInfo.processInfo.environment["BADGER_CYCLE_MS"].flatMap(Double.init)
@@ -1031,6 +1033,7 @@ private func speculate(
   let budgeted = confidence && ProcessInfo.processInfo.environment["BADGER_EXPERT_BUDGET"] == "1"
   var expertBudget = DFlash2.ExpertBudget()
   var feedback = FlashTreeFeedback(ranked: rankTree)
+  var planner = adaptiveFork ? FlashAdaptiveFork(compactFallback: compactFork) : nil
   var changedPaths = 0
   var rankedRounds = 0, rankedRows = 0, displaced = 0, siblingLabels = 0
   var ready: MLXArray?
@@ -1101,6 +1104,9 @@ private func speculate(
       }
       if let cycleMS { log("Flash cycle target ms=\(cycleMS)") }
       if gpuPlan { log("Flash scheduled rows enabled lazy=\(!tree)") }
+      if let planner {
+        log("Flash adaptive fork labels=\(planner.labels) misses=\(planner.misses) runnerHits=\(planner.runnerHits) covered=\(planner.covered) resized=\(planner.resized) displaced=\(planner.displaced) width/visits/ms \(prefix.treeCosts.report)")
+      }
       if sharedBranch { log("Flash shared branch commits=\(forks)") }
       if rerank { log("Flash draft lookahead changed=\(changedPaths)") }
       if let ranker = candidateRanker {
@@ -1152,8 +1158,9 @@ private func speculate(
     } else if let dflash {
       flushFeatures()
       if profile, let prefix = vocabulary?.prefix { vocabularyRounds[prefix, default: 0] += 1 }
-      let path = ready ?? dflash.propose(model, anchor: current, confidence: confidence, tree: tree || rerank || confidenceRerank,
-                                draftPrefix: vocabulary?.prefix, replay: req.replay?[count...], history: match?.path)
+      let path = ready ?? dflash.propose(model, anchor: current, confidence: confidence,
+        tree: tree || rerank || confidenceRerank || adaptiveFork, draftPrefix: vocabulary?.prefix,
+        replay: req.replay?[count...], history: match?.path)
       ready = nil
       if scheduled || (overlapEnabled && !confidence) { asyncEval(path) }
       proposals = confidence && !scheduled ? path : path[0...depth]
@@ -1199,6 +1206,7 @@ private func speculate(
     var branches = [FlashFork]()
     var ranked: FlashBestTree?
     var lattice: [Int32]?
+    var evidence: [Int32]?
     var rankedWinner: Int?
     var block: [Int32]
     let lazyTarget = scheduled || (overlapEnabled && dflash != nil && !confidence && copied == nil)
@@ -1211,6 +1219,8 @@ private func speculate(
       block = [] // Submit the target graph before reading draft IDs on the host.
     } else if let proposals {
       var values = proposals.asArray(Int32.self)
+      let limit = depth
+      if adaptiveFork { evidence = match == nil ? values : Array(values.prefix(71)) }
       if let match, var controller = blender {
         ranks = Array(values.suffix(7))
         values.removeLast(7)
@@ -1244,7 +1254,6 @@ private func speculate(
         scores = values[8..<15]
         // Keep the calibrated primary depth. The row budget only caps
         // verification work and never forces a longer primary path.
-        let limit = depth
         if trimDraft {
           depth = DFlash2.trimmedDepth(scores, path: values, limit: limit, remaining: req.count - count,
                                        stops: req.stops, schedule: schedule)
@@ -1270,6 +1279,13 @@ private func speculate(
         }
       } else {
         block = values
+      }
+      if let evidence, let choice = planner?.plan(evidence, block: block, limit: limit,
+          remaining: req.count - count, stops: req.stops, schedule: schedule,
+          costs: prefix.treeCosts, protect: match != nil) {
+        block = choice.block
+        depth = block.count - 1
+        if let fork = choice.fork { branches = [fork] }
       }
       if depth > 1 {
         for layer in draft where layer.trim(depth - 1) != depth - 1 { throw AdapterError.request }
@@ -1404,6 +1420,10 @@ private func speculate(
     }
     if let sibling { rescued += kept - sibling.common }
     candidateRanker?.observe(predicted.prefix(min(kept, req.count - count)))
+    if let evidence, req.replay == nil {
+      planner?.observe(evidence, verified: predicted.prefix(min(kept, req.count - count)),
+                       stops: req.stops, fork: branches.first)
+    }
     if let lattice {
       feedback.observe(lattice, winners: predicted.prefix(min(kept, req.count - count)))
     } else if let ranked {
@@ -1494,7 +1514,15 @@ private func speculate(
     pending = MLXArray(Array(predicted.prefix(kept))).reshaped(1, -1)
     // Verification has synchronized on the GPU and cache commit is complete.
     // Exclude replay diagnostics from draft time and never learn from cache checks.
-    if costTree && !treeCheck, let ranked {
+    // Per-dispatch traces change launch latency. Use identical timing priors
+    // for both GPU diagnostics so tracing cannot change the proposed widths.
+    if evidence != nil && depth <= 7 && !treeCheck && !gpuTrace && req.replay == nil {
+      // depth is the original primary width even after a sibling wins.
+      // Include synchronized target work and host commit in cycle cost.
+      let rows = depth + 1 + (branches.first?.suffix.count ?? 0)
+      prefix.treeCosts.record(rows: rows, fork: !branches.isEmpty,
+                              ms: 1000 * (ProcessInfo.processInfo.systemUptime - begin))
+    } else if costTree && !treeCheck, let ranked {
       let rows = ranked.block.count + ranked.forks.reduce(0) { $0 + $1.suffix.count }
       let elapsed = req.replay == nil ? ProcessInfo.processInfo.systemUptime - begin : finished - verify + 0.0026
       prefix.treeCosts.record(rows: rows, fork: !ranked.forks.isEmpty, ms: elapsed * 1000)
@@ -1531,7 +1559,7 @@ private func serve(_ root: URL) throws {
                         "BADGER_BEST_TREE", "BADGER_SHARED_BRANCH", "BADGER_GPU_PLAN", "BADGER_COST_TREE", "BADGER_FUSED_RESIDUAL", "BADGER_REPLAY",
                         "BADGER_VECTOR_Q4", "BADGER_DRAFT_TOPK", "BADGER_RANK_TREE", "BADGER_FULLK_MOE",
                         "BADGER_STREAM_Q4", "BADGER_TRIM_DRAFT", "BADGER_TILED_INPUTS", "BADGER_CONFIDENCE_RERANK",
-                        "BADGER_AGENT_RESUME", "BADGER_BLOCKED_QSA", "BADGER_DRAFT_KV", "BADGER_WIDE_LOOKUP", "BADGER_BLEND_LOOKUP",
+                        "BADGER_AGENT_RESUME", "BADGER_BLOCKED_QSA", "BADGER_DRAFT_KV", "BADGER_WIDE_LOOKUP", "BADGER_BLEND_LOOKUP", "BADGER_ADAPTIVE_FORK",
                         "BADGER_PACKED_Q4", "BADGER_PACKED_EXACT", "BADGER_COMPACT_THREE", "BADGER_TILED_HEAD",
                         "BADGER_DRAFT_QKV", "BADGER_WIDE_SHORTLIST", "BADGER_ADAPTIVE_SHORTLIST", "BADGER_COLUMN_COST",
                         "BADGER_ROUTER_REUSE", "BADGER_TUNE_ROWS", "BADGER_COLUMN_MOE", "BADGER_EXPERT_BUDGET", "BADGER_FUSE_RECURRENT", "BADGER_DRAFT_LOOKAHEAD", "BADGER_PERSISTENT", "BADGER_DENSITY"] {
@@ -1550,6 +1578,22 @@ private func serve(_ root: URL) throws {
   guard (1...10).contains(tailExperts), (env["BADGER_TAIL_EXPERTS"] ?? "10") == String(tailExperts) else {
     log("BADGER_TAIL_EXPERTS must be an integer from 1 to 10")
     throw AdapterError.request
+  }
+  if compactFork && !adaptiveFork {
+    log("BADGER_COMPACT_FORK requires BADGER_ADAPTIVE_FORK")
+    throw AdapterError.request
+  }
+  if adaptiveFork {
+    let required = ["BADGER_COMPACT_DELTA", "BADGER_DRAFT_TOPK", "BADGER_FLASH_PAIR",
+                    "BADGER_HYBRID_MOE", "BADGER_COLUMN_MOE", "BADGER_DIRECT_METAL"]
+    guard trimDraft, tiledInputs, required.allSatisfy({ env[$0] == "1" }),
+          env["BADGER_SHARED_BRANCH"] != "1", env["BADGER_STREAM_Q4"] != "1",
+          env["BADGER_PACKED_Q4"] != "1", env["BADGER_FLASH_Q8_SLOTS"] == nil,
+          env["BADGER_EXPERTS", default: "grouped"] == "grouped",
+          !treeCheck || treeDiagnostic == "isolated" else {
+      log("BADGER_ADAPTIVE_FORK requires trimmed, tiled DFlash2 with compact state, ranked drafts and direct paired hybrid Q4 columns")
+      throw AdapterError.request
+    }
   }
   if blendLookup {
     guard lookupEnabled, copyEnabled, trimDraft, env["BADGER_DRAFT_TOPK"] == "1" else {
@@ -1621,7 +1665,7 @@ private func serve(_ root: URL) throws {
     log("BADGER_BEST_TREE requires BADGER_DFLASH_TREE without pruning or lookahead")
     throw AdapterError.request
   }
-  if sharedBranch && !treeEnabled {
+  if sharedBranch && !treeEnabled && !adaptiveFork {
     log("BADGER_SHARED_BRANCH requires BADGER_DFLASH_TREE")
     throw AdapterError.request
   }
@@ -1727,7 +1771,7 @@ private func serve(_ root: URL) throws {
     throw AdapterError.request
   }
   if ((treeEnabled || overlapEnabled) && draftPath == nil) || (treeEnabled && fastVerification)
-      || (treeCheck && !treeEnabled) {
+      || (treeCheck && !treeEnabled && !adaptiveFork) {
     log("Overlap requires DFlash2. Tree checking requires strict DFlash2 tree verification.")
     throw AdapterError.request
   }
@@ -1747,6 +1791,10 @@ private func serve(_ root: URL) throws {
   }
   let compactDelta = ProcessInfo.processInfo.environment["BADGER_COMPACT_DELTA"] == "1"
   log("Flash compact recurrent checkpoints enabled=\(compactDelta)")
+  if adaptiveFork {
+    let frozen = treeCheck || env["BADGER_GPU_TRACE"] != nil
+    log("Flash adaptive fork enabled, cycle cost " + (frozen ? "fixed for diagnostics" : "measured"))
+  }
   log("Flash DFlash2 tree=\(treeEnabled) check=\(treeDiagnostic) overlap=\(overlapEnabled)")
   log("Flash DFlash2 lookup enabled=\(draftPath != nil && copyEnabled && lookupEnabled)")
   log("Flash prompt copy enabled=\(draftPath == nil && copyEnabled)")
@@ -1886,7 +1934,8 @@ private func serve(_ root: URL) throws {
     let flags = enabled.isEmpty ? "" : " kernels=" + enabled.joined(separator: ",")
     let work = (trimDraft ? " trim" : "") + (tailExperts < 10 ? " tail=\(tailExperts)" : "")
     let options = (tiledInputs ? " tiled-inputs" : "") + (confidenceRerank ? " rerank" : "")
-      + (blendLookup ? " blend" : "")
+      + (blendLookup ? " blend" : "") + (adaptiveFork ? " adaptive-fork" : "")
+      + (compactFork ? " compact-fork" : "")
     emit("ready \(contextLimit) \(outputLimit)\(extra)" + (dflash == nil ? "" : " dflash2" + suffix) + work + options + flags)
   } else {
     emit("ready")

@@ -234,18 +234,15 @@ class Slots:
             if self.reader:
                 # Issue all other demand reads before joining a predicted
                 # read. Its private buffer can never race a live slot.
-                reserved = self.ahead.reserved(self) if self.ahead else None
-                jobs = [(i, mapping[i]) for i in missing if i != reserved]
+                reserved = self.ahead.reservations(self) if self.ahead else ()
+                jobs = [(i, mapping[i]) for i in missing if i not in reserved]
                 if jobs:
                     self.read_many(bank, jobs)
                 if self.ahead:
-                    loaded = self.ahead.finish(self, missing)
-                    if loaded:
-                        i, data = loaded
-                        for view, row in zip(bank.views, data):
-                            np.copyto(view[mapping[i]], row[0])
-                    elif reserved in missing:
-                        self.read_many(bank, [(reserved, mapping[reserved])])
+                    loaded = self.ahead.consume(self, missing, mapping, bank.views)
+                    retry = [(i, mapping[i]) for i in missing if i in reserved and i not in loaded]
+                    if retry:
+                        self.read_many(bank, retry)
                 missing = []
             # Fill the queue even on a single miss. For a large prefill
             # keep one task per expert to bound submission overhead.

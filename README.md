@@ -16,6 +16,18 @@ For the model-specific tuning and test procedure, see the [architecture guide](a
 
 For large Muse checkpoints, the [native reader and verified edit guide](native/muse/README.md) covers the optional build, `--muse-draft 6`, fallback switches and measured rates for new code and small edits.
 
+## Flash Next Q4 launch presets
+
+Run `./badger presets` to list the modes. Choose one server command at a time.
+
+| Command | When to use it |
+|---|---|
+| `./badger serve flash-next --preset normal --vscode` | Built-in MTP with all ten experts. No separate draft required. |
+| `./badger serve flash-next --preset fast --vscode` | M5 with DFlash2 Q8 and all ten experts. |
+| `./badger serve flash-next --preset fastest --vscode` | M5 with DFlash2 Q8 and five experts on later rows. **Approximate. Output can change.** |
+
+The [launch guide and optimization notes](docs/flash-presets.md) cover setup, memory, measurements and experimental options. The same `--preset` names work with `plan` and `run`. Omitting the option preserves the existing defaults and manual flags.
+
 For Flash Next Q4, `./badger serve flash-next --splash` selects the optional [Splash Metal backend](docs/flash-splash.md) with Badger compact mode. It needs the local 1.9.3 release and draft. Add `--splash-api` for the upstream API and scheduler.
 
 Flash Next Q4 can use [DFlash2 parallel drafting](native/flash-next/README.md#dflash2-on-flash-next-q4) with full target verification. Pass `--dflash2 DIR` to select a local draft. The default remains MTP.
@@ -23,6 +35,10 @@ Flash Next Q4 can use [DFlash2 parallel drafting](native/flash-next/README.md#df
 For Flash Next Q8 or Q4, see [predictive SSD reads and independent ANE drafting](docs/flash-ssd.md) for the opt-in MLX pager and measured results.
 
 ## Start here
+
+**VS Code automatic switching** — When the [Badger manager](docs/vscode.md#automatic-model-switching) is running, select a model under **Badger** and send a message. The manager loads it on demand and frees the previous model after any active response. Run `./badger manager` for foreground use on registered profile ports. If the login agent is already running, skip the standalone server commands below.
+
+### Standalone server
 
 On the Mac where this was built, the models and the Python environment bundled with oMLX are already available. Start with Qwen for a quick test.
 

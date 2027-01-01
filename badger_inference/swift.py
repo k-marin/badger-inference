@@ -28,6 +28,7 @@ class SwiftWorker:
             MLX_MAX_OPS_PER_BUFFER="16" if self.flash_next else "128",
         )
         if self.flash_next:
+            environment.update(getattr(store, "flash_env", {}))
             dflash2 = getattr(store, "dflash2", None)
             kernels = getattr(store, "flash_kernels", ())
             for key in ("BADGER_FLASH_PAIR", "BADGER_FLASH_WIDE", "BADGER_FLASH_INT8",
@@ -50,7 +51,7 @@ class SwiftWorker:
             for flag in ("BADGER_FUSED_RESIDUAL", "BADGER_COST_TREE", "BADGER_RANK_TREE", "BADGER_TRIM_DRAFT",
                          "BADGER_TILED_INPUTS", "BADGER_CONFIDENCE_RERANK",
                          "BADGER_AGENT_RESUME", "BADGER_BLOCKED_QSA", "BADGER_DRAFT_KV",
-                         "BADGER_WIDE_LOOKUP", "BADGER_BLEND_LOOKUP",
+                         "BADGER_WIDE_LOOKUP", "BADGER_BLEND_LOOKUP", "BADGER_ADAPTIVE_FORK", "BADGER_COMPACT_FORK",
                          "BADGER_DRAFT_TOPK", "BADGER_VECTOR_Q4", "BADGER_FULLK_MOE", "BADGER_STREAM_Q4"):
                 if environment.get(flag, "0") not in ("0", "1"):
                     raise ValueError(f"{flag} must be 0 or 1")
@@ -123,6 +124,20 @@ class SwiftWorker:
             trim = environment.get("BADGER_TRIM_DRAFT") == "1"
             rerank = environment.get("BADGER_CONFIDENCE_RERANK") == "1"
             tiled_inputs = environment.get("BADGER_TILED_INPUTS") == "1"
+            adaptive_fork = environment.get("BADGER_ADAPTIVE_FORK") == "1"
+            compact_fork = environment.get("BADGER_COMPACT_FORK") == "1"
+            if compact_fork and not adaptive_fork:
+                raise ValueError("BADGER_COMPACT_FORK requires BADGER_ADAPTIVE_FORK")
+            if adaptive_fork and (
+                not trim or not tiled_inputs or packed or tree or getattr(store, "q8_slots", 0)
+                or environment.get("BADGER_TREE_CHECK", "0") not in ("0", "isolated")
+                or environment.get("BADGER_STREAM_Q4") == "1"
+                or any(environment.get(key) != "1" for key in (
+                    "BADGER_COMPACT_DELTA", "BADGER_DRAFT_TOPK", "BADGER_FLASH_PAIR",
+                    "BADGER_HYBRID_MOE", "BADGER_COLUMN_MOE", "BADGER_DIRECT_METAL"))
+            ):
+                raise ValueError("BADGER_ADAPTIVE_FORK requires trimmed, tiled DFlash2 with compact state, "
+                                 "ranked drafts and direct paired hybrid Q4 columns")
             if environment.get("BADGER_BLEND_LOOKUP") == "1" and (
                 not trim or getattr(store, "q8_slots", 0) or environment.get("BADGER_DFLASH_LOOKUP") != "1"
                 or environment.get("BADGER_DRAFT_TOPK") != "1" or environment.get("BADGER_FLASH_COPY") == "0"
@@ -270,9 +285,13 @@ class SwiftWorker:
                 options = (" tiled-inputs" if tiled_inputs else "") + (" rerank" if rerank else "")
                 if environment.get("BADGER_BLEND_LOOKUP") == "1":
                     options += " blend"
+                if adaptive_fork:
+                    options += " adaptive-fork"
+                if compact_fork:
+                    options += " compact-fork"
                 if options:
                     if not ready.endswith(options):
-                        raise ValueError("Tiled inputs, confidence reranking or blended lookup unconfirmed. "
+                        raise ValueError("Tiled inputs, confidence reranking, blended lookup or adaptive fork unconfirmed. "
                                          "Rebuild with ./native/flash-next/build")
                     ready = ready.removesuffix(options)
                 if auto_rows:
@@ -293,6 +312,8 @@ class SwiftWorker:
             store.budget = ResidentBudget(alias, plan.gb, resident, live)
             if self.flash_next:
                 store.budget.mode = "flash-next"
+                if getattr(store, "flash_preset", None):
+                    store.budget.flash_settings = {"preset": store.flash_preset}
             store.budget.worker_pid = self.proc.pid
             store.budget.tick()
         except BaseException:

@@ -1,7 +1,9 @@
 """Swift Flash Next Q4 resident or Q8 paged experts with mapped PLE."""
 
 import os
+from pathlib import Path
 
+DEFAULT_DFLASH2 = Path("~/.cache/badger-inference/flash-next-dflash2")
 PLE = "model.layers.1.ple.ple_embedding.ngram_embedding.shards."
 # Mirror the request bounds in native/flash-next/main.swift. The checkpoint
 # advertises a larger context than this worker accepts.
@@ -185,11 +187,12 @@ def choose_plan(store, profile, requested, gb, usable):
         need = fixed + slots * row + reserve
         return Plan("flash-next", gb, need, need, usable, f"{slots}/512 Q8 experts per layer and mapped PLE")
     need = store.total - store.ple_bytes + store.ple_ram_bytes + kv + 12 * G
-    if (os.getenv("BADGER_TILED_INPUTS") == "1" and getattr(store, "dflash2", None)
+    settings = getattr(store, "flash_env", os.environ)
+    if (settings.get("BADGER_TILED_INPUTS") == "1" and getattr(store, "dflash2", None)
             and "BADGER_FLASH_M5_HEADS" in getattr(store, "flash_kernels", ())):
         store.tiled_input_bytes = TILED_INPUT_BYTES
         need += store.tiled_input_bytes
-    if os.getenv("BADGER_TILED_HEAD") == "1" and set(getattr(store, "flash_kernels", ())).intersection(
+    if settings.get("BADGER_TILED_HEAD") == "1" and set(getattr(store, "flash_kernels", ())).intersection(
         {"BADGER_FLASH_M5_HEADS", "BADGER_FLASH_M5"}
     ):
         # The original head remains available for prefill. Each 32x64 tile

@@ -23,6 +23,48 @@ def token(alias):
     return value
 
 
+def _group(groups, alias):
+    """Merge Badger's old one-model providers, preserving per-server headers and limits."""
+    provider = dict(name="Badger", vendor="customendpoint", apiType="chat-completions",
+                    apiKey="badger-local", models=[])
+    rows = {}
+    shared = False
+    kept = []
+    for group in groups:
+        name = group.get("name", "")
+        legacy = name.startswith("Badger / ")
+        if not legacy and name != "Badger":
+            kept.append(group)
+            continue
+        models = group.get("models", [])
+        owned = (group.get("vendor") == "customendpoint"
+                 and group.get("apiType") == "chat-completions"
+                 and models and all(m.get("requestHeaders", {}).get("X-Badger-Key")
+                                    and m.get("url", "").startswith("http://127.0.0.1:")
+                                    for m in models))
+        if legacy:
+            owned = owned and len(models) == 1 and models[0]["id"] == name[len("Badger / "):]
+        if not owned:
+            if name in ("Badger", "Badger / " + alias):
+                raise ValueError("Existing provider name belongs to a different configuration")
+            kept.append(group)
+            continue
+        if not legacy:
+            if shared:
+                raise ValueError("Duplicate Badger provider")
+            shared = True
+            provider.update(group)
+        if not rows:
+            kept.append(provider)
+        for model in models:
+            if model["id"] in rows:
+                raise ValueError("Duplicate Badger model ID")
+            rows[model["id"]] = model
+    if not rows:
+        kept.append(provider)
+    return kept, provider, rows
+
+
 def register(alias, p, tools, remove=False, dry=False, path=CODE, *, family=None):
     if path.is_symlink():
         raise ValueError("Refusing to replace a symlink")
@@ -30,18 +72,12 @@ def register(alias, p, tools, remove=False, dry=False, path=CODE, *, family=None
     groups = json.loads(original) if original is not None else []
     if not isinstance(groups, list):
         raise ValueError("Expected VS Code JSON array")
-    label = "Badger / " + alias
-    matches = [g for g in groups if g.get("name") == label]
-    if len(matches) > 1:
-        raise ValueError("Duplicate provider name")
-    if matches:
-        old = matches[0]
-        if old.get("vendor") != "customendpoint" or [m["id"] for m in old["models"]] != [alias]:
-            raise ValueError("Existing provider name belongs to a different configuration")
+    previous = groups
+    groups, provider, rows = _group(groups, alias)
     if remove:
-        if not matches:
+        if alias not in rows:
             return "Already absent"
-        groups.remove(matches[0])
+        del rows[alias]
     else:
         key = "preview" if dry else token(alias)
         max_input = p["input"]
@@ -60,20 +96,14 @@ def register(alias, p, tools, remove=False, dry=False, path=CODE, *, family=None
             maxOutputTokens=p["output"],
             requestHeaders={"X-Badger-Key": key},
         )
-        new = dict(
-            name=label,
-            vendor="customendpoint",
-            apiType="chat-completions",
-            apiKey=key,
-            models=[entry],
-        )
-        if matches:
-            if matches[0] == new:
-                return "Already registered"
-            groups[groups.index(matches[0])] = new
-        else:
-            groups.append(new)
-    action = ("Remove " if remove else "Register ") + label
+        rows[alias] = entry
+    if rows:
+        provider["models"] = list(rows.values())
+    else:
+        groups.remove(provider)
+    if groups == previous:
+        return "Already registered"
+    action = ("Remove " if remove else "Register ") + "Badger / " + alias
     if dry:
         return "Preview only: " + action
     if original is not None:

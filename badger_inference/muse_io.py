@@ -48,7 +48,7 @@ def load_reader():
         return None
     fn.argtypes = [c.POINTER(Range), c.c_size_t]
     fn.restype = c.c_int
-    if os.getenv("BADGER_DEEPSEEK_ASYNC") == "1":
+    if os.getenv("BADGER_DEEPSEEK_ASYNC") == "1" or os.getenv("BADGER_MUSE_ASYNC") == "1":
         try:
             start, join = lib.start_rows_checked, lib.join_rows
         except AttributeError:  # Older build, retain synchronous operation.
@@ -117,12 +117,54 @@ def read_rows(reader, specs, views, jobs):
 
 
 class Lookahead:
-    """One predicted expert in isolated CPU storage. Never write ahead to live slots."""
+    """Privately stage predictions for at most two successive layers."""
 
-    def __init__(self, pool, reader):
+    def __init__(self, pool, reader, width=1):
         self.pool, self.reader = pool, reader
+        if not 1 <= width <= 4:
+            raise ValueError("Muse prefetch width must be 1..4")
+        self.width = width
+        self.batches = {}
+        self.spare = []
+        self.early = hasattr(reader, "batch") and os.getenv("BADGER_MUSE_EARLY") == "1"
+        self.backoff = 0
+        self.extra_hits = self.extra_reads = 0
         self.pending = self.data = None
         self.scheduled = self.used = 0
+
+    def reservations(self, target):
+        if id(target) in self.batches:
+            return self.batches[id(target)][1]
+        return (self.reserved(target),)
+
+    def consume(self, target, missing, mapping, views):
+        """Publish only requested rows. Retry all reserved misses if the batch failed."""
+        if id(target) in self.batches:
+            page, ids, flight, staged = self.batches.pop(id(target))
+            try:
+                flight.__exit__(None, None, None)
+            except OSError:
+                return []
+            finally:
+                self.spare.append(staged)
+            if page is not target:
+                return []
+            loaded = []
+            for pos, i in enumerate(ids):
+                if i in missing:
+                    for view, data in zip(views, staged):
+                        np.copyto(view[mapping[i]], data[pos])
+                    loaded.append(i)
+                    self.used += 1
+                    self.extra_hits += int(pos > 0)
+            return loaded
+        row = self.finish(target, missing)
+        if not row:
+            return []
+        i, buffers = row
+        for view, data in zip(views, buffers):
+            np.copyto(view[mapping[i]], data[0])
+        return [i]
 
     def reserved(self, target):
         if self.pending is not None and self.pending[0] is target:
@@ -130,6 +172,9 @@ class Lookahead:
         return None
 
     def finish(self, target=None, missing=()):
+        if target is None:
+            for page, *_ in list(self.batches.values()):
+                self.consume(page, (), {}, ())
         if self.pending is None:
             return None
         page, expert, future = self.pending
@@ -156,17 +201,41 @@ class Lookahead:
                 break
 
     def submit(self, target, scores):
-        if self.pending or target.capacity == 0:
+        if self.pending or id(target) in self.batches or len(self.batches) >= 2 or not target.capacity:
             return
-        order = scores.argsort()[::-1]
-        for i in order[:8]:
-            if scores[i] - scores[order[8]] < 0.12:
-                break
-            i = int(i)
-            if i in target.cache:
-                continue
-            self._start(target, i)
-            break
+        # For verification, prioritize rows shared by multiple proposed tokens.
+        scores = scores.reshape(-1, target.count if hasattr(target, "count") else scores.size)
+        order = np.argsort(scores, axis=1)[:, -9:][:, ::-1]
+        ranked = {}
+        for row, top in zip(scores, order):
+            for i in top[:8]:
+                gap = row[i] - row[top[8]]
+                if gap < 0.12:
+                    break
+                if i not in target.cache:
+                    ranked[int(i)] = ranked.get(int(i), 0) + float(gap)
+        if not ranked:
+            return
+        ids = sorted(ranked, key=ranked.get, reverse=True)[:self.width]
+        if not hasattr(self.reader, "batch"):
+            self._start(target, ids[0])
+            return
+        if self.extra_reads >= 64:
+            if self.extra_hits * 4 < self.extra_reads * 3:
+                self.backoff = 256
+            self.extra_hits = self.extra_reads = 0
+        if self.backoff:
+            self.backoff -= 1
+            ids = ids[:1]
+        staged = self.spare.pop() if self.spare else [
+            np.empty((self.width, *v.shape[1:]), v.dtype) for v in target.bank.views
+        ]
+        flight = during_read(self.reader, target.specs, staged,
+                             [(i, pos) for pos, i in enumerate(ids)])
+        flight.__enter__()
+        self.batches[id(target)] = target, ids, flight, staged
+        self.scheduled += len(ids)
+        self.extra_reads += len(ids) - 1
 
     def _start(self, target, i):
         views = target.bank.views
