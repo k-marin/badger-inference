@@ -9,6 +9,17 @@ final class DFlash2 {
   struct State {
     var offset = 0
     var kv = [(MLXArray, MLXArray)]()
+    // With deferred joins the committed window is prefix followed by kv.
+    // Keep both pieces in snapshots, including between commit and propose.
+    var prefix = [(MLXArray, MLXArray)]()
+
+    func committed(_ layer: Int) -> (MLXArray, MLXArray) {
+      let (k, v) = kv[layer]
+      guard !prefix.isEmpty else { return (k, v) }
+      // Consecutive commits (e.g. lookup hits) skipped the usual join in propose.
+      let (pk, pv) = prefix[layer]
+      return (concatenated([pk, k], axis: 2), concatenated([pv, v], axis: 2))
+    }
   }
   var state = State()
   var calibration = Schedule()
@@ -16,6 +27,7 @@ final class DFlash2 {
   private let bits = ProcessInfo.processInfo.environment["BADGER_FLASH_DRAFT_Q8"] == "1" ? 8 : 16
   private let fusedQKV = ProcessInfo.processInfo.environment["BADGER_DRAFT_QKV"] == "1"
   private let rankedDraft = ProcessInfo.processInfo.environment["BADGER_DRAFT_TOPK"] == "1"
+  private let deferKV = ProcessInfo.processInfo.environment["BADGER_DRAFT_KV"] == "1"
   private var packed = [String: (MLXArray, MLXArray, MLXArray?)]()
   private let window = 2048
   private let masks = MLXArray([Int32](repeating: 248077, count: 7))
@@ -136,19 +148,25 @@ final class DFlash2 {
       return n == projected.count ? rows : rows[0..., 0..., ..<n]
     }
     var updated = [(MLXArray, MLXArray)]()
+    var prefix = [(MLXArray, MLXArray)]()
     for i in 0..<5 {
       let k = rotary(selected(projected.rows[2*i]), "layers.\(i).self_attn.k_norm", state.offset + skip)
       let v = selected(projected.rows[2*i+1])
       if n >= window || state.kv.isEmpty {
         updated.append((k, v))
       } else {
-        let (oldK, oldV) = state.kv[i]
+        let (oldK, oldV) = state.committed(i)
         let drop = max(0, oldK.dim(2) + n - window)
-        updated.append((concatenated([oldK[0..., 0..., drop...], k], axis: 2),
-                        concatenated([oldV[0..., 0..., drop...], v], axis: 2)))
+        let pk = oldK[0..., 0..., drop...], pv = oldV[0..., 0..., drop...]
+        if deferKV {
+          prefix.append((pk, pv))
+          updated.append((k, v))
+        } else {
+          updated.append((concatenated([pk, k], axis: 2), concatenated([pv, v], axis: 2)))
+        }
       }
     }
-    state = State(offset: state.offset + skip + n, kv: updated)
+    state = State(offset: state.offset + skip + n, kv: updated, prefix: prefix)
   }
 
   private let fused = ProcessInfo.processInfo.environment["BADGER_DFLASH_FUSED"] == "1"
@@ -401,7 +419,13 @@ final class DFlash2 {
           alternate += 0.5 * q
         }
         let prior = history.count >= 3 ? evidence(values, at: i) : 1
-        let gain = reach * (second * alternate * prior - 1.1 * first * primary)
+        // A close miss on the last proposal has no dependent rows to
+        // invalidate. Allow a smaller margin here after the prefix has
+        // filled, then back off if verified choices favor the original.
+        // Interior swaps must pay for the risk to the whole suffix.
+        let terminal = i + 1 == depth && history.count >= 16 && losses <= wins
+        let margin = terminal ? 0.90 : 1.10
+        let gain = reach * (second * alternate * prior - margin * first * primary)
         if gain > bestGain {
           bestGain = gain
           pending = (i, values[1+i], values[15+i])
@@ -601,6 +625,12 @@ final class DFlash2 {
           float best = simd_max(v);
           uint winner = simd_min(v == best ? lane : 16u);
           float mass = simd_sum(fast::exp(v - best));
+          // Rank in the original sorted shortlist, before conditioning on
+          // the previous ID. Return the evidence with the normal path read.
+          if (HISTORY) {
+            uint rank = simd_min(lane < 16 && ids[16*i+lane] == first[i+1] ? lane : 16u);
+            if (!lane) result[(TREE ? 71 : 15) + i] = rank == 0 ? 0 : (rank < 16 ? 1 : 2);
+          }
           if (TREE) {
             float second = simd_max(lane == winner ? -INFINITY : v);
             uint pick = simd_min(lane != winner && v == second ? lane : 16u);
@@ -705,9 +735,10 @@ final class DFlash2 {
   private(set) var referenceRanks: MLXArray?
 
   func propose(_ model: Qwen4ExpModel, anchor: Int32, confidence: Bool, tree: Bool = false,
-               draftPrefix: Int? = nil, replay: ArraySlice<Int32>? = nil) -> MLXArray {
+               draftPrefix: Int? = nil, replay: ArraySlice<Int32>? = nil, history: [Int32]? = nil) -> MLXArray {
     let first = MLXArray([anchor])
     var x = model.draftEmbedding(concatenated([first, masks])).asType(.bfloat16)
+    var joined = [(MLXArray, MLXArray)]()
     for i in 0..<5 {
       let l = "layers.\(i)."
       let a = l + "self_attn."
@@ -716,9 +747,21 @@ final class DFlash2 {
         let q = rotary(rawQ, a + "q_norm", state.offset)
         let k = rotary(rawK, a + "k_norm", state.offset)
         let (ck, cv) = state.kv[i]
+        let keys: MLXArray, values: MLXArray
+        if state.prefix.isEmpty {
+          keys = concatenated([ck, k], axis: 2)
+          values = concatenated([cv, v], axis: 2)
+        } else {
+          let (pk, pv) = state.prefix[i]
+          keys = concatenated([pk, ck, k], axis: 2)
+          values = concatenated([pv, cv, v], axis: 2)
+          // Reuse the attention input without its transient anchor and masks.
+          // Only create views. Earlier snapshots may share these buffers.
+          let end = pk.dim(2) + ck.dim(2)
+          joined.append((keys[0..., 0..., ..<end], values[0..., 0..., ..<end]))
+        }
         let y = MLXFast.scaledDotProductAttention(
-          queries: q, keys: concatenated([ck, k], axis: 2),
-          values: concatenated([cv, v], axis: 2), scale: 1 / sqrt(Float(128)), mask: .none)
+          queries: q, keys: keys, values: values, scale: 1 / sqrt(Float(128)), mask: .none)
         return linear(y.transposed(0, 2, 1, 3).reshaped(8, 4096), a + "o_proj")
       }
       x = sublayer(x, l + "post_attention_layernorm", l + "mlp_conv") { h in
@@ -728,6 +771,7 @@ final class DFlash2 {
       }
     }
 
+    if !joined.isEmpty { state = State(offset: state.offset, kv: joined) }
     let h = norm(x[1...], "norm")
     let logits = model.draftLogits(h.asType(.float16), prefix: draftPrefix)
     let local: MLXArray, scores: MLXArray
@@ -761,10 +805,15 @@ final class DFlash2 {
         outputShapes: [[1 + groups * 8]], outputDTypes: [.int32])[0]
     }
     if confidence {
-      return Self.selectPath([first, ids, scores, projection,
+      let hint = history.map { path -> MLXArray in
+        let n = min(path.count, 7)
+        return MLXArray([anchor] + Array(path.prefix(n)) + [Int32](repeating: -1, count: 7 - n))
+      }
+      return Self.selectPath([hint ?? first, ids, scores, projection,
           weights[selector + "predecessor_codebook"]!, weights[selector + "successor_codebook"]!],
-        template: [("TREE", tree ? 1 : 0)], grid: (512, 1, 1), threadGroup: (512, 1, 1),
-        outputShapes: [[tree ? 71 : 15]], outputDTypes: [.int32])[0]
+        template: [("TREE", tree ? 1 : 0), ("HISTORY", hint == nil ? 0 : 1)],
+        grid: (512, 1, 1), threadGroup: (512, 1, 1),
+        outputShapes: [[(tree ? 71 : 15) + (hint == nil ? 0 : 7)]], outputDTypes: [.int32])[0]
     }
     let successors = take(weights[selector + "successor_codebook"]!, ids, axis: 0)
     let edges = successors * projection.expandedDimensions(axis: 1)

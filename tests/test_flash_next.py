@@ -89,6 +89,21 @@ class FlashNext(unittest.TestCase):
         with self.assertRaises(MemoryError):
             choose(self.s, self.p, "auto", 75, self.vm)
 
+    def test_tiled_input_reserve(self):
+        self.s.dflash2 = Path("draft")
+        self.s.flash_kernels = ("BADGER_FLASH_M5_HEADS",)
+        with patch.dict("os.environ", BADGER_TILED_INPUTS="0", BADGER_TILED_HEAD="0"):
+            normal = choose(self.s, self.p, "auto", 90, self.vm)
+        with patch.dict("os.environ", BADGER_TILED_INPUTS="1", BADGER_TILED_HEAD="0"):
+            with self.assertRaises(MemoryError):
+                choose(self.s, self.p, "auto", 90, self.vm)
+            tiled = choose(self.s, self.p, "auto", 100, self.vm)
+            self.assertEqual(tiled.resident - normal.resident, 2069114880)
+            self.assertEqual(self.s.tiled_input_bytes, 2069114880)
+            self.s.flash_kernels = ()
+            self.assertEqual(choose(self.s, self.p, "auto", 90, self.vm).resident, normal.resident)
+            self.assertEqual(self.s.tiled_input_bytes, 0)
+
     def test_tiled_head_reserve(self):
         self.s.flash_kernels = ("BADGER_FLASH_M5_HEADS",)
         with patch.dict("os.environ", BADGER_TILED_HEAD="0"):

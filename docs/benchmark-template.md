@@ -82,6 +82,8 @@ For a broader agent comparison, use the [coding suite](agent-suite.md). It pairs
 
 “Subscription prompt test” and “sub prompt test” are aliases for [the full pricing-page prompt](benchmark-pricing-page.txt). Submit it verbatim in one turn.
 
+For OpenCode CLI, redirect the file into standard input by appending `< "$HOME/dev/badger-inference/docs/benchmark-pricing-page.txt"` to the configured `opencode run` command. Leave the positional message empty. OpenCode 1.19.6 adds surrounding quotes and escapes internal ones when passed this multiline prompt as an argument. Confirm the first user text in the exported session matches the file byte for byte, including the trailing newline. Report a mismatched submission separately.
+
 Use the [shared Playwright verifier](../tools/pricing/verify.cjs) for every engine and client. Never ask a model to write tests or change the verifier. The application stays dependency-free. This Mac uses the checkout at `$HOME/dev/badger-inference`. Keep the same path on every run.
 
 #### Before timing

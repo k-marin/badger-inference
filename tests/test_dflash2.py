@@ -205,15 +205,60 @@ class DFlash2Tests(unittest.TestCase):
             os.environ["BADGER_TAIL_EXPERTS"] = "5"
             with self.assertRaisesRegex(ValueError, "unconfirmed"):
                 SwiftWorker(store, "flash-next", plan, 1)
+            with patch.dict(os.environ, BADGER_WIDE_LOOKUP="1"), self.assertRaisesRegex(
+                ValueError, "BADGER_WIDE_LOOKUP"
+            ):
+                SwiftWorker(store, "flash-next", plan, 1)
             for key, value in [
+                ("BADGER_AGENT_RESUME", "2"), ("BADGER_BLOCKED_QSA", "x"), ("BADGER_DRAFT_KV", "2"),
                 ("BADGER_TAIL_EXPERTS", "0"), ("BADGER_TAIL_EXPERTS", "11"), ("BADGER_TAIL_EXPERTS", "05"),
                 ("BADGER_TAIL_EXPERTS", "x"), ("BADGER_TRIM_DRAFT", "2"), ("BADGER_HYBRID_MOE", "0"),
                 ("BADGER_DFLASH_TREE", "1"), ("BADGER_DFLASH_OVERLAP", "1"), ("BADGER_CALIBRATE", "1"),
                 ("BADGER_EXPERT_BUDGET", "1"), ("BADGER_STREAM_Q4", "1"), ("BADGER_PACKED_Q4", "1")
             ]:
                 with self.subTest(key=key), patch.dict(os.environ, {key: value}), self.assertRaisesRegex(
-                    ValueError, "BADGER_(TRIM_DRAFT|TAIL_EXPERTS)"
+                    ValueError, "BADGER_(TRIM_DRAFT|TAIL_EXPERTS|AGENT_RESUME|BLOCKED_QSA|DRAFT_KV)"
                 ):
+                    SwiftWorker(store, "flash-next", None, 1)
+
+    def test_input_tiles_and_confidence_reranking(self):
+        kernels = ("BADGER_FLASH_M5_HEADS",)
+        store = SimpleNamespace(family="qwen4_exp", root=Path("/model"), total=107_000_000_000,
+                                dflash2=Path("/draft"), adaptive_rows=True, flash_kernels=kernels)
+        flags = dict(BADGER_COLUMN_MOE="1", BADGER_HYBRID_MOE="1", BADGER_TRIM_DRAFT="1",
+                     BADGER_TAIL_EXPERTS="5", BADGER_TILED_INPUTS="1", BADGER_CONFIDENCE_RERANK="1")
+        with patch.dict(os.environ, flags, clear=True), patch.object(Path, "is_file", return_value=True), \
+             patch("badger_inference.swift.subprocess.Popen") as launch, patch("badger_inference.swift.ResidentBudget"):
+            plan = SimpleNamespace(gb=95, usable=95e9)
+            banner = "ready 131072 8192 dflash2 auto trim tail=5{} kernels=" + kernels[0]
+            launch.return_value.stdout.readline.return_value = banner.format(" tiled-inputs rerank")
+            SwiftWorker(store, "flash-next", plan, 1)
+            for flag in flags:
+                self.assertEqual(launch.call_args.kwargs["env"][flag], flags[flag])
+            with patch.dict(os.environ, BADGER_DRAFT_TOPK="1", BADGER_TILED_HEAD="1",
+                            BADGER_BLEND_LOOKUP="1", BADGER_DFLASH_LOOKUP="1"):
+                with self.assertRaisesRegex(ValueError, "unconfirmed"):
+                    SwiftWorker(store, "flash-next", plan, 1)
+                launch.return_value.stdout.readline.return_value = banner.format(" tiled-inputs rerank blend")
+                SwiftWorker(store, "flash-next", plan, 1)
+                self.assertEqual(launch.call_args.kwargs["env"]["BADGER_BLEND_LOOKUP"], "1")
+                for key in ("BADGER_DRAFT_TOPK", "BADGER_TRIM_DRAFT", "BADGER_DFLASH_LOOKUP", "BADGER_FLASH_COPY"):
+                    with patch.dict(os.environ, {key: "0"}), self.assertRaisesRegex(ValueError, "BADGER_BLEND_LOOKUP"):
+                        SwiftWorker(store, "flash-next", plan, 1)
+            for missing in ("", " tiled-inputs", " rerank"):
+                launch.return_value.stdout.readline.return_value = banner.format(missing)
+                with self.assertRaisesRegex(ValueError, "unconfirmed"):
+                    SwiftWorker(store, "flash-next", plan, 1)
+            for flag, value in [("BADGER_TILED_INPUTS", "-1"), ("BADGER_CONFIDENCE_RERANK", "2"),
+                                ("BADGER_DFLASH_TREE", "1"), ("BADGER_DRAFT_LOOKAHEAD", "1"),
+                                ("BADGER_DFLASH_OVERLAP", "1")]:
+                with self.subTest(flag=flag), patch.dict(os.environ, {flag: value}), self.assertRaisesRegex(
+                    ValueError, "BADGER_(TILED_INPUTS|CONFIDENCE_RERANK)"
+                ):
+                    SwiftWorker(store, "flash-next", None, 1)
+            for mode in ("BADGER_FLASH_M5", "BADGER_FLASH_INT8"):
+                store.flash_kernels = (mode,)
+                with self.assertRaisesRegex(ValueError, "BADGER_TILED_INPUTS"):
                     SwiftWorker(store, "flash-next", None, 1)
 
     def test_tree_row_budget(self):
@@ -302,7 +347,8 @@ class DFlash2MetalTests(unittest.TestCase):
                      wide_shortlist=False, adaptive_shortlist=False, q8_draft=True, long_prompt=False,
                      cycle_ms=None, tiled=False, hybrid=0, fused_residual=False, cost_tree=False,
                      paired=False, vector=False, topk=False, ranked=False, full_k=False, stream_q4=False,
-                     trim_draft=False, tail_experts=10):
+                     trim_draft=False, tail_experts=10, tiled_inputs=False, confidence_rerank=False,
+                     agent_resume=False, blocked_qsa=False, draft_kv=False, history_rows=None, blend_lookup=False):
             env = dict(os.environ, BADGER_PREFIX_CACHE="1", BADGER_FLASH_DISK_PREFIX="0",
                        BADGER_FLASH_FAST="0", MLX_MAX_MB_PER_BUFFER="128",
                        MLX_MAX_OPS_PER_BUFFER="16")
@@ -331,6 +377,10 @@ class DFlash2MetalTests(unittest.TestCase):
                 env["BADGER_CYCLE_MS"] = str(cycle_ms)
             env["BADGER_TILED_HEAD"] = str(int(tiled))
             env.update(BADGER_TRIM_DRAFT=str(int(trim_draft)), BADGER_TAIL_EXPERTS=str(tail_experts))
+            env.update(BADGER_TILED_INPUTS=str(int(tiled_inputs)),
+                       BADGER_AGENT_RESUME=str(int(agent_resume)), BADGER_BLOCKED_QSA=str(int(blocked_qsa)),
+                       BADGER_DRAFT_KV=str(int(draft_kv)),
+                       BADGER_CONFIDENCE_RERANK=str(int(confidence_rerank)))
             env.update(BADGER_HYBRID_MOE=str(hybrid), BADGER_FUSED_RESIDUAL=str(int(fused_residual)),
                        BADGER_COST_TREE=str(int(cost_tree)), BADGER_RANK_TREE=str(int(ranked)),
                        BADGER_VECTOR_Q4=str(int(vector)), BADGER_DRAFT_TOPK=str(int(topk)),
@@ -358,7 +408,9 @@ class DFlash2MetalTests(unittest.TestCase):
             # Exercise partial rollback with compact updates against a full-state reference.
             env["BADGER_COMPACT_DELTA"] = "1" if measured or tensor == "BADGER_FLASH_M5_HEADS" else "0"
             env["BADGER_Q4_CONTIGUOUS"] = "1" if measured else "0"
-            env["BADGER_DFLASH_LOOKUP"] = "1" if measured else "0"
+            env["BADGER_DFLASH_LOOKUP"] = "1" if measured or history_rows else "0"
+            env["BADGER_WIDE_LOOKUP"] = "1" if history_rows == 16 else "0"
+            env["BADGER_BLEND_LOOKUP"] = str(int(blend_lookup))
             env.pop("BADGER_DFLASH_POWER", None)
             env["BADGER_FUSE_MIX"] = env["BADGER_MOE_REUSE"] = str(int(reuse))
             env["BADGER_FLASH_PAIR"] = str(int(paired or measured or reuse or grouped or balanced))
@@ -379,9 +431,10 @@ class DFlash2MetalTests(unittest.TestCase):
                 # With two outputs, only the anchor needs verifying. Then
                 # replay the same prompt with the second output as a stop.
                 terminal = [(sequence, 2), (sequence, 8)] if trim_draft else []
-                for index, (ids, count) in enumerate(prompts + terminal + sparse + large):
-                    stops = [results[0][1]] if trim_draft and index == len(prompts) + 1 else []
-                    proc.stdin.write(json.dumps(dict(prompt=ids, stops=stops, count=count, depth=depth, adaptiveRows=auto)) + "\n")
+
+                def turn(ids, count, stops=(), expected=None):
+                    proc.stdin.write(json.dumps(dict(prompt=ids, stops=stops, count=count, depth=depth,
+                                                     agent=agent_resume, adaptiveRows=auto)) + "\n")
                     proc.stdin.flush()
                     tokens = []
                     for line in proc.stdout:
@@ -389,11 +442,52 @@ class DFlash2MetalTests(unittest.TestCase):
                             break
                         if not line.startswith("prefill "):
                             tokens.append(int(line))
-                    expected = 1 if stops else count
+                    if expected is None:
+                        expected = 1 if stops else count
                     if len(tokens) != expected:
                         log.seek(0)
                         self.fail(f"Expected {expected} tokens, received {len(tokens)}. {log.read()[-1600:]}")
-                    results.append(tokens)
+                    return tokens
+
+                for index, (ids, count) in enumerate(prompts + terminal + sparse + large):
+                    stops = [results[0][1]] if trim_draft and index == len(prompts) + 1 else []
+                    results.append(turn(ids, count, stops))
+                if agent_resume:
+                    # Cross the 2048 pooled block boundary. With a length cap
+                    # the last prediction is a bonus, not yet in the cache.
+                    start = [16, 11] * 4099 + code
+                    first = turn(start, 24)
+                    extended = turn(start + first + sequence, 8)
+                    # The target predicts the stop from one committed input.
+                    # Extend that exact prefix with a tool result, then repeat.
+                    stopped = turn(start, 24, [first[1]])
+                    self.assertEqual(first[:1], stopped)
+                    follow = start + stopped + sequence * 3
+                    resumed = turn(follow, 16)
+                    self.assertEqual(resumed, turn(follow, 16))
+                    results.extend([first, extended, stopped, resumed])
+                    if not history_rows:
+                        # A temporary feedback edit then disappears after the
+                        # response has replaced both generation checkpoints.
+                        anchor = follow + resumed[:-1]
+                        for variant, limit in [(18, 4), (19, 152), (20, 3)]:
+                            results.append(turn(anchor + [16, 17, variant] + sequence, limit))
+                if history_rows:
+                    from tokenizers import Tokenizer
+                    tokenizer = Tokenizer.from_file(str(Path(os.environ["BADGER_TEST_FLASH_Q4"]) / "tokenizer.json"))
+                    repeated = "".join(f"def convert_{i:02}(data):\n    total = sum(item * {i+1} for item in data)\n"
+                                   "    return total / max(1, len(data))\n\n" for i in range(40))
+                    source = tokenizer.encode(
+                        "<|im_start|>user\nRepeat the following code verbatim from start to finish. "
+                        "Return only the code.\n\n" + repeated + "<|im_end|>\n<|im_start|>assistant\n"
+                        "<think>\n\n</think>\n\n" + repeated[:122]
+                    ).ids
+                    copied = turn(source, 160)
+                    # Stop inside a wide match, then resume from the partial commit.
+                    pos = next(i for i in range(9, 15) if copied[i] not in copied[:i])
+                    self.assertEqual(copied[:pos], turn(source, 32, [copied[pos]], expected=pos))
+                    followup = turn(source + copied[:pos] + sequence, 8)
+                    results.extend([copied, followup])
                 proc.stdin.close()
                 self.assertEqual(proc.wait(timeout=60), 0)
                 if depth:
@@ -413,6 +507,8 @@ class DFlash2MetalTests(unittest.TestCase):
                     self.assertEqual("Flash full-K Q4 tensor experts" in detail, full_k)
                     self.assertEqual("Flash interleaved Q4 experts" in detail, stream_q4)
                     self.assertEqual("Flash draft trimming enabled" in detail, trim_draft)
+                    self.assertEqual("Flash tiled Q8 inputs layers=48" in detail, tiled_inputs)
+                    self.assertEqual("Flash confidence rerank changed=" in detail, confidence_rerank)
                     self.assertEqual("approximate verification" in detail, tail_experts < 10)
                     if trim_draft or tail_experts < 10:
                         self.assertIn("Flash verification work rows=", detail)
@@ -453,7 +549,21 @@ class DFlash2MetalTests(unittest.TestCase):
                     self.assertIn("reused=2044 fresh=0", detail)
                 if long_prompt:
                     self.assertEqual(results[-2], results[-1])
-                return results if shared or best or long_prompt else results[:len(prompts)]
+                if agent_resume:
+                    self.assertIn(f"reused={len(start) + 23} fresh=9 draft={len(start) + 23}", detail)
+                    self.assertIn(f"reused={len(start) + 1} fresh=24 draft={len(start) + 1}", detail)
+                    self.assertIn(f"reused={len(follow)} fresh=0 draft={len(follow)}", detail)
+                    if not history_rows:
+                        match = f"common={len(anchor) + 2} reused={len(anchor)} fresh=11 draft={len(anchor)}"
+                        self.assertEqual(detail.count(match), 2)
+                if history_rows:
+                    self.assertIn(f"reused={len(source) + pos} fresh=8 draft={len(source) + pos}", detail)
+                    if blend_lookup:
+                        self.assertRegex(detail, r"Flash blend rounds=[1-9]")
+                        self.assertRegex(detail, r"Flash blend rounds=\d+ wide=\d+ skipped=[1-9]")
+                    widths = re.findall(r"Flash depth counts (\[[0-9, ]+\])", detail)
+                    self.assertTrue(any(json.loads(x)[history_rows - 1] > 0 for x in widths))
+                return results if shared or best or long_prompt or agent_resume or history_rows else results[:len(prompts)]
 
         return generate
 
@@ -480,6 +590,40 @@ class DFlash2MetalTests(unittest.TestCase):
             self.assertEqual(results[0][:1], results[7])
             self.assertEqual(results[0][:3], results[1])
             self.assertEqual(results[3][:1], results[4])
+            self.assertEqual(results[3], results[5])
+
+    @unittest.skipUnless(os.getenv("BADGER_TEST_M5"), "requires M5")
+    def test_agent_resume(self):
+        generate = self._worker()
+        options = dict(auto=True, tensor="BADGER_FLASH_M5_HEADS", direct=True, columns=True, paired=True,
+                       compact_three=True, wide_shortlist=True, tiled=True, hybrid=1, fused_residual=True,
+                       vector=True, topk=True, trim_draft=True, tiled_inputs=True, confidence_rerank=True,
+                       agent_resume=True, tail_experts=5)
+        self.assertEqual(generate(7, **options), generate(7, **options, blocked_qsa=True, draft_kv=True))
+
+    @unittest.skipUnless(os.getenv("BADGER_TEST_M5"), "requires M5")
+    def test_wide_lookup(self):
+        generate = self._worker()
+        options = dict(auto=True, tensor="BADGER_FLASH_M5_HEADS", direct=True, columns=True, paired=True,
+                       compact_three=True, wide_shortlist=True, tiled=True, hybrid=1, fused_residual=True,
+                       vector=True, topk=True, trim_draft=True, tiled_inputs=True, confidence_rerank=True,
+                       agent_resume=True, tail_experts=5, blocked_qsa=True, draft_kv=True)
+        control = generate(7, **options, history_rows=8)
+        self.assertEqual(control, generate(7, **options, history_rows=16))
+        blended = generate(7, **options, history_rows=16, blend_lookup=True)
+        self.assertEqual(control[-2], blended[-2])  # Exact 160-token continuation.
+
+    @unittest.skipUnless(os.getenv("BADGER_TEST_M5"), "requires M5")
+    def test_tiled_input_verification(self):
+        generate = self._worker()
+        options = dict(auto=True, tensor="BADGER_FLASH_M5_HEADS", direct=True, columns=True, paired=True,
+                       compact_three=True, wide_shortlist=True, tiled=True, hybrid=1, fused_residual=True,
+                       vector=True, topk=True, long_prompt=True, trim_draft=True, tiled_inputs=True,
+                       confidence_rerank=True)
+        for count in (5, 10):
+            results = generate(7, **options, tail_experts=count)
+            self.assertEqual(results[0][:2], results[6])
+            self.assertEqual(results[0][:1], results[7])
             self.assertEqual(results[3], results[5])
 
     @unittest.skipUnless(os.getenv("BADGER_TEST_M5"), "requires M5")

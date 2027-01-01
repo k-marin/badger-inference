@@ -66,6 +66,29 @@ def check():
             print(n, "median us, FP16 partition and FP32 ranked", *[round(median(t), 2) for t in times])
     print("Stable top 16 IDs and scores matched on all nine widths")
 
+    body = source.split('name: "badger_dflash_path"')[1].split('source: """')[1].split('"""')[0]
+    path = mx.fast.metal_kernel(name="badger_dflash_path",
+                                input_names=["first", "ids", "scores", "projection", "before", "after"],
+                                output_names=["result"], source=body)
+    ids = mx.arange(112, dtype=mx.int32).reshape(7, 16)
+    scores = mx.broadcast_to(-mx.arange(16, dtype=mx.float32), (7, 16))
+    # Nonzero predecessor edges can change the conditioned winner, but
+    # agreement must always describe raw shortlist rank.
+    edges = [mx.array(rng.standard_normal((n, 256))).astype(mx.bfloat16) for n in (7, 112, 112)]
+    hints = [0, 17, 47, 99, 64, 95, -1]
+    for tree, size in ((0, 15), (1, 71)):
+        def run(history):
+            first = mx.array([1] + (hints if history else []), dtype=mx.int32)
+            return np.array(path(inputs=[first, ids, scores, *edges],
+                                 template=[("TREE", tree), ("HISTORY", history)],
+                                 grid=(512, 1, 1), threadgroup=(512, 1, 1),
+                                 output_shapes=[(size + 7 * history,)], output_dtypes=[mx.int32])[0])
+
+        base, hinted = run(0), run(1)
+        np.testing.assert_array_equal(base, hinted[:size])
+        np.testing.assert_array_equal(hinted[size:], [0, 1, 1, 2, 0, 1, 2])
+    print("History ranks matched and preserved both neural paths")
+
 
 if __name__ == "__main__":
     check()

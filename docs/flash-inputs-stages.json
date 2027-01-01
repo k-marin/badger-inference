@@ -1,0 +1,68 @@
+{
+  "previous": {
+    "total_cycles": 13,
+    "rows": 81,
+    "wide_per_cycle": {
+      "6": {
+        "cycles": 3,
+        "other_quantized_ms": 6.5641,
+        "projection_ms": 8.0318,
+        "generic_quantized_buffers": 194.0,
+        "recurrent_projection_inject_ms": 1.4249,
+        "fused_recurrent_outputs": 35.0,
+        "recurrent_projection_ms": 0.0428
+      },
+      "8": {
+        "cycles": 6,
+        "other_quantized_ms": 6.5382,
+        "projection_ms": 8.1275,
+        "generic_quantized_buffers": 194.0,
+        "recurrent_projection_inject_ms": 1.5367,
+        "fused_recurrent_outputs": 35.0,
+        "recurrent_projection_ms": 0.0526
+      }
+    }
+  },
+  "combined": {
+    "total_cycles": 13,
+    "rows": 81,
+    "wide_per_cycle": {
+      "6": {
+        "cycles": 1,
+        "recurrent_projection_ms": 3.111,
+        "projection_ms": 6.0403,
+        "generic_quantized_buffers": 14.0,
+        "tiled_recurrent_inputs": 36.0,
+        "recurrent_projection_inject_ms": 1.4299,
+        "fused_recurrent_outputs": 35.0,
+        "other_quantized_ms": 0.6215,
+        "attention_projection_ms": 0.8778,
+        "tiled_attention_inputs": 12.0
+      },
+      "7": {
+        "cycles": 1,
+        "recurrent_projection_ms": 3.3068,
+        "projection_ms": 6.2802,
+        "generic_quantized_buffers": 14.0,
+        "tiled_recurrent_inputs": 36.0,
+        "recurrent_projection_inject_ms": 1.4702,
+        "fused_recurrent_outputs": 35.0,
+        "other_quantized_ms": 0.6233,
+        "attention_projection_ms": 0.88,
+        "tiled_attention_inputs": 12.0
+      },
+      "8": {
+        "cycles": 7,
+        "recurrent_projection_ms": 3.2198,
+        "projection_ms": 6.2861,
+        "generic_quantized_buffers": 14.0,
+        "tiled_recurrent_inputs": 36.0,
+        "recurrent_projection_inject_ms": 1.5664,
+        "fused_recurrent_outputs": 35.0,
+        "other_quantized_ms": 0.6245,
+        "attention_projection_ms": 0.8754,
+        "tiled_attention_inputs": 12.0
+      }
+    }
+  }
+}

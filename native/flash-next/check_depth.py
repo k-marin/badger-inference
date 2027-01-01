@@ -206,6 +206,20 @@ do {
     tied[0] = 6
     repeatPick.rerank(&tied, depth: 1, stops: [])
     precondition(tied[1] == 2 && repeatPick.changed == 1)
+
+    // A near tie with no remaining dependent rows gets a bounded trial.
+    // A loss disables the lower margin for the rest of this request
+    // unless higher-confidence replacements recover the deficit.
+    var terminal = DFlash2.ConfidenceReranker()
+    terminal.observe(ArraySlice<Int32>(repeating: 1, count: 16))
+    var edge = candidates
+    terminal.rerank(&edge, depth: 1, stops: [])
+    precondition(edge[1] == 12)
+    terminal.observe([2])
+    edge = candidates
+    edge[0] = 2
+    terminal.rerank(&edge, depth: 1, stops: [])
+    precondition(edge[1] == 2 && terminal.losses == 1)
 }
 print("Fixed-width confidence reranking, verified history and reached labels passed")
 candidates[22] = 100
@@ -439,6 +453,16 @@ repeated.record(source.prefix(10), copied: nil)
 precondition(repeated.propose(remaining: 40, mtp: 4) == Array(source[10..<17]))
 print("Copy matching, limits, partial rejection, cooldown and control boundary passed")
 
+var wideHistory = FlashHistory(source, minimum: 24)
+wideHistory.record(source.prefix(24))
+precondition(wideHistory.propose(limit: 15, wide: true) == Array(source[24..<39]))
+wideHistory.record(source[24..<40], copied: 15)
+precondition(wideHistory.propose(limit: 12, wide: true) == Array(source[40..<47]))
+var longMatch = FlashHistory(source, minimum: 24)
+longMatch.record(source.prefix(23))
+precondition(longMatch.propose(limit: 7) == nil)
+longMatch.record([24])
+precondition(longMatch.propose(limit: 7) == Array(source[24..<31]))
 var history = FlashHistory(source)
 history.record(source.prefix(15))
 precondition(history.propose(limit: 7) == nil)
@@ -466,6 +490,70 @@ var isolated = FlashHistory([])
 isolated.record(source.prefix(16))
 precondition(isolated.propose(limit: 7) == nil)
 print("DFlash2 prompt and output history, continuation, rejection and isolation passed")
+
+do {
+    let whole = (1...120).map(Int32.init)
+    precondition(FlashBlend.budget(width: 15, remaining: 15) == 15)
+    precondition(FlashBlend.budget(width: 15, remaining: 14) == 13)
+    precondition(FlashBlend.budget(width: 15, remaining: 1) == 0)
+    precondition(FlashBlend.budget(width: 7, remaining: 7) == 6)
+    var index = FlashHistory(whole, minimum: 4)
+    index.record(whole.prefix(12))
+    precondition(index.continuation(limit: 0, stops: []) == nil)
+    precondition(index.continuation(limit: 15, stops: [13]) == nil)
+    precondition(index.continuation(limit: 15, stops: [16])?.path == [13,14,15])
+    let first = index.continuation(limit: 15, stops: [])!
+    precondition(first.length == 12 && first.votes == 1)
+    var controller = FlashBlend()
+    precondition(controller.bypass(first, wide: true) == nil)
+    let schedule = DFlash2.Schedule(columnCost: true)
+    let ranks = [Int32](repeating: 0, count: 7)
+    let path = Array(whole[11..<19]) + [Int32](repeating: 9000, count: 7)
+    let short = controller.select(first, ranks: ranks, draft: path, limit: 7, stops: [], schedule: schedule)
+    precondition(short == Array(whole[11..<19]))
+    controller.observe(first, ranks: ranks, verified: whole[12..<20])
+    index.record(whole[12..<20], match: first)
+    let follow = index.continuation(limit: 15, stops: [])!
+    precondition(follow.length == 20 && follow.path == Array(whole[20..<35]))
+    index.record([21, 22, 900], match: follow)
+    precondition(index.continuation(limit: 15, stops: []) == nil)
+
+    // Separate the examples so the query matches 12 IDs, not a 64-ID
+    // cyclic run that already qualifies for bypass without a vote.
+    let example = whole + [Int32(248044)]
+    var many = FlashHistory(example + example + example, minimum: 4)
+    many.record(whole.prefix(12))
+    let consensus = many.continuation(limit: 15, stops: [])!
+    precondition(consensus.votes == 3)
+    precondition(controller.bypass(consensus, wide: true) == Array(whole[12..<27]))
+    var conflict = whole
+    conflict[14] = 600
+    var split = FlashHistory(example + conflict + [248044] + example, minimum: 4)
+    split.record(whole.prefix(12))
+    precondition(split.continuation(limit: 15, stops: [])?.votes == 0)
+    let strong = FlashBlend.Match(length: 64, path: first.path, end: first.end, votes: 1)
+    precondition(controller.bypass(strong, wide: true) == first.path)
+    // Only the reached mismatch can train the bypass gate.
+    controller.observe(strong, ranks: [], verified: [999])
+    precondition(controller.bypass(strong, wide: true) == nil)
+    var low = path
+    low[5] = 700
+    low[12] = 1100
+    let other: [Int32] = [0, 0, 0, 0, 1, 0, 0]
+    let reranked = controller.select(first, ranks: other, draft: low, limit: 7, stops: [], schedule: schedule)
+    precondition(reranked[5] == 17 && controller.changed == 1)
+    controller.observe(first, ranks: other, verified: whole[12..<20])
+    precondition(controller.wins == 1 && controller.losses == 0)
+    let limited = controller.select(first, ranks: other, draft: low, limit: 3, stops: [], schedule: schedule)
+    precondition(limited.count <= 4)
+    low[3] = 248044
+    precondition(controller.select(first, ranks: other, draft: low, limit: 7,
+                                   stops: [], schedule: schedule) == [12,13,14])
+    var fenced = FlashHistory([1,2,3,4,5,248044,7,8,9,10,11], minimum: 4)
+    fenced.record([1,2,3,4])
+    precondition(fenced.continuation(limit: 15, stops: [])?.path == [5])
+    print("History blending, consensus, cursor, confidence, feedback and control boundaries passed")
+}
 
 for cap in 2...6 {
     var d = FlashDepth(maximum: cap)

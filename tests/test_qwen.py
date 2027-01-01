@@ -194,6 +194,73 @@ class TestQwen(unittest.TestCase):
             self.assertIn("path", retry.args[0][-1]["content"])
             self.assertEqual(len(body["messages"]), 3)
 
+    def test_compact_write_feedback_uses_confirmed_sources(self):
+        def write(path, source, outcome="Wrote file successfully."):
+            args = json.dumps(dict(filePath=path, content=source))
+            call = dict(id=path, function=dict(name="write", arguments=args))
+            return [dict(role="assistant", tool_calls=[call]),
+                    dict(role="tool", tool_call_id=path, content=outcome)]
+
+        task = dict(role="user", content="Build a shopping cart.")
+        markup = (
+            '<section class="item" data-unit-cost="2"><button data-unit-cost="2"></button></section>'
+            '<section class="item sale"><button data-unit-cost="3"></button></section>'
+            '<script src="./cart.js" defer></script>'
+        )
+        source = """document.querySelectorAll('.item').forEach((row) => {
+            const cost = Number(row.dataset.unitCost);
+            show(cost);
+        });"""
+        page = write("shop/main.html", markup)
+        script = write("shop/cart.js", source)
+        chat = Mock()
+        chat.apply_chat_template.return_value = [1]
+        chat.encode.return_value = [2]
+
+        def prepare(history, *, compact=True, choice="auto", retry=False):
+            body = dict(messages=[task, *history], tool_choice=choice,
+                        tools=[dict(type="function", function=dict(name="write"))])
+            before = json.dumps(body)
+            qwen.prepare(chat, body, flash=True, compact=compact, retry=retry)
+            self.assertEqual(before, json.dumps(body))
+            return chat.apply_chat_template.call_args.args[0]
+
+        history = page + write("shop/layout.css", "body{}") + script
+        messages = prepare(history)
+        self.assertEqual(messages[1], task)
+        note = messages[-1]["content"]
+        self.assertTrue(note.startswith("Wrote file successfully."))
+        self.assertIn("data-unit-cost", note)
+        self.assertIn("1 of 2", note)
+        self.assertIn("NaN", note)
+        self.assertEqual(prepare(history, retry=True)[:-1], messages)
+        self.assertEqual(prepare(script + page)[-1]["content"], note)
+        read = [dict(role="assistant", tool_calls=[dict(
+            id="peek", function=dict(name="read", arguments=dict(filePath="shop/main.html"))
+        )]), dict(role="tool", tool_call_id="peek", content="...")]
+        self.assertEqual(prepare(page + read + script)[-1]["content"], note)
+        self.assertEqual(prepare(history + read)[:-2], messages)
+        for options in (dict(compact=False), dict(choice="required"), dict(choice="none")):
+            self.assertEqual(prepare(history, **options)[-1]["content"], script[-1]["content"])
+
+        corrected = markup.replace('class="item sale"', 'class="item sale" data-unit-cost="3"')
+        for case in (
+            write("shop/main.html", corrected) + script,
+            write("shop/main.html", markup, "Write failed") + script,
+            page + write("other/cart.js", source),
+            page + write("shop/unused.js", source),
+            page + write("shop/cart.js", "// " + source),
+            page + write("shop/cart.js", source.replace("unitCost", "unitCost ?? 0")),
+            page + write("shop/cart.js", source.replace("const cost", "if (!row.dataset.unitCost) return; const cost")),
+            page + [dict(role="user", content="New task")] + script,
+            page + [dict(role="assistant", tool_calls=[dict(
+                        id="fix", function=dict(name="edit", arguments=dict(filePath="shop/main.html"))
+                    )]),
+                    dict(role="tool", tool_call_id="fix", content="Edited")] + script,
+        ):
+            with self.subTest(case=case):
+                self.assertEqual(prepare(case)[-1]["content"], case[-1]["content"])
+
     def test_flash_compact_preserves_subscription_and_tools(self):
         from pathlib import Path
         prompt = (Path(__file__).resolve().parents[1] / "docs/benchmark-pricing-page.txt").read_text()

@@ -49,6 +49,8 @@ class SwiftWorker:
             auto_rows = bool(dflash2 and getattr(store, "adaptive_rows", False))
             for flag in ("BADGER_FUSED_RESIDUAL", "BADGER_COST_TREE", "BADGER_RANK_TREE", "BADGER_TRIM_DRAFT",
                          "BADGER_TILED_INPUTS", "BADGER_CONFIDENCE_RERANK",
+                         "BADGER_AGENT_RESUME", "BADGER_BLOCKED_QSA", "BADGER_DRAFT_KV",
+                         "BADGER_WIDE_LOOKUP", "BADGER_BLEND_LOOKUP",
                          "BADGER_DRAFT_TOPK", "BADGER_VECTOR_Q4", "BADGER_FULLK_MOE", "BADGER_STREAM_Q4"):
                 if environment.get(flag, "0") not in ("0", "1"):
                     raise ValueError(f"{flag} must be 0 or 1")
@@ -121,6 +123,16 @@ class SwiftWorker:
             trim = environment.get("BADGER_TRIM_DRAFT") == "1"
             rerank = environment.get("BADGER_CONFIDENCE_RERANK") == "1"
             tiled_inputs = environment.get("BADGER_TILED_INPUTS") == "1"
+            if environment.get("BADGER_BLEND_LOOKUP") == "1" and (
+                not trim or getattr(store, "q8_slots", 0) or environment.get("BADGER_DFLASH_LOOKUP") != "1"
+                or environment.get("BADGER_DRAFT_TOPK") != "1" or environment.get("BADGER_FLASH_COPY") == "0"
+            ):
+                raise ValueError("BADGER_BLEND_LOOKUP requires Q4, draft trimming, ranked candidates and history lookup")
+            if environment.get("BADGER_WIDE_LOOKUP") == "1" and (
+                not trim or not tiled_inputs or environment.get("BADGER_DFLASH_LOOKUP") != "1"
+                or environment.get("BADGER_COMPACT_DELTA") != "1"
+            ):
+                raise ValueError("BADGER_WIDE_LOOKUP requires lookup, draft trimming, tiled inputs and compact delta")
             if tiled_inputs and (not dflash2 or tree or "BADGER_FLASH_M5_HEADS" not in kernels
                                  or "BADGER_FLASH_INT8" in kernels):
                 raise ValueError("BADGER_TILED_INPUTS requires single-path DFlash2 and --m5-matmul heads "
@@ -128,7 +140,7 @@ class SwiftWorker:
             if (trim or tail != "10" or rerank) and (
                 not auto_rows or getattr(store, "measured_rows", False) or tree or planned or tuning
                 or "BADGER_CYCLE_MS" in environment or any(environment.get(key) == "1" for key in (
-                    "BADGER_FLASH_FAST", "BADGER_DFLASH_LOOKUP", "BADGER_DFLASH_OVERLAP", "BADGER_EXPERT_BUDGET",
+                    "BADGER_FLASH_FAST", "BADGER_DFLASH_OVERLAP", "BADGER_EXPERT_BUDGET",
                     "BADGER_CALIBRATE", "BADGER_DRAFT_LOOKAHEAD"))
             ):
                 raise ValueError("BADGER_TRIM_DRAFT, BADGER_TAIL_EXPERTS and BADGER_CONFIDENCE_RERANK "
@@ -256,9 +268,11 @@ class SwiftWorker:
                         raise ValueError("Requested Metal kernels need ./native/flash-next/build")
                     ready = ready.removesuffix(flags)
                 options = (" tiled-inputs" if tiled_inputs else "") + (" rerank" if rerank else "")
+                if environment.get("BADGER_BLEND_LOOKUP") == "1":
+                    options += " blend"
                 if options:
                     if not ready.endswith(options):
-                        raise ValueError("Tiled inputs or confidence reranking unconfirmed. "
+                        raise ValueError("Tiled inputs, confidence reranking or blended lookup unconfirmed. "
                                          "Rebuild with ./native/flash-next/build")
                     ready = ready.removesuffix(options)
                 if auto_rows:
@@ -274,9 +288,9 @@ class SwiftWorker:
                 check_worker(ready, window or MAX_CONTEXT, shards, slots, bool(dflash2))
             elif ready != "ready":
                 raise ValueError("Swift worker failed to start")
-            store.budget = ResidentBudget(
-                alias, plan.gb, store.total - getattr(store, "q8_offloaded", 0) - getattr(store, "ple_bytes", 0) + getattr(store, "ple_ram_bytes", 0), live
-            )
+            resident = (store.total - getattr(store, "q8_offloaded", 0) - getattr(store, "ple_bytes", 0)
+                        + getattr(store, "ple_ram_bytes", 0) + getattr(store, "tiled_input_bytes", 0))
+            store.budget = ResidentBudget(alias, plan.gb, resident, live)
             if self.flash_next:
                 store.budget.mode = "flash-next"
             store.budget.worker_pid = self.proc.pid

@@ -99,7 +99,7 @@ def check(kernels, tails):
                 return mergers[limit](
                     inputs=[rows, gates, logits, hyper, inject],
                     template=[("D", d), ("K", k), ("T", mx.float16), ("G", g), ("COLUMN", int(column))],
-                    grid=(d, s, 1), threadgroup=(128, 1, 1),
+                    grid=(d if limit == k else d // 4, s, 1), threadgroup=(128, 1, 1),
                     output_shapes=[hyper.shape], output_dtypes=[mx.float16])[0]
 
             full_up, full_gate, full_down = project(full_order, k)

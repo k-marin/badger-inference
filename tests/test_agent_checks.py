@@ -20,7 +20,81 @@ def history(result="PASS", task="Stop on PASS. Repair before rerunning with --re
     ], tools=[dict(type="function", function=dict(name="bash"))])
 
 
+def check_result(result, command="make test --retry"):
+    body = history(result, "Run the following check.\nmake test\n"
+                   "Repair failures before rerunning with --retry. "
+                   "Stop on PASS, BLOCKED, or the second failed retry.")
+    body["messages"][1]["tool_calls"] = [call(command)]
+    return body
+
+
 class AgentChecks(unittest.TestCase):
+    def test_one_shot_check_is_not_a_fallback_for_denied_shell_access(self):
+        task = ("Create two files.\nRun exactly this command once:\nmake test\n"
+                "On failure fix the application and run:\nmake test --retry\n")
+        denied = "The user has specified a rule which prevents you from using this specific tool call."
+        body = history(denied, task)
+        body["messages"][1]["tool_calls"] = [call("ls")]
+        self.assertTrue(agent_checks.premature_check(body, call()))
+        self.assertTrue(agent_checks.premature_check(dict(messages=body["messages"][:1]), call()))
+        self.assertFalse(agent_checks.premature_check(body, call("make test --retry")))
+        self.assertFalse(agent_checks.premature_check(body, call("make lint")))
+        self.assertFalse(agent_checks.premature_check(dict(body, tool_choice="required"), call()))
+        for directive in ("Run a baseline before creating files.", "Run tests first.", "Review these files."):
+            other = history(denied, task.replace("Create two files.", directive))
+            self.assertFalse(agent_checks.premature_check(other, call()))
+        body["messages"][1]["tool_calls"] = [dict(id="one", function=dict(name="write", arguments={}))]
+        body["messages"][2]["content"] = "Wrote file successfully."
+        self.assertFalse(agent_checks.premature_check(body, call()))
+
+    def test_quoted_multiline_task_preserves_stop_condition(self):
+        command = 'node "$HOME/project/check.js"'
+        task = f"Run this check.\n{command}\nRepair before --retry. Stop on PASS or the second failed retry.\n"
+        quoted = '"' + task.replace('"', '\\"') + '"'
+        for message in (task, quoted):
+            body = history("FAIL retries 2 report /results", message)
+            body["messages"][1]["tool_calls"] = [call(command + " --retry")]
+            before = deepcopy(body)
+            self.assertIn("2 retries", agent_checks.terminal_report(body))
+            self.assertEqual(body, before)
+            body["messages"][1]["tool_calls"] = [call("node $HOME/project/check.js --retry")]
+            self.assertIsNone(agent_checks.terminal_report(body))
+
+    def test_explicit_verification_stop(self):
+        for outcome in ["PASS", "PASS retries 1 report /results", "BLOCKED tool missing",
+                        "unit FAIL wrong array length\nFAIL retries 2 report /results"]:
+            with self.subTest(outcome=outcome):
+                body = check_result(outcome, "make test" if "retries" not in outcome else "make test --retry")
+                report = agent_checks.terminal_report(body)
+                self.assertIn(outcome.splitlines()[-1].split()[0], report)
+                if "retries 1" in outcome:
+                    self.assertIn("(1 retry)", report)
+                if outcome.startswith("unit"):
+                    self.assertIn("wrong array length", report)
+                    self.assertIn("2 retries", report)
+
+    def test_inconclusive_verdict_does_not_end_the_turn(self):
+        for result in ["", "exit code 0", "FAIL", "FAIL retries 0", "FAIL retries 1",
+                       "FAIL retries 2 left", "FAIL retries -2", "PASS retries 0", "PASS\nFAIL",
+                       "PASS but failed", "PASS\nexit code 1", "PASS\n1 failure", "BLOCKED\nPASS"]:
+            with self.subTest(result=result):
+                self.assertIsNone(agent_checks.terminal_report(check_result(result)))
+        for cmd in ["make test", "make test unit --retry", "make test --retry | head"]:
+            self.assertIsNone(agent_checks.terminal_report(check_result("FAIL retries 2", cmd)))
+        self.assertIsNone(agent_checks.terminal_report(history("PASS")))
+        self.assertIsNone(agent_checks.terminal_report(
+            history("PASS", "make test\nStop on PASS, then deploy the application.")))
+        body = check_result("FAIL retries 2")
+        messages = body["messages"]
+        messages.insert(1, dict(role="user", content="Now keep working on the other issue."))
+        self.assertIsNone(agent_checks.terminal_report(body))
+        messages.pop(1)
+        messages[-1]["tool_call_id"] = "other"
+        self.assertIsNone(agent_checks.terminal_report(body))
+        messages[-1]["tool_call_id"] = "one"
+        messages[-2]["tool_calls"].append(call("make lint"))
+        self.assertIsNone(agent_checks.terminal_report(body))
+
     def test_redundant_verification(self):
         for outcome in ["PASS", "tests complete\nPASS all\n<shellId: 1 completed with exit code 0>",
                         "FAIL missing value", "FAIL\n<shellId: 0 completed with exit code 1>"]:
@@ -109,6 +183,19 @@ class DispatchTests(unittest.TestCase):
         context.start()
         self.addCleanup(context.stop)
 
+    def test_premature_check_regenerates_without_dispatch(self):
+        tools = {"bash": {}, "write": {}}
+        task = ("Create two files.\nRun this command once:\nmake test\n"
+                "Fix the cause, then retry:\nmake test --retry\n")
+        body = dict(messages=[dict(role="user", content=task)])
+        write = dict(id="two", type="function", function=dict(name="write", arguments="{}"))
+        with patch.object(server, "generate", side_effect=((x for x in [call()]), iter([write]))), \
+             patch.object(server, "prepare", return_value=([2], ("auto",), tools)) as prepare, \
+             patch.object(server, "INPUT", 20, create=True):
+            output = list(server.chat_response(body, [1], 10, ("auto",), tools, compact=True))
+            self.assertEqual(output, [write])
+            self.assertIsInstance(prepare.call_args.kwargs["retry"], qwen.PrematureCheck)
+
     def test_compact_duplicate_is_never_dispatched_and_repair_can_run(self):
         body = history("FAIL no such column")
         edit = dict(id="two", type="function", function=dict(name="edit", arguments="{}"))
@@ -144,3 +231,23 @@ class DispatchTests(unittest.TestCase):
             for mode, compact in (("required", True), ("auto", False)):
                 result = list(server.chat_response(history(), [1], 10, (mode,), tools, compact))
                 self.assertEqual(result, [call()])
+
+    def test_terminal_verdict_stops_edits_and_preserves_text_summaries(self):
+        tools = {"bash": {}, "edit": {}}
+        edit = dict(id="two", type="function", function=dict(name="edit", arguments="{}"))
+        terminal = check_result("unit FAIL missing field\nFAIL retries 2 report /results")
+
+        def run(body, mode="auto", compact=True):
+            return list(server.chat_response(body, [1], 10, (mode,), tools, compact))
+
+        with patch.object(server, "generate", side_effect=lambda *a, **kw: (x for x in [edit])), \
+             patch.object(server, "prepare") as prepare:
+            result = run(terminal)
+            self.assertIn("FAIL", "".join(result))
+            self.assertIn("missing field", "".join(result))
+            self.assertEqual(run(check_result("FAIL retries 1")), [edit])
+            self.assertEqual(run(terminal, mode="required"), [edit])
+            self.assertEqual(run(terminal, compact=False), [edit])
+            prepare.assert_not_called()
+        with patch.object(server, "generate", return_value=iter(["Failure summary"])):
+            self.assertEqual(run(terminal), ["Failure summary"])

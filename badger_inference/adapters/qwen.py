@@ -5,7 +5,7 @@ import os
 from pathlib import Path
 import re
 
-from . import protocol
+from . import protocol, source_checks
 
 OPEN = "<tool_call>"
 CLOSE = "</tool_call>"
@@ -20,12 +20,18 @@ class RepeatedCall(InvalidCall):
     """A repeated denied call or redundant verification caught before client dispatch."""
 
 
+class PrematureCheck(InvalidCall):
+    """A one-time final check was proposed before starting a creation task."""
+
+
 def prepare(chat, body, *, retry=False, compact=False, flash=False, effort=None):
     messages, choice, tools = protocol.normalize(body, flash=flash)
     if compact:
         # Tool discovery can return identical definitions in different orders.
         # Keep each schema, its property order and the original history intact.
         tools = dict(sorted(tools.items()))
+        if flash and choice == "auto" and "write" in tools:
+            source_checks.annotate_writes(messages)
     # Required calls already prefill the XML opening token, so there is
     # no free generation before the tool arguments on that path.
     thinking = flash and effort is not None and choice != "required"
@@ -80,7 +86,14 @@ def prepare(chat, body, *, retry=False, compact=False, flash=False, effort=None)
                 " parameter with </parameter> before starting the next. Do not repeat"
                 " a parameter or place Markdown fences around file contents."
             )
-        if isinstance(retry, RepeatedCall):
+        if isinstance(retry, PrematureCheck):
+            messages.append(dict(role="user", content=(
+                "Badger tool validation feedback: the one-time final check did not run. "
+                "No files have been created yet. Use the permitted file tools to complete "
+                "the requested work before verification. A permission list is not a task list. "
+                "If creation is blocked, report the blocker."
+            )))
+        elif isinstance(retry, RepeatedCall):
             messages.append(dict(role="user", content=(
                 "Badger tool validation feedback: the duplicate call was not dispatched. "
                 "Use the existing result. If it passed, finish any remaining requested work "
@@ -157,8 +170,13 @@ def prepare(chat, body, *, retry=False, compact=False, flash=False, effort=None)
         )
         # Give direct-edit guidance only for clients exposing an editor.
         if tools.keys() & {"edit", "edit_file", "editFiles", "apply_patch", "applyPatch",
-                           "replace_string_in_file", "multi_replace_string_in_file", "write_file"}:
+                           "replace_string_in_file", "multi_replace_string_in_file", "write_file", "write"}:
             messages[0]["content"] += " " + protocol.DIRECT_EDIT
+            preference += (
+                " Keep one source of truth for shared values. Check that every repeated component"
+                " provides the fields its consumers read on that exact object. For a wrong output,"
+                " trace the input value and its updates before changing the formatting."
+            )
         messages[0]["content"] += "\n\n" + guide + "\n\n" + preference
     elif compact and tools:
         # Qwen attaches tool schemas to the first system message. Keep

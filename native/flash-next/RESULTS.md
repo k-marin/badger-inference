@@ -1,5 +1,111 @@
 # Flash Next benchmark
 
+## History-assisted verification
+
+**Badger finished 2.62 seconds earlier in this one pair. Badger’s decode rate remained 4.2% below Splash’s.** Badger generated 1,811 fewer tokens, so the completion times do not establish a sustained speed advantage. Each application failed the mobile check on the first attempt and passed all six checks after a CSS edit and one retry.
+
+| Measure | Badger, blended lookup | Splash 1.9.3 |
+|---|---:|---:|
+| All files first written | 58.028 s | 62.563 s |
+| Final response | 79.500 s | 82.122 s |
+| OpenCode elapsed | 79.517 s | 82.137 s |
+| Requests | 8 | 9 |
+| Output tokens | 10,643 | 12,454 |
+| Pooled decode tokens/s | 191.10 | 199.52 |
+| Cycles | 1,762 | 1,883 |
+| Output tokens/cycle | 6.04 | 6.61 |
+| Decode ms/cycle | 31.58 | 33.12 |
+| Initial time to first token | 3.448 s | 1.789 s |
+| Sum of first-token times | 4.679 s | 2.478 s |
+
+On 1 January 2027, the 40-core M5 Max with 128 GiB ran Jundot Flash Next Q4 on AC power with a 95 GB budget. The [Badger configuration](README.md#blending-history-and-neural-proposals) used DFlash2 Q8, ranked candidates, up to seven neural proposals or 15 history proposals and approximate verification with ten anchor experts and five per later row. Splash used its adaptive DFlash2 tree. Both used compact agent mode, thinking off, temperature zero, a fresh worker and an empty live prefix cache. The runs were sequential. OS file caches were not cleared.
+
+The [same subscription procedure](../../docs/benchmark-template.md#subscription-prompt-test) used a fresh OpenCode build session and empty pricing-page directory per engine, 65,536 context and 16,384 output limits, and no jsdom guidance. Both preflights reported Playwright 1.66.1, Chromium 161.0.8219.4 and verifier SHA-256 `fe0d509360cd41f224711fc9f7fa7388553d0ba97d2775fc427a77f87febc351`. Both exported prompts matched all 4,180 bytes. Reads, workspace edits and the exact verifier commands were allowed. Each attempted a directory listing that was denied. No approval waits, interruptions or server request failures occurred.
+
+The worker combined history and neural proposals in 664 rounds and extended 89 of them to 16 rows. Another 37 rounds skipped the draft, with 537 of 555 copied proposals accepted. Among 28 changes to the selected path, 12 reached positions favored the copy and six favored the original prediction. Other changes either were not reached or matched neither candidate. All seven follow-ups reused every matching ID. At the observed cycle time, 200 tokens/s would require roughly 6.32 output tokens per cycle.
+
+### Controlled checks
+
+A separate comparison used the same wide-lookup Badger configuration with blending enabled, disabled, disabled and enabled, in that order. Each fresh worker saw the same 160-token copy warmup, followed by CSS utilities, JSON records and Python validation code. Each cell pools two generations. The second pair used the final fix to the 15-output boundary.
+
+| Workload | Original cycles | Blended cycles | Original t/s | Blended t/s | Identical output IDs |
+|---|---:|---:|---:|---:|---|
+| CSS utilities | 131, 131 | 131, 131 | 267.82 | 263.82 | Yes |
+| JSON records | 143, 143 | 138, 138 | 242.75 | 242.31 | Yes |
+| Python validators | 152, 152 | 148, 148 | 237.19 | 238.73 | No |
+
+The controller can reduce the number of rounds while making each one more expensive. The different validation code also shows that the approximate mode can change output. Blending remains opt-in.
+
+On a repeated-code fixture the first blended version needed 82 cycles instead of 64. Following the source across confirmed bonus tokens brought this to 65. A final change lets a verified 16-row copy finish when 15 outputs remain, trimming the last unneeded input. Two 1,024-token checks then took 64 cycles each and preserved the control token IDs. The subscription runs preceded this last boundary change. The separate CSV generation checks took 146 cycles with either setting.
+
+## Agent turns and repeated code
+
+On 1 January 2027, [Badger with eight verification rows](README.md#resuming-agent-turns-on-m5) passed all six subscription checks on its first attempt. Splash 1.9.3 completed the task 23.90 seconds sooner, including a CSS repair after a mobile failure. The initial 16-row Badger experiment failed billing persistence through two repairs. Each build and configuration ran once with a fresh process and a new empty workspace.
+
+| Measure | Badger, eight rows | Splash 1.9.3 | Badger, 16-row lookup |
+|---|---:|---:|---:|
+| Verification | 6/6, no retry | 6/6, one retry | 5/6, two retries |
+| All three files first written (s) | 69.201 | 60.087 | 90.118 |
+| Final response (s) | 101.560 | 77.656 | 120.581 |
+| OpenCode elapsed (s) | 101.584 | 77.671 | 120.601 |
+| Server requests | 21 | 9 | 27 |
+| Generated tokens | 16,139 | 12,303 | 16,904 |
+| Decode tokens / second | 191.39 | 212.69 | 188.17 |
+| Generated tokens / cycle | 5.76 | 6.49 | 6.22 |
+| Decode ms / cycle | 30.07 | 30.47 | 32.99 |
+| Initial time to first token (s) | 3.163 | 1.721 | 3.111 |
+| Sum of first-token times (s) | 6.702 | 3.770 | 16.308 |
+
+**What limited throughput.** The eight-row worker completed a cycle slightly faster than Splash. Splash emitted about 0.73 more tokens each cycle. At 30.07 ms per cycle Badger needs about 6.02 tokens per cycle to sustain 200 tokens/s and 6.40 to match this Splash run. The eight-row worker also generated 3,836 more tokens and made 11 successful file edits compared with one for Splash. Output length, edits and verification failures all affect completion time. These are independent generations, so they cannot isolate the gain from any single change.
+
+**Cache behavior.** All 20 follow-ups in the eight-row run reused every matching token. The previous five-expert build recorded 742 matching but reprocessed IDs over 14 follow-ups and 185.35 tokens/s. In the 16-row run, temporary tool validation feedback disappeared after generation. Both rolling checkpoints had advanced past the edit. This forced a 10,513-token prefill that took 6.86 seconds. The final build retains the last matching state across this edit. The final build also limits wide kernels to verification of actual 16-row history blocks. Previously, enabling wide lookup could change a nine-token prefill. M5 regressions cover both fixes separately. The table reports the original subscription runs before these two fixes.
+
+**Repeated spans.** Eight-row lookup accepted 3,204 of 3,535 proposals. The wider experiment accepted 3,541 of 4,393. On a separate repeated Python code fixture, two warm 1,024-token generations at each width produced identical tokens. Increasing the width halved the cycle count from 128 to 64. Warm speed rose from 297.49 and 310.32 to 375.06 and 390.24 tokens/s. The initial 160-token wide run reached only 153.42 tokens/s, versus 305.39 for eight rows. Keep wide lookup experimental.
+
+**Method.** The 40-core M5 Max with 128 GiB was on AC power. Each run used Jundot Flash Next Q4, a 95 GB budget, compact agent mode, DFlash2 with automatic verification rows, thinking off and temperature zero. Badger used a Q8 draft, seven neural proposals, ten anchor experts and five on later rows. This approximation can change outputs. Splash used its adaptive tree. OpenCode ran with 65,536 context and 16,384 output limits, no jsdom guidance, no approval waits and no interruptions. Each worker began with an empty live prefix cache. OS file caches were not flushed. Decode speed divides total output less one first token per request by total decode seconds.
+
+The [complete prompt](../../docs/benchmark-pricing-page.txt) was submitted over standard input and checked byte for byte in each exported session. All four preflights matched. The [shared verifier](../../tools/pricing/verify.cjs) used Playwright 1.66.1, Chromium 161.0.8219.4 and SHA-256 `fe0d509360cd41f224711fc9f7fa7388553d0ba97d2775fc427a77f87febc351`.
+
+### Follow-up on the corrected wide build
+
+All six groups passed after two repairs. Persistence, dialogs and mobile initially failed. The first repair fixed dialogs and mobile, and the second fixed persistence. The corrected worker wrote all three files in 63.422 s. The final response arrived at 109.548 s and OpenCode exited at 109.574 s. It generated 14,738 tokens in 30 requests at 193.34 decode tokens/s. It averaged 6.03 tokens per cycle and 31.13 ms per cycle. Initial and summed first-token times were 3.135 and 9.483 s. The worker accepted 2,327/2,961 lookup proposals and reprocessed 0 matching input IDs.
+
+This was a separate fresh run using the same prompt, preflight and limits. Several directory listings and an attempted write to a different workspace path were denied before the first file was created. These calls are included in the timings. No permission changes, approval waits or manual interventions occurred.
+
+## Tiled Q8 inputs and confidence reranking
+
+The [combined configuration](README.md#tiled-q8-inputs-and-confidence-reranking) reached **4.524 tokens per cycle** on the [three coding prompts](tools/bench_prompts.py). It took 254 cycles to stream 1,149 tokens after the first chunk, down from 267. The target was 4.5 tokens per cycle in 22.5 ms. At 4.524 tokens per cycle, 200 tokens/s allows **22.62 ms**. Neither timing series met that budget.
+
+### Paired measurements
+
+[Eight worker launches](../../docs/flash-inputs-final.jsonl) ran the four settings in table order and then in reverse order on the 40-core M5 Max with 128 GiB. Each launch used Jundot Flash Next Q4, DFlash2 Q8, compact mode, automatic width, the wide draft shortlist and the tiled output head. All four settings used trimming, ten routed experts on the anchor and five on each later row. Each worker received an arithmetic warmup and three 384-token greedy completions with no prompt reuse. Profiling counters were on and GPU tracing was off. The rates pool 383 visible tokens per completion and the time from the first to the last chunk. Cycle time uses the same elapsed time.
+
+| Cumulative changes | Tokens/s by launch | Pooled tokens/s | ms/cycle | Verify ms/cycle | Tokens/cycle | Cycles | Proposals accepted |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| Five-expert control | 165.28, 165.42 | 165.35 | 26.025 | 23.146 | 4.303 | 534 | 1,764 / 2,490 |
+| Add column cost estimate | 167.04, 166.39 | 166.71 | 26.306 | 23.414 | 4.385 | 524 | 1,774 / 2,612 |
+| Add tiled Q8 inputs | 169.81, 168.12 | 168.96 | 26.461 | 23.572 | 4.471 | 514 | 1,784 / 2,728 |
+| Add confidence reranking | 170.92, 171.59 | 171.26 | 26.414 | 23.492 | 4.524 | 508 | 1,790 / 2,680 |
+
+The combined policy improved throughput by 3.6% in this series. It ran more wide cycles (340 vs 290 at six or more rows), and each cycle took 0.39 ms longer on average. Accepted proposals per cycle rose from 3.30 to 3.52 while the fraction of all proposals accepted fell from 70.8% to 66.8%. The reranker made four changes in the six completions. Verification reached all four, chose the replacement twice and chose neither candidate twice. The same two decisions repeated in each launch. This is limited evidence of generalization. The tuning runs used the same prompts.
+
+A [second paired series](../../docs/flash-inputs-repeat.jsonl) after updating the memory planner ran control, combined, combined, control. The estimate rose from 91.55 GB to 93.62 GB with input tables. The worker binary and output hashes were unchanged. Both modes ran faster in this series, with the control close to its [earlier 176.28 tokens/s](#reducing-expert-work-during-verification).
+
+| Policy | Tokens/s by launch | Pooled tokens/s | ms/cycle | Verify ms/cycle | Draft ms/cycle | Tokens/cycle |
+|---|---:|---:|---:|---:|---:|---:|
+| Five-expert control | 177.58, 177.92 | 177.75 | 24.210 | 21.502 | 2.526 | 4.303 |
+| Combined | 182.64, 182.68 | 182.66 | 24.766 | 22.016 | 2.553 | 4.524 |
+
+The repeat gained 2.8%. The combined policy reached 186.44 tokens/s on the todo app, 208.65 on Swift and 159.54 on CSV. At the same acceptance it needs to save another 2.15 ms per cycle to reach 200 tokens/s, or 2.27 ms to reach 22.5 ms. With 2.55 ms for drafting and 0.20 ms for other work, the verification budget is about 19.87 ms. Pooling both paired series gives 171.33 tokens/s for the control and 176.77 for the combined policy, a 3.2% gain.
+
+### Output and kernel checks
+
+The control reproduced all three previous five-expert text hashes. The combined configuration changed all three. The cost estimate alone also changed all three. All repeated runs of a given configuration agreed. In [fixed-prefix replay](../../docs/flash-inputs-replay.json) against the same ten-expert completions, target disagreements rose from 51 to 53 of 1,149 tokens and rounds fell from 271 to 257. These are agreement counts. They do not establish whether a generated program works. Both the existing five-expert approximation and the different FP16 rounding of M5 input projections can affect output. Neither new option changes the expert count or relaxes target matching.
+
+The [projection test](verify_inputs.py) matched the untiled M5 path bit for bit on 1,065,120 FP16 outputs for widths two through eight. All four implementations passed sampled CPU checks at projection boundaries. In the [48-layer synthetic sweep](../../docs/flash-inputs-kernels.csv), eight-row projections took 3.901 ms for separate MLX calls, 4.789 ms for the untiled M5 kernel and 3.756 ms for tiled inputs. These are medians of 21 randomized trials per mode after three warmups, excluding packing and graph construction. Keeping the original weights for prefill and short blocks costs an additional 2.07 GB for the packed tables. The [expert combination check](verify_tail.py) matched all 76,679,568 retained FP16 values over 288 cases after sharing the softmax across four features on the reduced-expert path.
+
+The [separate GPU traces](../../docs/flash-inputs-stages.json) used the second 64-token Python completion on each worker. Both took 13 cycles and 81 rows, with different completions and widths. For eight-row cycles, generic quantized matmul command buffers fell from 194 to 14. The new path dispatched 36 tiled recurrent inputs and 12 tiled attention inputs. Both paths issued 35 fused recurrent output and residual operations. The sum of generic quantized matmul, recurrent and attention input projections and fused recurrent output timings fell from 8.13 ms over six eight-row cycles to 6.29 ms over seven, averaged per cycle. Tracing separates command buffers and changes dispatch grouping. That timing difference did not carry through to wall-clock cycle time.
+
 ## Reducing expert work during verification
 
 The [new options](README.md#reducing-expert-work-during-verification) let DFlash2 shorten a verification block or spend fewer projections on later rows. Both are off by default. The first row of every cycle keeps all ten routed experts. Reducing the count on the other rows **changes the target model**. Those rows can enter the cache. Every proposed token still has to match the target prediction and there is no extra acceptance margin.

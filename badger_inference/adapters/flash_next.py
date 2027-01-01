@@ -10,6 +10,9 @@ LEGACY_CONTEXT = 32768
 WORKER_OUTPUT = 8192
 MAX_OUTPUT = 32768
 DEFAULT_OUTPUT = 16384
+# The worker retains the original projections for prefill and short blocks.
+# Each packed group has 64 Q8 weights and an FP16 scale and bias.
+TILED_INPUT_BYTES = (36 * 16480 + 12 * 13952) * (2560 // 64) * 68
 
 
 def profile_limits(cfg, output=None):
@@ -142,6 +145,7 @@ def choose_plan(store, profile, requested, gb, usable):
         raise ValueError("Expected 0 to 128 resident PLE shards")
     store.ple_ram_shards = shards
     store.ple_ram_bytes = (store.ple_bytes // 128) * shards
+    store.tiled_input_bytes = 0
     if paged:
         if shards or mlx:
             raise ValueError("Flash Next SSD requires one request with mapped PLE and no ANE shared layers")
@@ -181,6 +185,10 @@ def choose_plan(store, profile, requested, gb, usable):
         need = fixed + slots * row + reserve
         return Plan("flash-next", gb, need, need, usable, f"{slots}/512 Q8 experts per layer and mapped PLE")
     need = store.total - store.ple_bytes + store.ple_ram_bytes + kv + 12 * G
+    if (os.getenv("BADGER_TILED_INPUTS") == "1" and getattr(store, "dflash2", None)
+            and "BADGER_FLASH_M5_HEADS" in getattr(store, "flash_kernels", ())):
+        store.tiled_input_bytes = TILED_INPUT_BYTES
+        need += store.tiled_input_bytes
     if os.getenv("BADGER_TILED_HEAD") == "1" and set(getattr(store, "flash_kernels", ())).intersection(
         {"BADGER_FLASH_M5_HEADS", "BADGER_FLASH_M5"}
     ):

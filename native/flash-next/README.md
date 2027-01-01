@@ -48,6 +48,61 @@ The same modes are available through `BADGER_GPU_TRACE` on the native worker. Ou
 
 The summary uses the last decode, from the first draft start to the end of the last verification. The draft and verification boundaries use host timestamps, so disable draft overlap for phase attribution. For the same replay with persistent bindings, prefix the timeline command with `BADGER_PERSISTENT=1`. Compare the emitted IDs before interpreting timings.
 
+### Blending history and neural proposals
+
+For the [paired subscription run](RESULTS.md#history-assisted-verification), rebuild with `./native/flash-next/build` and add `BADGER_BLEND_LOOKUP=1 BADGER_WIDE_LOOKUP=1` to the [M5 agent command](#resuming-agent-turns-on-m5). Both switches default to off. Leave out `BADGER_WIDE_LOOKUP` to blend within eight verification rows. The five-expert configuration is approximate. Set `BADGER_TAIL_EXPERTS=10` to keep all ten experts.
+
+* Blending requires resident Q4, `BADGER_DFLASH_LOOKUP=1`, `BADGER_DRAFT_TOPK=1` and `BADGER_TRIM_DRAFT=1`. If the worker is stale, the launcher rejects the handshake. The server logs `Flash blended history enabled` on activation.
+* The worker searches up to 12 previous occurrences of the last four prompt or verified output IDs. The draft selector reports whether the history token ranks first, elsewhere in the top 16, or outside the shortlist. This uses the same GPU read as the neural proposal.
+* Each request learns how often the target accepts matches of similar length, position and rank. The scheduler scores one path at a time by expected accepted length per millisecond. A neural choice can replace a copy. A copy can replace a conflicting neural choice only after at least eight matching IDs. The worker stops using a neural suffix conditioned on a discarded token.
+* The worker can skip drafting for a complete copy with estimated success of at least 90%, or when at least three previous passages agree on the whole continuation after a match of at least 12 IDs. The target still checks every proposal. The next lookup follows the same source only if the target also confirms the bonus token. Control IDs and client stops terminate history continuations.
+* `BADGER_PROFILE=1` reports blended rounds, wide extensions, skipped drafts, changed paths and reached wins and losses. Only target-confirmed positions up to the first mismatch train the estimates. Neither the index nor the estimates cross request boundaries.
+
+Run `python3 native/flash-next/check_depth.py` for the controller checks and `python3 native/flash-next/verify_draft_topk.py` with MLX for raw candidate ranks and path parity. The M5 test `test_wide_lookup` covers copy, stop, rollback and prefix restoration on a local checkpoint.
+
+### Resuming agent turns on M5
+
+Rebuild with `./native/flash-next/build`. This is the eight-row configuration from the [subscription task comparison](RESULTS.md#agent-turns-and-repeated-code). **It uses approximate verification** with ten experts on the anchor and five on later rows. For all ten experts on every row, set `BADGER_TAIL_EXPERTS=10`. The flags below are opt-in.
+
+```sh
+draft="$HOME/.cache/badger-inference/flash-next-dflash2"
+BADGER_AGENT_RESUME=1 BADGER_BLOCKED_QSA=1 BADGER_DRAFT_KV=1 BADGER_DFLASH_LOOKUP=1 \
+BADGER_TILED_INPUTS=1 BADGER_CONFIDENCE_RERANK=1 BADGER_COLUMN_COST=1 \
+BADGER_TRIM_DRAFT=1 BADGER_TAIL_EXPERTS=5 BADGER_PROFILE=1 \
+BADGER_VECTOR_Q4=1 BADGER_DRAFT_TOPK=1 BADGER_HYBRID_MOE=1 BADGER_FUSED_RESIDUAL=1 \
+BADGER_TILED_HEAD=1 BADGER_WIDE_SHORTLIST=1 BADGER_DIRECT_METAL=1 \
+BADGER_COLUMN_MOE=1 BADGER_COMPACT_DELTA=1 BADGER_COMPACT_THREE=1 \
+  ./badger serve flash-next --dflash2 "$draft" --verify-rows auto \
+    --paired-experts --m5-matmul heads --draft-q8 --draft-shortlist
+```
+
+* `BADGER_AGENT_RESUME=1` saves the committed target and draft state when an agent turn ends. A previous checkpoint covers rewritten arguments. An additional reference preserves the last matching state when temporary feedback changes the prompt. Matching is by token ID. A continuation of up to 256 new IDs runs in one prefill pass. This can change rounding. Requires the in-memory prefix cache and single-path DFlash2 without GPU planning.
+* `BADGER_BLOCKED_QSA=1` splits 2,049–8,192 pooled key blocks into groups of at most 2,048. A Metal kernel merges the best 512 scores from each group in the original tie order. Other shapes use the original selector. Run `python3 native/flash-next/verify_qsa.py "$KERNELS" --bench` with MLX and the path to the patched `Qwen4ExpKernels.swift`.
+* `BADGER_DRAFT_KV=1` joins the saved draft window, newly committed rows and eight transient queries in one operation. Only views of the committed rows survive the proposal. Consecutive commits and prefix restoration also work without a proposal between them.
+* `BADGER_DFLASH_LOOKUP=1` can now accompany trimming, reranking and reduced expert counts. These combinations require a 24-token match unless blending is enabled. Every proposed continuation goes through target verification. This changes verification widths and can change the output.
+* For repeated-code experiments, adding `BADGER_WIDE_LOOKUP=1` allows 15 history proposals plus an anchor. Neural drafts still propose up to seven tokens. This requires lookup, trimming, tiled inputs and compact delta checkpoints. For the original copy-only configuration the initial wide build failed the persistence check. The corrected build passed after two repairs and took longer overall than the eight-row run.
+
+### Tiled Q8 inputs and confidence reranking
+
+Rebuild the Q4 worker with `./native/flash-next/build`. To reproduce the [combined run](RESULTS.md#tiled-q8-inputs-and-confidence-reranking), use the command below. **This benchmark uses approximate verification** with the same [five routed experts on later rows](#reducing-expert-work-during-verification) as its control. Omit `BADGER_TAIL_EXPERTS=5` to use all ten. Compact recurrent checkpoints and the fused recurrent output projection stay enabled.
+
+```sh
+draft="$HOME/.cache/badger-inference/flash-next-dflash2"
+BADGER_TILED_INPUTS=1 BADGER_CONFIDENCE_RERANK=1 BADGER_COLUMN_COST=1 \
+BADGER_TRIM_DRAFT=1 BADGER_TAIL_EXPERTS=5 \
+BADGER_VECTOR_Q4=1 BADGER_DRAFT_TOPK=1 BADGER_HYBRID_MOE=1 BADGER_FUSED_RESIDUAL=1 \
+BADGER_TILED_HEAD=1 BADGER_WIDE_SHORTLIST=1 BADGER_DIRECT_METAL=1 \
+BADGER_COLUMN_MOE=1 BADGER_COMPACT_DELTA=1 BADGER_COMPACT_THREE=1 \
+  ./badger serve flash-next --dflash2 "$draft" --verify-rows auto \
+    --paired-experts --m5-matmul heads --draft-q8 --draft-shortlist
+```
+
+* `BADGER_TILED_INPUTS=1` uses the M5 tensor unit for packed Q8 inputs on six to eight verification rows. It prepares the 36 recurrent and 12 attention projections once at startup. The extra in-memory tables take 2.07 GB. Prefill, short blocks and the recurrent output kernel keep their existing paths. The M5 kernel rounds dequantized weights to FP16 and accumulates in FP32. Greedy output can change. Use single-path DFlash2 with `--m5-matmul heads` and leave INT8 activations off.
+* `BADGER_CONFIDENCE_RERANK=1` lets one runner-up replace a draft choice in the first three positions. It compares the conditional continuations, uses recent confirmed tokens from this request, and allows a near tie at the last proposal after 16 tokens of history. A net loss on reached replacements disables the lower margin. Neither the row budget nor the target match rule changes. Use automatic single-path DFlash2 without a competing scheduler. Enable `BADGER_PROFILE=1` to see proposed changes, changes reached by verification, wins for the replacement and losses to the original. The target may also choose neither.
+* The existing `BADGER_COLUMN_COST=1` gives the scheduler a lower estimated cost for extra rows. The original five-expert control leaves this and both new switches unset.
+
+Run `python3 native/flash-next/check_depth.py` for the scheduler and reranker tests. Run `python3 native/flash-next/verify_inputs.py --bench --trials 21` with a Metal-enabled MLX Python on M5 to compare the input kernels. The verifier reads the checked-in patch by default.
+
 ### Reducing expert work during verification
 
 To reproduce the [expert count comparison](RESULTS.md#reducing-expert-work-during-verification), rebuild the worker and add one or both environment variables to the [vector Q4 command](#vector-q4-and-draft-candidate-selection). Leave them unset for the original policy.
@@ -55,7 +110,7 @@ To reproduce the [expert count comparison](RESULTS.md#reducing-expert-work-durin
 * `BADGER_TRIM_DRAFT=1` adjusts the number of proposals using the draft confidence at each position. It allows a single proposal on low-confidence starts. It stops before a proposed stop token or the last required prediction. The preceding row already predicts that token, and the target decides whether to stop. With only one output left after prefill or a previous cycle, it skips the draft entirely. This setting keeps all ten routed experts unless you also set a smaller count. Changing block widths can change greedy output.
 * **Approximate** `BADGER_TAIL_EXPERTS=5` keeps the ten highest-scoring routed experts on the first input of each cycle and uses the best five on every subsequent input. Valid counts are 1–10, with 10 as the default. The router omits the other projections, then the combine kernel renormalizes the retained scores. Prompt prefill and the shared Q8 expert are unchanged. The target still checks every proposal. Accepted rows can change both the output and subsequent cache state. Use the default for full-model verification.
 
-Both options require single-path DFlash2 with `--verify-rows auto`. Leave tree, lookahead, overlap, lookup, fast verification and other row schedulers off. Reducing the expert count also requires resident hybrid Q4 columns without packing or interleaving. Add `BADGER_PROFILE=1` to log verification rows, unused proposals and routed selections across the 48 layers. The count excludes the shared expert. For GPU dispatch counts, see the [route profiler](#interleaved-q4-expert-weights).
+Both options require single-path DFlash2 with `--verify-rows auto`. Leave tree, lookahead, overlap, fast verification and other row schedulers off. Reducing the expert count also requires resident hybrid Q4 columns without packing or interleaving. Add `BADGER_PROFILE=1` to log verification rows, unused proposals and routed selections across the 48 layers. The count excludes the shared expert. For GPU dispatch counts, see the [route profiler](#interleaved-q4-expert-weights).
 
 Run the [kernel check](verify_tail.py) with a Metal-enabled MLX Python and the patched source. It compares retained values against the full projection with the same ranks masked out. The [controller check](check_depth.py) only needs Swift and Python.
 
@@ -314,7 +369,7 @@ BADGER_DFLASH_LOOKUP=1 BADGER_COMPACT_DELTA=1 BADGER_PROFILE=1 ./badger serve fl
   --verify-rows auto --paired-experts --m5-matmul heads --draft-q8 --draft-shortlist
 ```
 
-The worker indexes only this request’s prompt and target-confirmed output. A match of at least 16 tokens with a complete continuation can skip the neural draft for that round. The target verifies each proposed token as usual. After a mismatch the worker follows the target correction. A poor match suspends lookup for three rounds. The worker batches draft cache updates for up to 16 rounds and flushes pending features before the next neural draft or prefix snapshot. Profile logs include lookup attempts and accepted tokens. Omit `BADGER_DFLASH_LOOKUP` to disable the index. `BADGER_FLASH_COPY=0` disables both this path and MTP copying.
+The worker indexes only this request’s prompt and target-confirmed output. Without blending, a match of at least 16 tokens (24 with trimming, reranking or fewer experts) with a complete continuation can skip the neural draft for that round. The target verifies each proposed token as usual. After a mismatch the worker follows the target correction. A poor match suspends lookup for three rounds. The worker batches draft cache updates for up to 16 rounds and flushes pending features before the next neural draft or prefix snapshot. Profile logs include lookup attempts and accepted tokens. Omit `BADGER_DFLASH_LOOKUP` to disable the index. `BADGER_FLASH_COPY=0` disables both this path and MTP copying.
 
 For experiments with `--verify-rows auto` or `measured`, `BADGER_DFLASH_POWER` sets the exponent applied to draft probabilities before estimating acceptance. The range is 0.5 to 2.0. Lower values favor longer blocks. Keep the default 1.5 for the measured coding workload. Changing block widths can change text through floating-point rounding. See [throughput and acceptance results](RESULTS.md#dflash2-acceptance-and-splash).
 
@@ -567,6 +622,12 @@ For an Agent regression test use [the pricing-page prompt](../../docs/benchmark-
 If VS Code still shows 33K, refresh with `./badger vscode flash-next` and reselect the model. Previously failed requests do not restart automatically. Retry the failed turn after checking which edits already completed. For a request beyond the new limits, compact the conversation or open a new chat. The server's rejection message reports actual formatted input and requested output counts.
 
 ### Agent tools
+
+Compact Flash Next asks the agent to keep shared values consistent across repeated components. With OpenCode's `write` tool, Badger also checks linked HTML and JavaScript in confirmed writes from the same turn. For example, a loop that reads `Number(row.dataset.unitCost)` on every matching row can produce `NaN` if only some rows declare `data-unit-cost`. The [source check](../../badger_inference/adapters/source_checks.py) can add a warning alongside the write result in model context. It recognizes a limited set of literal selectors and direct reads. It does not open files, run code, change generated files or replace the requested verification.
+
+Compact Qwen [checks the order of tool calls](../../badger_inference/adapters/agent_checks.py) for explicit verification instructions. When a new file creation task gives a one-time check and a separate repair command, Badger can withhold an immediate check and ask the model to create the files first. This also covers an initial shell denial listing the check as an allowed command.
+
+If the user supplied a verification command on its own line and an explicit stop condition, Badger can stop further tool calls when the last result unambiguously confirms that condition. A failed retry needs a matching retry number. The agent can still report the outcome in text. Required tool calls, ambiguous results and new user requests remain under the usual dispatch rules.
 
 For an existing installation, restart the server with `--vscode` or run `./badger vscode flash-next` after restarting. Open a **new Agent chat** with **flash-next (Badger)** and keep manual permissions. To receive code in chat, select Ask or request a code block without workspace changes.
 

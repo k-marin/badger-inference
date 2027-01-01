@@ -117,7 +117,8 @@ private final class FlashPrefix {
     return true
   }
 
-  func start(_ prompt: [Int32], model: Qwen4ExpModel, head: Qwen4ExpMTPDraftModel?) throws -> Point? {
+  func start(_ prompt: [Int32], model: Qwen4ExpModel, head: Qwen4ExpMTPDraftModel?,
+             retainAgentAnchor: Bool) throws -> Point? {
     var common = 0
     while common < min(tokens.count, prompt.count), tokens[common] == prompt[common] {
       common += 1
@@ -159,6 +160,13 @@ private final class FlashPrefix {
       if let saved = point.dflashState { dflash?.state = saved }
       used = point.length
       points = points.filter { $0.value.length <= used }
+      // Validation feedback may disappear on the next turn. Keep the
+      // last matched state before that edit even if a long response
+      // replaces both generated checkpoints. The usual token test still
+      // discards it when a later edit changes anything before this point.
+      if retainAgentAnchor && common < tokens.count && common < prompt.count {
+        points[.anchor] = point
+      }
       // A short edit can replace .tail with a point inside the new text.
       // Keep one proven boundary across successive edits to the same header.
       // Point copies retain existing arrays, and the length filter above
@@ -403,19 +411,29 @@ struct FlashHistory {
   private var links = [Int]()
   private var last = [SIMD4<Int32>: Int]()
   private var resume: Int?
-  private static let minimum = 16
+  private var cursor: (end: Int, length: Int)?
+  private let minimum: Int
   private var cooldown = 0
   private(set) var attempts = 0
   private(set) var proposed = 0
   private(set) var accepted = 0
 
-  init(_ prompt: [Int32]) {
+  init(_ prompt: [Int32], minimum: Int = 16) {
+    self.minimum = minimum
     ids.reserveCapacity(prompt.count)
     links.reserveCapacity(prompt.count)
     record(prompt[...])
   }
 
-  mutating func record(_ verified: ArraySlice<Int32>, copied: Int = 0) {
+  mutating func record(_ verified: ArraySlice<Int32>, copied: Int = 0, match: FlashBlend.Match? = nil) {
+    // A long, confirmed continuation might no longer be in the bounded
+    // suffix search. Keep the source position only through an exact bonus.
+    cursor = nil
+    if let match, match.end + verified.count <= ids.count,
+       ids[match.end..<(match.end + verified.count)].elementsEqual(verified),
+       verified.allSatisfy({ $0 < 248044 }) {
+      cursor = (match.end + verified.count, min(64, match.length + verified.count))
+    }
     if copied > 0 {
       attempts += 1
       proposed += copied
@@ -436,13 +454,17 @@ struct FlashHistory {
     }
   }
 
-  mutating func propose(limit: Int) -> [Int32]? {
+  mutating func propose(limit: Int, wide: Bool = false) -> [Int32]? {
     guard cooldown == 0 else { cooldown -= 1; return nil }
     let n = ids.count
-    guard n >= Self.minimum, limit >= 2, ids.suffix(4).allSatisfy({ $0 < 248044 }) else { return nil }
-    let best = resume ?? matchEnd()
+    guard n >= minimum, limit >= 2, ids.suffix(4).allSatisfy({ $0 < 248044 }) else { return nil }
+    let best = resume ?? matchEnd().end
     resume = nil
-    let width = min(FlashCopy.width, limit)
+    // Keep one additional compiled width. No partial wide blocks, and
+    // never speculate past the copied region or across a control token.
+    let full = wide && limit >= 15 && best > 0 && best + 15 <= n
+      && ids[best..<(best + 15)].allSatisfy({ $0 < 248044 })
+    let width = full ? 15 : min(FlashCopy.width, limit)
     guard best > 0, best + width <= n else { return nil }
     let path = ids[best..<(best + width)]
     guard path.allSatisfy({ $0 < 248044 }) else { return nil }
@@ -450,14 +472,37 @@ struct FlashHistory {
     return Array(path)
   }
 
-  private func matchEnd() -> Int {
+  func continuation(limit: Int, stops: [Int]) -> FlashBlend.Match? {
+    guard limit > 0, ids.count >= 4, ids.suffix(4).allSatisfy({ $0 < 248044 }) else { return nil }
+    let match = cursor ?? matchEnd()
+    guard match.end > 0 else { return nil }
+    let path = ids[match.end...].prefix(limit).prefix { $0 < 248044 && !stops.contains(Int($0)) }
+    guard !path.isEmpty else { return nil }
+    // Count only unanimous, fully available continuations of the last
+    // eight IDs. A conflicting example rules out the consensus shortcut.
+    var votes = 0
+    if match.length >= 8, match.length < 64, path.count >= 7 {
+      var end = links[ids.count - 1]
+      for _ in 0..<12 {
+        guard end >= 8 else { break }
+        if end + path.count <= ids.count, ids[(end-8)..<end].elementsEqual(ids.suffix(8)) {
+          if !ids[end..<(end+path.count)].elementsEqual(path) { votes = 0; break }
+          votes += 1
+        }
+        end = links[end-1]
+      }
+    }
+    return FlashBlend.Match(length: match.length, path: Array(path), end: match.end, votes: votes)
+  }
+
+  private func matchEnd() -> (end: Int, length: Int) {
     let n = ids.count
     var end = links[n - 1]
     var best = 0
-    var longest = Self.minimum - 1
+    var longest = minimum - 1
     // Bound both chain traversal and comparisons on repetitive code.
     for _ in 0..<12 {
-      guard end >= Self.minimum else { break }
+      guard end >= minimum else { break }
       var length = 4
       while length < min(end, 64), ids[end-length-1] < 248044,
             ids[end-length-1] == ids[n-length-1] { length += 1 }
@@ -467,7 +512,150 @@ struct FlashHistory {
       }
       end = links[end - 1]
     }
-    return best
+    return (best, longest)
+  }
+}
+
+// Only one path is sent to the target. A copy and a neural prediction of
+// the same token are correlated evidence, so never add their probabilities.
+struct FlashBlend {
+  static func budget(width: Int, remaining: Int) -> Int {
+    // Verification supports 1...8 or exactly 16 input rows. With 15
+    // outputs left a full copy costs less than two short passes. The
+    // unused prediction and last input are trimmed at commit.
+    if width == 15 && remaining == 15 { return 15 }
+    return min(width, max(0, remaining - 1))
+  }
+
+  struct Match {
+    let length: Int
+    let path: [Int32]
+    let end: Int
+    let votes: Int
+    var band: Int { min(4, Int.bitWidth - length.leadingZeroBitCount - 3) }
+  }
+
+  // Index by matched length (4/8/16/32/64), position (0,1,2-3,4-6,7+)
+  // and raw draft rank (first, other top-16, absent, no neural evidence).
+  // Keep the calibration private to this generation.
+  private var trials = [Double](repeating: 0, count: 100)
+  private var hits = [Double](repeating: 0, count: 100)
+  private(set) var blends = 0, widened = 0, bypassed = 0
+  private(set) var changed = 0, wins = 0, losses = 0
+  private var swap: (position: Int, original: Int32)?
+
+  private func cell(_ band: Int, _ position: Int, _ rank: Int) -> Int {
+    let group = position < 2 ? position : position < 4 ? 2 : position < 7 ? 3 : 4
+    return (5 * band + group) * 4 + rank
+  }
+
+  private func rate(_ band: Int, _ position: Int, _ rank: Int) -> Double {
+    let index = cell(band, position, rank)
+    let prior: Double
+    switch rank {
+    case 0:
+      prior = [0.975, 0.984, 0.99, 0.995, 0.999][band]
+    case 1, 2:
+      // A disagreement near the anchor usually signals a different span.
+      // Farther into an exact run the neural suffix is less informative.
+      let start = [0.21, 0.26, 0.32, 0.55, 0.89][band]
+      prior = min(0.99, start + [0, 0.12, 0.32, 0.44][min(3, position)]
+        - (rank == 2 && position < 2 ? 0.10 : 0))
+    default:
+      let miss = [0.29, 0.21, 0.14, 0.075, 0.007][band]
+      prior = 1 - miss * [1, 0.8, 0.55, 0.42, 0.36][index / 4 % 5]
+    }
+    return (8 * prior + hits[index]) / (8 + trials[index])
+  }
+
+  mutating func bypass(_ match: Match, wide: Bool) -> [Int32]? {
+    let n = wide && match.path.count == 15 ? 15 : 7
+    guard match.path.count >= n else { return nil }
+    if match.votes < 3 || match.length < 12 {
+      var survival = 1.0
+      for i in 0..<n {
+        survival *= rate(match.band, i, 3)
+        if survival < 0.90 { return nil }
+      }
+    }
+    bypassed += 1
+    return Array(match.path.prefix(n))
+  }
+
+  // Score verified-prefix length per unit of target work. The wide kernel
+  // has just one additional shape (16), so partial wide paths cannot win.
+  mutating func select(_ match: Match, ranks: [Int32], draft: [Int32], limit: Int,
+                       stops: [Int], schedule: DFlash2.Schedule) -> [Int32] {
+    blends += 1
+    let cap = min(7, limit)
+    var aligned = true, copying = false
+    var path = [draft[0]]
+    var best = 0.0, reach = 1.0, expected = 1.0, width = 0
+    var change: (Int, Int32)?
+    for i in 0..<cap {
+      let token = draft[1+i]
+      if token >= 248044 || stops.contains(Int(token)) { break }
+      var chance = schedule.trimmedChance(draft[8+i], depth: i)
+      var pick = token
+      if aligned && i < match.path.count {
+        let other = match.path[i]
+        var history = rate(match.band, i, Int(ranks[i]))
+        if match.votes >= 2 && i >= 3 { history = max(history, 0.93) }
+        if token == other {
+          chance = max(chance, history)
+        } else if copying || (match.length >= 8 && history > 0.54 && history > chance + 0.04) {
+          if !copying { change = (i, token) }
+          copying = true
+          pick = other
+          chance = history
+        } else {
+          aligned = false
+        }
+      } else if copying {
+        // The remainder was conditioned on a different predecessor.
+        break
+      }
+      path.append(pick)
+      reach *= chance
+      expected += reach
+      let score = expected / schedule.cost(i + 2)
+      if score > best { best = score; width = i + 1 }
+    }
+    if aligned && path.count == 8 && match.path.count == 15 && (match.length >= 16 || match.votes >= 2) {
+      for i in 7..<15 {
+        reach *= max(match.votes >= 2 ? 0.96 : 0, rate(match.band, i, 3))
+        expected += reach
+      }
+      if expected / schedule.cost(16) > best * 1.05 {
+        path += match.path[7...]
+        width = 15
+        widened += 1
+      }
+    }
+    if let change, change.0 < width {
+      swap = change
+      changed += 1
+    }
+    return Array(path.prefix(width + 1))
+  }
+
+  // The first mismatch is a valid label. Nothing after it was reached.
+  mutating func observe(_ match: Match, ranks: [Int32], verified: ArraySlice<Int32>) {
+    defer { swap = nil }
+    for (i, token) in verified.prefix(match.path.count).enumerated() {
+      let hit = token == match.path[i]
+      if let swap, i == swap.position {
+        if hit { wins += 1 }
+        if token == swap.original { losses += 1 }
+      }
+      let rank = i < ranks.count ? Int(ranks[i]) : 3
+      for evidence in rank == 3 ? [3] : [rank, 3] {
+        let j = cell(match.band, i, evidence)
+        trials[j] = 0.99 * trials[j] + 1
+        hits[j] = 0.99 * hits[j] + (hit ? 1 : 0)
+      }
+      if !hit { break }
+    }
   }
 }
 
@@ -761,9 +949,11 @@ private func speculate(
   _ req: Command, _ prefix: FlashPrefix, _ rows: FlashRows
 ) throws {
   let startTime = ProcessInfo.processInfo.systemUptime
-  let point = try prefix.start(req.prompt, model: model, head: head)
-  var target = prefix.target
   let dflash = prefix.dflash
+  let resumeAgent = req.agent == true && prefix.enabled && dflash != nil && req.replay == nil
+    && !treeEnabled && !gpuPlan && ProcessInfo.processInfo.environment["BADGER_AGENT_RESUME"] == "1"
+  let point = try prefix.start(req.prompt, model: model, head: head, retainAgentAnchor: resumeAgent)
+  var target = prefix.target
   let confidence = dflash != nil && req.adaptiveRows == true
   guard !(gpuPlan || tuneRows || bestTree || cycleMS != nil || trimDraft || tailExperts < 10)
           || confidence else { throw AdapterError.request }
@@ -791,7 +981,9 @@ private func speculate(
     defer { if pipeline != nil { model.badgerBack(rows.gather) } }
     let (first, features, _) = try model.badgerForward(
       ids, target, prefill: true, step: prefix.step,
-      boundary: boundary, onChunk: { end, streams in
+      boundary: boundary,
+      singlePass: resumeAgent && n > 0 && ids.dim(1) <= min(256, prefix.step),
+      onChunk: { end, streams in
       prefix.chunk(n + end, streams: streams)
       if n + end < req.prompt.count && ProcessInfo.processInfo.environment["BADGER_FLASH_Q8_SLOTS"] != nil {
         emit("prefill \(n + end)")
@@ -854,7 +1046,13 @@ private func speculate(
   var plan = FlashDepth(maximum: req.depth)
   var copy = dflash == nil && copyEnabled && req.prompt.count >= 16 ? FlashCopy(req.prompt) : nil
   copy?.record([current], copied: nil)
-  var history = dflash != nil && copyEnabled && lookupEnabled ? FlashHistory(req.prompt) : nil
+  // Bypass the neural draft on long repeated spans. Use a stricter match
+  // when replacing a confidence-trimmed or reranked path. Every candidate
+  // still goes through the selected target verifier.
+  let longMatch = trimDraft || confidenceRerank || tailExperts < 10
+  var history = dflash != nil && copyEnabled && lookupEnabled
+    ? FlashHistory(req.prompt, minimum: blendLookup ? 4 : (longMatch ? 24 : 16)) : nil
+  var blender = blendLookup ? FlashBlend() : nil
   history?.record([current])
   var vocabulary: DFlash2.Vocabulary?
   var vocabularyRounds: [Int: Int] = [:]
@@ -863,7 +1061,8 @@ private func speculate(
     vocabulary?.record(req.prompt.suffix(63))
     vocabulary?.record([current])
   }
-  var nextLookup = history?.propose(limit: min(plan.current, req.count - count))
+  let lookupWidth = wideLookup ? 15 : plan.current
+  var nextLookup = blendLookup ? nil : history?.propose(limit: min(lookupWidth, req.count - count), wide: wideLookup)
   // Copied rounds still produce target features needed by future drafts.
   // Project these in batches before the next draft or prefix snapshot.
   var deferred = [MLXArray]()
@@ -873,8 +1072,9 @@ private func speculate(
       deferred.removeAll(keepingCapacity: true)
     }
   }
-  var widths = [Int](repeating: 0, count: max(req.depth, FlashCopy.width) + 1)
-  var acceptedBins = [Int](repeating: 0, count: max(req.depth, FlashCopy.width) + 1)
+  let bins = max(req.depth, lookupWidth, FlashCopy.width) + 1
+  var widths = [Int](repeating: 0, count: bins)
+  var acceptedBins = [Int](repeating: 0, count: bins)
   let started = ProcessInfo.processInfo.systemUptime
   var draftTime = 0.0
   var verifyTime = 0.0
@@ -884,6 +1084,9 @@ private func speculate(
       if vocabulary != nil {
         let summary = vocabularyRounds.keys.sorted().map { "\($0)=\(vocabularyRounds[$0]!)" }
         log("Flash adaptive draft prefix rounds " + summary.joined(separator: " "))
+      }
+      if let blender {
+        log("Flash blend rounds=\(blender.blends) wide=\(blender.widened) skipped=\(blender.bypassed) changed=\(blender.changed) wins=\(blender.wins) losses=\(blender.losses)")
       }
       if let history {
         log("Flash lookup attempts=\(history.attempts) accepted=\(history.accepted)/\(history.proposed)")
@@ -930,7 +1133,10 @@ private func speculate(
       break
     }
     let begin = ProcessInfo.processInfo.systemUptime
-    let lookup = nextLookup
+    let match = blendLookup ? history?.continuation(
+      limit: FlashBlend.budget(width: lookupWidth, remaining: req.count - count), stops: req.stops) : nil
+    let lookup = match.flatMap { blender?.bypass($0, wide: wideLookup) } ?? nextLookup
+    var ranks = [Int32]()
     let copied = lookup ?? copy?.propose(remaining: req.count - count, mtp: plan.current)
     var depth = copied?.count ?? min(plan.current, req.count - count)
     let cap = bestTree ? (treeBudget ?? 8) : req.depth + 1
@@ -947,7 +1153,7 @@ private func speculate(
       flushFeatures()
       if profile, let prefix = vocabulary?.prefix { vocabularyRounds[prefix, default: 0] += 1 }
       let path = ready ?? dflash.propose(model, anchor: current, confidence: confidence, tree: tree || rerank || confidenceRerank,
-                                draftPrefix: vocabulary?.prefix, replay: req.replay?[count...])
+                                draftPrefix: vocabulary?.prefix, replay: req.replay?[count...], history: match?.path)
       ready = nil
       if scheduled || (overlapEnabled && !confidence) { asyncEval(path) }
       proposals = confidence && !scheduled ? path : path[0...depth]
@@ -1005,7 +1211,14 @@ private func speculate(
       block = [] // Submit the target graph before reading draft IDs on the host.
     } else if let proposals {
       var values = proposals.asArray(Int32.self)
-      if bestTree {
+      if let match, var controller = blender {
+        ranks = Array(values.suffix(7))
+        values.removeLast(7)
+        block = controller.select(match, ranks: ranks, draft: values,
+          limit: min(depth, req.count - count - 1), stops: req.stops, schedule: schedule)
+        depth = block.count - 1
+        blender = controller
+      } else if bestTree {
         if costTree { lattice = values }
         let budget = tunedCap ?? treeBudget ?? 8
         let choice = costTree
@@ -1181,6 +1394,14 @@ private func speculate(
       kept += 1
       if req.stops.contains(Int(block[kept - 1])) { break }
     }
+    // Each verified input supplies the *next* prediction. Leave the stop
+    // or final unprocessed bonus outside both caches, even on a full hit.
+    if resumeAgent || blendLookup {
+      kept = min(kept, req.count - count)
+      if let stop = predicted.prefix(kept).firstIndex(where: { req.stops.contains(Int($0)) }) {
+        kept = stop + 1
+      }
+    }
     if let sibling { rescued += kept - sibling.common }
     candidateRanker?.observe(predicted.prefix(min(kept, req.count - count)))
     if let lattice {
@@ -1221,9 +1442,10 @@ private func speculate(
     if profile { acceptedBins[kept - 1] += 1 }
     accepted += kept - 1
     proposed += depth + branches.reduce(0) { $0 + $1.suffix.count }
-    history?.record(predicted.prefix(kept), copied: lookup?.count ?? 0)
+    if let match { blender?.observe(match, ranks: ranks, verified: predicted.prefix(kept)) }
+    history?.record(predicted.prefix(kept), copied: lookup?.count ?? 0, match: match)
     vocabulary?.record(predicted.prefix(kept))
-    nextLookup = history?.propose(limit: min(plan.current, req.count - count - kept))
+    nextLookup = blendLookup ? nil : history?.propose(limit: min(lookupWidth, req.count - count - kept), wide: wideLookup)
     // The draft only depends on the selected taps and bonus ID. Enqueue
     // before the host rolls back target caches and streams accepted tokens.
     if overlapEnabled, let dflash, nextLookup == nil, count + kept < req.count,
@@ -1250,8 +1472,13 @@ private func speculate(
     }
     prefix.commit(block.prefix(kept))
     copy?.record(predicted.prefix(kept), copied: copied?.count)
+    var stopped = false
     for id in predicted.prefix(kept) {
-      if count >= req.count || req.stops.contains(Int(id)) { return }
+      if count >= req.count || req.stops.contains(Int(id)) {
+        if !resumeAgent { return }
+        stopped = true
+        break
+      }
       if req.replay == nil { emit(String(id)) }
       count += 1
     }
@@ -1263,6 +1490,7 @@ private func speculate(
     } else if ready == nil {
       dflash?.append(hidden)
     }
+    if stopped { break }
     pending = MLXArray(Array(predicted.prefix(kept))).reshaped(1, -1)
     // Verification has synchronized on the GPU and cache commit is complete.
     // Exclude replay diagnostics from draft time and never learn from cache checks.
@@ -1273,8 +1501,17 @@ private func speculate(
     }
     cycleBudget?.record(depth: depth, ms: 1000 * (ProcessInfo.processInfo.systemUptime - begin))
   }
+  // A tool result usually extends the entire assistant turn. Save only
+  // committed inputs, including after cancellation between decode rounds.
+  // Keep the periodic checkpoint for clients that rewrite the closing JSON.
+  if resumeAgent && prefix.tokens.count > lastSaved {
+    flushFeatures()
+    prefix.save(.generated, at: prefix.tokens.count, streams: hidden, retainPrevious: true)
+  }
 }
 
+private let blendLookup = ProcessInfo.processInfo.environment["BADGER_BLEND_LOOKUP"] == "1"
+private let wideLookup = ProcessInfo.processInfo.environment["BADGER_WIDE_LOOKUP"] == "1"
 private let lookupEnabled = ProcessInfo.processInfo.environment["BADGER_DFLASH_LOOKUP"] == "1"
 private let fastVerification = ProcessInfo.processInfo.environment["BADGER_FLASH_FAST"] == "1"
 private let trimDraft = ProcessInfo.processInfo.environment["BADGER_TRIM_DRAFT"] == "1"
@@ -1294,6 +1531,7 @@ private func serve(_ root: URL) throws {
                         "BADGER_BEST_TREE", "BADGER_SHARED_BRANCH", "BADGER_GPU_PLAN", "BADGER_COST_TREE", "BADGER_FUSED_RESIDUAL", "BADGER_REPLAY",
                         "BADGER_VECTOR_Q4", "BADGER_DRAFT_TOPK", "BADGER_RANK_TREE", "BADGER_FULLK_MOE",
                         "BADGER_STREAM_Q4", "BADGER_TRIM_DRAFT", "BADGER_TILED_INPUTS", "BADGER_CONFIDENCE_RERANK",
+                        "BADGER_AGENT_RESUME", "BADGER_BLOCKED_QSA", "BADGER_DRAFT_KV", "BADGER_WIDE_LOOKUP", "BADGER_BLEND_LOOKUP",
                         "BADGER_PACKED_Q4", "BADGER_PACKED_EXACT", "BADGER_COMPACT_THREE", "BADGER_TILED_HEAD",
                         "BADGER_DRAFT_QKV", "BADGER_WIDE_SHORTLIST", "BADGER_ADAPTIVE_SHORTLIST", "BADGER_COLUMN_COST",
                         "BADGER_ROUTER_REUSE", "BADGER_TUNE_ROWS", "BADGER_COLUMN_MOE", "BADGER_EXPERT_BUDGET", "BADGER_FUSE_RECURRENT", "BADGER_DRAFT_LOOKAHEAD", "BADGER_PERSISTENT", "BADGER_DENSITY"] {
@@ -1313,6 +1551,20 @@ private func serve(_ root: URL) throws {
     log("BADGER_TAIL_EXPERTS must be an integer from 1 to 10")
     throw AdapterError.request
   }
+  if blendLookup {
+    guard lookupEnabled, copyEnabled, trimDraft, env["BADGER_DRAFT_TOPK"] == "1" else {
+      log("BADGER_BLEND_LOOKUP requires Q4, draft trimming, ranked candidates and history lookup")
+      throw AdapterError.request
+    }
+    log("Flash blended history enabled")
+  }
+  if wideLookup {
+    guard lookupEnabled, trimDraft, tiledInputs, env["BADGER_COMPACT_DELTA"] == "1" else {
+      log("BADGER_WIDE_LOOKUP requires lookup, draft trimming, tiled inputs and compact delta")
+      throw AdapterError.request
+    }
+    log("Flash history verification up to 16 rows")
+  }
   if tiledInputs {
     guard draftPath != nil, env["BADGER_FLASH_M5_HEADS"] == "1",
           env["BADGER_FLASH_INT8"] != "1", !treeEnabled else {
@@ -1322,7 +1574,7 @@ private func serve(_ root: URL) throws {
   }
   if trimDraft || tailExperts < 10 || confidenceRerank {
     guard draftPath != nil, env["BADGER_REQUIRE_AUTO_ROWS"] == "1", !treeEnabled,
-          !fastVerification, !gpuPlan, !tuneRows, !lookupEnabled, !overlapEnabled,
+          !fastVerification, !gpuPlan, !tuneRows, !overlapEnabled,
           env["BADGER_CYCLE_MS"] == nil, env["BADGER_EXPERT_BUDGET"] != "1",
           env["BADGER_DRAFT_LOOKAHEAD"] != "1", env["BADGER_CALIBRATE"] != "1" else {
       log("BADGER_TRIM_DRAFT, BADGER_TAIL_EXPERTS and BADGER_CONFIDENCE_RERANK require single-path DFlash2 auto without another scheduler")
@@ -1634,6 +1886,7 @@ private func serve(_ root: URL) throws {
     let flags = enabled.isEmpty ? "" : " kernels=" + enabled.joined(separator: ",")
     let work = (trimDraft ? " trim" : "") + (tailExperts < 10 ? " tail=\(tailExperts)" : "")
     let options = (tiledInputs ? " tiled-inputs" : "") + (confidenceRerank ? " rerank" : "")
+      + (blendLookup ? " blend" : "")
     emit("ready \(contextLimit) \(outputLimit)\(extra)" + (dflash == nil ? "" : " dflash2" + suffix) + work + options + flags)
   } else {
     emit("ready")

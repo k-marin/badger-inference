@@ -670,6 +670,7 @@ def chat_response(body, ids, limit, recipients, tools, compact=False):
     dispatched = False
     sent = False
     guarded = compact and bool(tools) and store.family in qwen.FAMILIES and recipients == ("auto",)
+    terminal = agent_checks.terminal_report(body) if guarded else None
     for attempt in range(2):
         try:
             pieces = generate(
@@ -688,6 +689,13 @@ def chat_response(body, ids, limit, recipients, tools, compact=False):
                 if piece == "":
                     continue
                 if isinstance(piece, dict):
+                    if terminal:
+                        pieces.close()
+                        raise qwen.InvalidCall("Verification reached the requested stopping point")
+                    if (guarded and not dispatched and tools.keys() & {"write", "create_file", "create"}
+                            and agent_checks.premature_check(body, piece)):
+                        pieces.close()
+                        raise qwen.PrematureCheck("One-time verification before file creation")
                     if guarded and not dispatched and agent_checks.redundant(body, piece):
                         # Release the single-flight worker before local regeneration.
                         pieces.close()
@@ -698,17 +706,23 @@ def chat_response(body, ids, limit, recipients, tools, compact=False):
             return
         except qwen.InvalidCall as exc:
             log("Rejected tool call", str(exc))
+            if terminal:
+                yield ("\n\n" if sent else "") + terminal
+                return
             if recipients == ("required",):
                 raise
-            duplicate = isinstance(exc, qwen.RepeatedCall)
-            if not attempt and not dispatched and (not sent or retry_after_status or duplicate):
-                revised, recipients, tools = prepare(body, compact, retry=exc if duplicate else True)
+            withheld = isinstance(exc, (qwen.RepeatedCall, qwen.PrematureCheck))
+            if not attempt and not dispatched and (not sent or retry_after_status or withheld):
+                revised, recipients, tools = prepare(body, compact, retry=exc if withheld else True)
                 if len(revised) <= INPUT:
                     ids = revised
                     if sent:
                         yield "\n\n"
                     continue
-            if duplicate:
+            if isinstance(exc, qwen.PrematureCheck):
+                yield "\n\nI couldn't start file creation. The final check did not run."
+                return
+            if isinstance(exc, qwen.RepeatedCall):
                 yield "\n\nI skipped a repeated tool request. No new action ran for that call."
                 return
             if not tools:
